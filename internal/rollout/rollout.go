@@ -334,7 +334,7 @@ func moveRolloutFile(fromBase, toBase, srcPath string) (string, error) {
 
 	var rel string
 	if cleanFrom != "" {
-		if r, err := filepath.Rel(cleanFrom, cleanSrc); err == nil && r != "." && !strings.HasPrefix(r, "..") {
+		if r, err := filepath.Rel(cleanFrom, cleanSrc); err == nil && r != "." && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 			rel = r
 		}
 	}
@@ -368,7 +368,13 @@ func moveRolloutFile(fromBase, toBase, srcPath string) (string, error) {
 		return dstPath, nil
 	}
 	// Cross-volume fallback: copy + remove.
+	_, statErr := os.Lstat(dstPath)
+	dstExisted := statErr == nil
 	if err := copyFile(cleanSrc, dstPath); err != nil {
+		// Don't leave a truncated copy we created; the source is intact.
+		if !dstExisted {
+			_ = os.Remove(dstPath)
+		}
 		return "", err
 	}
 	if err := os.Remove(cleanSrc); err != nil {
