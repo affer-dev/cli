@@ -117,7 +117,12 @@ func (c *CLI) cmdResume(args []string) int {
 			IncludeArchived: includeArchived,
 			Limit:           1,
 		})
-		if err != nil || len(list) == 0 {
+		if err != nil {
+			st.Close()
+			fmt.Fprintf(c.err(), "affer resume: list sessions: %v\n", err)
+			return ExitError
+		}
+		if len(list) == 0 {
 			st.Close()
 			if last || prompt != "" {
 				fmt.Fprintln(c.err(), "affer resume: no matching session found")
@@ -563,19 +568,21 @@ func (c *CLI) cmdQueue(args []string) int {
 			}
 			_, code := c.RunOnce(context.Background(), cfg, flags)
 			st, err = store.Open(dbPath(cfg))
-			if err == nil {
-				_ = st.MarkQueuedDone(qi.ID)
+			if err != nil {
+				// Without a store the item cannot be marked done and the
+				// next PopQueuedItem would dereference a nil store.
+				fmt.Fprintf(c.err(), "affer queue: reopen store: %v\n", err)
+				return ExitError
+			}
+			if err := st.MarkQueuedDone(qi.ID); err != nil {
+				fmt.Fprintf(c.err(), "affer queue: mark %s done: %v\n", qi.ID, err)
 			}
 			if code != ExitOK {
-				if st != nil {
-					st.Close()
-				}
+				st.Close()
 				return code
 			}
 		}
-		if st != nil {
-			st.Close()
-		}
+		st.Close()
 		return ExitOK
 	}
 
