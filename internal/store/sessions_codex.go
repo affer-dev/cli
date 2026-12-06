@@ -999,8 +999,8 @@ func (s *Store) ResolveSession(idOrName, projectDir string, includeArchived bool
 			archCond = " AND archived = 0"
 		}
 		rows, err := s.db.Query(
-			fmt.Sprintf(`SELECT %s FROM sessions WHERE id LIKE ?%s ORDER BY time_updated DESC LIMIT 3`, sessionColsAll, archCond),
-			idOrName+"%",
+			fmt.Sprintf(`SELECT %s FROM sessions WHERE id LIKE ? ESCAPE '\'%s ORDER BY time_updated DESC LIMIT 3`, sessionColsAll, archCond),
+			escapeLike(idOrName)+"%",
 		)
 		if err == nil {
 			var matches []*schema.Session
@@ -1947,4 +1947,10 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 		}
 	}
 	return s.GetSession(newID)
+}
+
+// escapeLike escapes LIKE wildcards so user input such as "____" or "%%%%"
+// is matched literally as an ID prefix (used with ESCAPE '\').
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
