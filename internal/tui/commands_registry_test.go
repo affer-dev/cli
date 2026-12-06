@@ -175,8 +175,10 @@ func TestUnifiedCatalogPopupArgsTabQueueAndBusyGuards(t *testing.T) {
 	if app.QueuedCount() != 1 {
 		t.Fatalf("expected QueuedCount=1, got %d", app.QueuedCount())
 	}
-	if !strings.Contains(m.View(), "(1 queued)") {
-		t.Fatalf("expected queue badge in running hint:\n%s", m.View())
+	// The running-hint line was removed; queue feedback is the transcript
+	// confirmation printed by queueCurrentInput.
+	if v := m.View(); !strings.Contains(v, "queued prompt") || strings.Contains(v, "Response running") {
+		t.Fatalf("expected queue confirmation and no running-hint line:\n%s", v)
 	}
 
 	// Tab queues queueable custom command while running.

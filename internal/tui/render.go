@@ -622,41 +622,6 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, fra
 	return t.Accent.Render("* "+label) + tail
 }
 
-// RenderRunningHintWithQueue renders the active-turn status line with queue count
-// and keyboard hints (Tab to queue, Esc / Ctrl+C to interrupt).
-func RenderRunningHintWithQueue(t Theme, width, queued int) string {
-	return RenderRunningHintAnimated(t, width, queued, 0, false)
-}
-
-// RenderRunningHintAnimated is RenderRunningHintWithQueue with a gently
-// pulsing "●" (Accent ↔ Strong) when animate is true.
-func RenderRunningHintAnimated(t Theme, width, queued, frame int, animate bool) string {
-	if width < 20 {
-		width = 20
-	}
-	qLabel := ""
-	if queued > 0 {
-		qLabel = fmt.Sprintf(" (%d queued)", queued)
-	}
-	if t.NoColor {
-		return ansi.Truncate("● Response running"+qLabel+" · Tab queue draft · Esc or Ctrl+C to interrupt", width, "…")
-	}
-	dot := t.Accent.Bold(true).Render("● ")
-	if animate {
-		dot = mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 16)).Bold(true).Render("● ")
-	}
-	line := dot +
-		t.Text.Bold(true).Render("Response running"+qLabel) +
-		t.Dim.Render(" · ") +
-		t.Accent.Bold(true).Render("Tab") +
-		t.Dim.Render(" queue · ") +
-		t.Accent.Bold(true).Render("Esc") +
-		t.Dim.Render(" / ") +
-		t.Accent.Bold(true).Render("Ctrl+C") +
-		t.Dim.Render(" interrupt")
-	return ansi.Truncate(line, width, "…")
-}
-
 func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {
 	return renderComposerAnimated(input, cursor, t, width, modelRef, mode, hasAuth, running, focused, vimTag, meter, -1)
 }

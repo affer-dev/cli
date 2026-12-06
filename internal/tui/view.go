@@ -1086,18 +1086,8 @@ func (m model) renderFooter(maxScrollOff int) string {
 	if matches := m.completionMatches(); len(matches) > 0 {
 		m.clampSlashIdx(matches)
 		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
-		if running {
-			footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
-		}
 	} else if m.hasNoSlashMatchPopup() {
 		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
-		if running {
-			footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
-		}
-	} else if running {
-		footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
-		// Keep one blank gap between streaming hint and combined status/composer block.
-		footParts = append(footParts, "")
 	}
 
 	curProv, _ := ai.ParseModelRef(m.app.ModelRef())

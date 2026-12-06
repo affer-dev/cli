@@ -915,26 +915,30 @@ func TestFooterSpacingWhileRunningAndScrolled(t *testing.T) {
 
 	view := mdl.View()
 	lines := strings.Split(view, "\n")
-	genIdx, hintIdx, modelIdx := -1, -1, -1
+	genIdx, modelIdx := -1, -1
 	for i, ln := range lines {
+		if strings.Contains(ln, "Response running") || strings.Contains(ln, "Tab queue") {
+			t.Fatalf("running hint line must not render, got %q\n%s", ln, view)
+		}
 		if strings.Contains(ln, "Generating…") {
 			genIdx = i
-		}
-		if strings.Contains(ln, "Response running") {
-			hintIdx = i
 		}
 		if strings.Contains(ln, "gemini/gemini-3.8-flash") {
 			modelIdx = i
 		}
 	}
-	if genIdx <= 0 || hintIdx <= genIdx || modelIdx <= hintIdx {
-		t.Fatalf("expected ordered status/hint/model lines, got gen=%d hint=%d model=%d\n%s", genIdx, hintIdx, modelIdx, view)
+	if genIdx <= 0 || modelIdx <= genIdx {
+		t.Fatalf("expected ordered status/model lines, got gen=%d model=%d\n%s", genIdx, modelIdx, view)
 	}
 	if strings.TrimSpace(lines[genIdx-1]) != "" {
 		t.Fatalf("expected blank gap above Generating status, got %q\n%s", lines[genIdx-1], view)
 	}
-	if strings.TrimSpace(lines[modelIdx-1]) != "" {
-		t.Fatalf("expected blank gap between Response running hint and model pill, got %q\n%s", lines[modelIdx-1], view)
+	// The status line sits directly above the scroll indicator / model row
+	// with no orphaned blank line left behind by the removed hint.
+	for k := genIdx + 1; k < modelIdx; k++ {
+		if strings.TrimSpace(lines[k]) == "" {
+			t.Fatalf("unexpected blank gap at line %d between status and model row\n%s", k, view)
+		}
 	}
 }
 
