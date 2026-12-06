@@ -186,12 +186,19 @@ func isWithinBoundary(baseDir, target string) bool {
 	if err != nil {
 		return false
 	}
-	return rel == "." || (!strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel))
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel))
 }
 
 // ExpandImports expands @path imports recursively (depth-bounded), strictly
 // inside the originating memory file's directory.
 func ExpandImports(content, baseDir string, maxDepth int) (string, error) {
+	return expandImports(content, baseDir, maxDepth, map[string]bool{})
+}
+
+// expandImports tracks the files on the current import chain so a self- or
+// mutual import is skipped instead of being re-expanded at every depth
+// level (which grows the prompt as branching^depth).
+func expandImports(content, baseDir string, maxDepth int, chain map[string]bool) (string, error) {
 	if maxDepth <= 0 {
 		return content, nil
 	}
@@ -215,7 +222,14 @@ func ExpandImports(content, baseDir string, maxDepth int) (string, error) {
 				b.WriteString(line + "\n")
 				continue
 			}
-			nested, _ := ExpandImports(string(data), filepath.Dir(full), maxDepth-1)
+			key := resolveThroughExistingSymlinks(full)
+			if chain[key] {
+				b.WriteString("[import skipped: " + target + " (circular import)]\n")
+				continue
+			}
+			chain[key] = true
+			nested, _ := expandImports(string(data), filepath.Dir(full), maxDepth-1, chain)
+			delete(chain, key)
 			b.WriteString(nested)
 			if !strings.HasSuffix(nested, "\n") {
 				b.WriteString("\n")
