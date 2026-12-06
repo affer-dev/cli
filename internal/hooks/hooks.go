@@ -133,6 +133,11 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 		cmd.Stdout = &out
 		var errOut bytes.Buffer
 		cmd.Stderr = &errOut
+		// A descendant that escapes the process group (setsid, or any child
+		// on platforms without group kill) can keep the output pipes open;
+		// without a WaitDelay, Wait (and thus the hook timeout) blocks until
+		// that process exits.
+		cmd.WaitDelay = 2 * time.Second
 
 		var err error
 		timedOut := false
