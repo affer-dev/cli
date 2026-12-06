@@ -235,6 +235,12 @@ Switch themes live with `/theme <name>` or `Ctrl+T`:
 
 Also respects `NO_COLOR`.
 
+### Motion
+
+The TUI animates lightly while it works: a ~1.4s logo intro on launch, a spinner on running tool rows, a breathing star with a shimmer on the activity line, and a pulsing composer border while a response streams. Every animated shade is mixed from the active theme's own palette, and animation ticks stop whenever nothing is moving.
+
+Turn motion off with any of `AFFER_NO_ANIMATION=1`, `AFFER_REDUCED_MOTION=1`, `NO_COLOR`, `TERM=dumb`, or `"tui": { "animations": false }` in `affer.json`.
+
 ---
 
 

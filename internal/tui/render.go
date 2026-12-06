@@ -144,7 +144,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 			if rawMode {
 				mb.WriteString("> " + m.Text + "\n")
 			} else {
-				mb.WriteString(t.UserMsg.Width(width).Render(m.Text))
+				mb.WriteString(renderUserMessage(m.Text, t, width))
 				mb.WriteString("\n")
 			}
 		case schema.RoleAssistant:
@@ -223,6 +223,31 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// renderUserMessage renders a user prompt as the full-width UserBar with an
+// Accent "❯" marker on the first line (continuation lines are indented to
+// align). Marker and body are styled separately with the same background so
+// an inner reset never drops the bar color mid-line. NO_COLOR keeps the
+// original plain bar.
+func renderUserMessage(text string, t Theme, width int) string {
+	if t.NoColor || t.Palette.UserBar == "" {
+		return t.UserMsg.Width(width).Render(text)
+	}
+	const markerW = 3 // " ❯ "
+	bar := lipgloss.NewStyle().Background(lipgloss.Color(t.Palette.UserBar))
+	marker := bar.Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true).Render(" ❯ ")
+	cont := bar.Render(strings.Repeat(" ", markerW))
+	body := bar.Foreground(lipgloss.Color(t.Palette.Text)).Width(max(8, width-markerW)).PaddingRight(1).Render(text)
+	lines := strings.Split(body, "\n")
+	for i := range lines {
+		if i == 0 {
+			lines[i] = marker + lines[i]
+		} else {
+			lines[i] = cont + lines[i]
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func messageVisible(m *MessageView, rawMode, hideThinking bool) bool {

@@ -778,3 +778,23 @@ func TestProjectDirTrustWithoutConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTUIAnimationsConfigKey(t *testing.T) {
+	_, dir := isolate(t)
+	path := filepath.Join(dir, "affer.json")
+	if err := os.WriteFile(path, []byte(`{"tui": {"theme": "affer", "animations": false}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(Options{Dir: dir, ExtraPath: path})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.TUI.Animations == nil || *cfg.TUI.Animations {
+		t.Fatalf("tui.animations=false not decoded: %+v", cfg.TUI)
+	}
+	bad := filepath.Join(dir, "bad.json")
+	os.WriteFile(bad, []byte(`{"tui": {"animations": "nope"}}`), 0o644)
+	if _, err := Load(Options{Dir: dir, ExtraPath: bad}); err == nil {
+		t.Fatal("non-boolean tui.animations must be rejected")
+	}
+}
