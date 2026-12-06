@@ -418,6 +418,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			if p.moveSrc != "" {
 				if err := os.Remove(p.moveSrc); err != nil {
+					// The destination is already written: include it so the
+					// rollback removes/restores it instead of leaving a copy.
+					committed = append(committed, p)
 					rollback()
 					return "", fmt.Errorf("move source remove %s: %w", p.moveSrc, err)
 				}
