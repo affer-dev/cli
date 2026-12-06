@@ -142,6 +142,9 @@ type PermissionsConfig struct {
 // TUIConfig is terminal UI appearance.
 type TUIConfig struct {
 	Theme string `json:"theme,omitempty"`
+	// Animations toggles TUI motion (spinners, shimmer, logo intro).
+	// nil means the default (on); AFFER_NO_ANIMATION / NO_COLOR also disable it.
+	Animations *bool `json:"animations,omitempty"`
 }
 
 // ShellConfig overrides the shell used to run commands.

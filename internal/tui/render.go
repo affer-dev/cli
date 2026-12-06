@@ -265,6 +265,10 @@ func renderToolRow(row *ToolRow, t Theme, spinnerFrame string) string {
 	switch row.State {
 	case ToolRunning:
 		dot = t.Accent.Render(statusDot)
+		if spinnerFrame != "" && !t.NoColor {
+			// Animated: the running row's dot becomes the spinner glyph.
+			dot = t.Accent.Render(spinnerFrame)
+		}
 	case ToolDone:
 		dot = t.Success.Render(statusDot)
 	case ToolFailed:
@@ -533,37 +537,75 @@ func itoa(n int) string {
 // RenderStatus renders the pulsing activity line while a run is in
 // flight: `* Thinking… (2s · ↑ 274 tokens · esc / ctrl+c to interrupt)`.
 func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
+	return RenderStatusAnimated(vm, t, elapsed, 0, false)
+}
+
+// RenderStatusAnimated is RenderStatus with motion: when animate is true the
+// leading "*" becomes a breathing star glyph and the label carries a soft
+// shimmer between the palette's Accent and Strong colors. frame is the UI
+// animation frame counter (one step per 100ms spinner tick).
+func RenderStatusAnimated(vm *ViewModel, t Theme, elapsed time.Duration, frame int, animate bool) string {
+	animate = animate && !t.NoColor
 	switch vm.Status {
 	case schema.PhaseGenerating:
-		return statusLine("Generating…", vm, t, elapsed)
+		return statusLine("Generating…", vm, t, elapsed, frame, animate)
 	case schema.PhaseThinking:
-		return statusLine("Thinking…", vm, t, elapsed)
+		return statusLine("Thinking…", vm, t, elapsed, frame, animate)
 	case schema.PhaseTool:
-		return statusLine("Running tools…", vm, t, elapsed)
+		return statusLine("Running tools…", vm, t, elapsed, frame, animate)
 	case schema.PhaseWaitingPermission:
+		if animate {
+			st := mixStyle(t.Palette.Error, t.Palette.Warning, breathe(frame, 14))
+			return st.Render(statusStarFrames[frame%len(statusStarFrames)] + " Waiting for permission…")
+		}
 		return t.Error.Render("* Waiting for permission…")
 	}
 	return t.Dim.Render("")
 }
 
-func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration) string {
+// fmtElapsed renders a run duration compactly: 9s, 1m 05s, 1h 02m.
+func fmtElapsed(d time.Duration) string {
+	secs := int(d.Seconds())
+	switch {
+	case secs < 60:
+		return itoa(secs) + "s"
+	case secs < 3600:
+		return fmt.Sprintf("%dm %02ds", secs/60, secs%60)
+	default:
+		return fmt.Sprintf("%dh %02dm", secs/3600, (secs%3600)/60)
+	}
+}
+
+func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, frame int, animate bool) string {
 	var parts []string
 	if vm != nil && vm.StatusDetail != "" {
 		parts = append(parts, vm.StatusDetail)
 	}
 	if secs := int(elapsed.Seconds()); secs > 0 {
-		parts = append(parts, itoa(secs)+"s")
+		parts = append(parts, fmtElapsed(elapsed))
 	}
 	if vm != nil && vm.turnOutputTokens > 0 {
 		parts = append(parts, "↑ "+itoa(int(vm.turnOutputTokens))+" tokens")
 	}
 	parts = append(parts, "esc / ctrl+c to interrupt")
-	return t.Accent.Render("* "+label) + t.Dim.Render(" ("+strings.Join(parts, " · ")+")")
+	tail := t.Dim.Render(" (" + strings.Join(parts, " · ") + ")")
+	if animate {
+		star := mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 10)).Bold(true).
+			Render(statusStarFrames[frame%len(statusStarFrames)])
+		return star + " " + shimmerText(label, t.Palette.Accent, t.Palette.Strong, frame, false) + tail
+	}
+	return t.Accent.Render("* "+label) + tail
 }
 
 // RenderRunningHintWithQueue renders the active-turn status line with queue count
 // and keyboard hints (Tab to queue, Esc / Ctrl+C to interrupt).
 func RenderRunningHintWithQueue(t Theme, width, queued int) string {
+	return RenderRunningHintAnimated(t, width, queued, 0, false)
+}
+
+// RenderRunningHintAnimated is RenderRunningHintWithQueue with a gently
+// pulsing "●" (Accent ↔ Strong) when animate is true.
+func RenderRunningHintAnimated(t Theme, width, queued, frame int, animate bool) string {
 	if width < 20 {
 		width = 20
 	}
@@ -574,7 +616,11 @@ func RenderRunningHintWithQueue(t Theme, width, queued int) string {
 	if t.NoColor {
 		return ansi.Truncate("● Response running"+qLabel+" · Tab queue draft · Esc or Ctrl+C to interrupt", width, "…")
 	}
-	line := t.Accent.Bold(true).Render("● ") +
+	dot := t.Accent.Bold(true).Render("● ")
+	if animate {
+		dot = mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 16)).Bold(true).Render("● ")
+	}
+	line := dot +
 		t.Text.Bold(true).Render("Response running"+qLabel) +
 		t.Dim.Render(" · ") +
 		t.Accent.Bold(true).Render("Tab") +
@@ -587,6 +633,13 @@ func RenderRunningHintWithQueue(t Theme, width, queued int) string {
 }
 
 func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {
+	return renderComposerAnimated(input, cursor, t, width, modelRef, mode, hasAuth, running, focused, vimTag, meter, -1)
+}
+
+// renderComposerAnimated renders the composer; pulse in 0..1 makes the input
+// card's border breathe between the palette's Accent and Border colors while
+// a response is running (pulse < 0 renders the static border).
+func renderComposerAnimated(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string, pulse float64) string {
 	if width < 24 {
 		width = 24
 	}
@@ -652,6 +705,9 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 	borderColor := lipgloss.Color(t.Palette.Border)
 	if focused {
 		borderColor = lipgloss.Color(t.Palette.Accent)
+	}
+	if running && pulse >= 0 {
+		borderColor = lipgloss.Color(mixHexColor(t.Palette.Accent, t.Palette.Border, clamp01(pulse)*0.75))
 	}
 	promptColor := lipgloss.Color(t.Palette.Accent)
 	if running {

@@ -347,7 +347,10 @@ func (v *validator) checkTUI(root *schema.Node) {
 	if n == nil {
 		return
 	}
-	v.rejectUnknown(n, "$.tui", "theme")
+	v.rejectUnknown(n, "$.tui", "theme", "animations")
+	if an, ok := n.Props["animations"]; ok && an.Kind != schema.KindBool {
+		v.ve.add(v.file, v.keyNode(n, "animations"), "$.tui.animations", "must be a boolean")
+	}
 	if th, ok := n.Props["theme"]; ok {
 		if th.Kind != schema.KindString {
 			v.ve.add(v.file, v.keyNode(n, "theme"), "$.tui.theme", "must be a string")
@@ -540,6 +543,10 @@ func decodeConfig(root *schema.Node) *Config {
 			cfg.AutoCompact = n.Bool
 		case "tui":
 			cfg.TUI.Theme = nodeString(n, "theme")
+			if an, ok := n.Props["animations"]; ok && an.Kind == schema.KindBool {
+				b := an.Bool
+				cfg.TUI.Animations = &b
+			}
 		case "shell":
 			cfg.Shell.Path = nodeString(n, "path")
 			cfg.Shell.Args = nodeStrings(n.Props["args"])

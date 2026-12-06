@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -70,6 +71,14 @@ var bannerTips = [][]tipSpan{
 // RenderBanner renders the rounded welcome card using transparent/native surface
 // inheritance, crisp borders, and responsive single-column stacking below 80 columns.
 func RenderBanner(in BannerInfo, t Theme, width int) string {
+	return RenderBannerAnimated(in, t, width, -1)
+}
+
+// RenderBannerAnimated renders the banner with the logo intro at phase
+// (0..1): the emblem fades up from the background along a diagonal sweep with
+// a soft highlight that settles into the exact static tones at phase 1.
+// phase < 0 renders the static banner. The logo art itself is unchanged.
+func RenderBannerAnimated(in BannerInfo, t Theme, width int, phase float64) string {
 	if width < 40 {
 		width = 40
 	}
@@ -162,7 +171,8 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 
 	renderLogoLines := func(w int) []string {
 		out := make([]string, 0, len(bannerLogo))
-		for _, ll := range bannerLogo {
+		toneHex := bannerLogoToneHex(t)
+		for row, ll := range bannerLogo {
 			lw := 0
 			for _, seg := range ll {
 				lw += ansi.StringWidth(seg.text)
@@ -180,6 +190,10 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 			var line strings.Builder
 			line.WriteString(strings.Repeat(" ", lpad))
 			for _, seg := range ll {
+				if phase >= 0 && phase < 1 && !t.NoColor {
+					line.WriteString(renderLogoIntroSegment(seg, row, toneHex, t, phase))
+					continue
+				}
 				line.WriteString(logoTones[seg.tone].Render(seg.text))
 			}
 			line.WriteString(strings.Repeat(" ", rpad))
@@ -351,6 +365,55 @@ func bannerLogoTones(t Theme) map[logoTone]lipgloss.Style {
 		logoBar1:    t.Secondary,
 		logoBar2:    t.Dim,
 	}
+}
+
+// bannerLogoToneHex returns the hex color behind each logo tone, mirroring
+// bannerLogoTones (Strong, Strong/Accent mid, Accent, Secondary, Dim).
+func bannerLogoToneHex(t Theme) map[logoTone]string {
+	sec := t.Palette.Secondary
+	if sec == "" {
+		sec = t.Palette.Text
+	}
+	return map[logoTone]string{
+		logoSunTop:  t.Palette.Strong,
+		logoSunMid:  mixHexColor(t.Palette.Strong, t.Palette.Accent, 0.5),
+		logoSunBase: t.Palette.Accent,
+		logoBar1:    sec,
+		logoBar2:    t.Palette.Dim,
+	}
+}
+
+// renderLogoIntroSegment renders one logo segment for the intro animation.
+// Each cell's color is derived only from palette colors: it fades from the
+// palette background to its tone and briefly mixes toward the palette text
+// color as the highlight passes.
+func renderLogoIntroSegment(seg logoSegment, row int, toneHex map[logoTone]string, t Theme, phase float64) string {
+	tone := toneHex[seg.tone]
+	bg := t.Palette.Bg
+	hi := t.Palette.Text
+	if _, _, _, ok := parseHexRGB(tone); !ok {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(tone)).Render(seg.text)
+	}
+	const maxDiag = 16 + 2*4
+	pos := phase*float64(maxDiag+8) - 4
+	var b strings.Builder
+	for col, r := range []rune(seg.text) {
+		if r == ' ' {
+			b.WriteRune(r)
+			continue
+		}
+		diag := float64(col + 2*row)
+		reveal := clamp01((pos - diag + 4) / 4)
+		c := tone
+		if bg != "" {
+			c = mixHexColor(bg, tone, reveal)
+		}
+		if d := math.Abs(diag - pos); d < 2.5 && hi != "" {
+			c = mixHexColor(c, hi, (1-d/2.5)*0.6)
+		}
+		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Render(string(r)))
+	}
+	return b.String()
 }
 
 func mixHexColor(a, b string, ratio float64) string {

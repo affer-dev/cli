@@ -149,6 +149,9 @@ type model struct {
 	diffSideTop        int
 	diffSingle         bool
 	diffShowHelp       bool
+	animFrame          int  // monotonically increasing animation frame (spinner ticks)
+	introFrame         int  // logo intro progress, 0..introFrames
+	introActive        bool // logo intro is playing
 }
 
 func newModel(app *App) model {
@@ -167,13 +170,18 @@ func newModel(app *App) model {
 		height:        defaultHeight,
 		histIdx:       -1,
 		renderCache:   NewRenderCache(),
+		introActive:   app != nil && app.AnimationsEnabled(),
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), loopTick(), func() tea.Msg {
+	cmds := []tea.Cmd{waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), loopTick(), func() tea.Msg {
 		return startupMsg{m.initialPrompt, m.showSessionPicker}
-	})
+	}}
+	if m.introActive {
+		cmds = append(cmds, introTick())
+	}
+	return tea.Batch(cmds...)
 }
 
 // loopTickMsg wakes the UI loop to check whether a /loop interval fired.
@@ -294,7 +302,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.spinnerScheduled = true
 		m.spinner = (m.spinner + 1) % len(spinnerFrames)
+		m.animFrame++
 		return m, spinnerTick()
+	case introTickMsg:
+		if !m.introActive {
+			return m, nil
+		}
+		m.introFrame++
+		if m.introFrame >= introFrames {
+			m.introActive = false // settle on the static logo; no more ticks
+			return m, nil
+		}
+		return m, introTick()
 	case catalogRefreshedMsg:
 		return m, nil
 	case compactDoneMsg:
@@ -1047,7 +1066,8 @@ func (m model) renderFooter(maxScrollOff int) string {
 
 	// Lead with one blank breathing line above footer controls.
 	footParts := []string{""}
-	if s := RenderStatus(m.app.VM, t, m.elapsed()); s != "" {
+	animate := m.app.AnimationsEnabled()
+	if s := RenderStatusAnimated(m.app.VM, t, m.elapsed(), m.animFrame, animate); s != "" {
 		footParts = append(footParts, s)
 	}
 	if m.req != nil {
@@ -1067,15 +1087,15 @@ func (m model) renderFooter(maxScrollOff int) string {
 		m.clampSlashIdx(matches)
 		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
 		if running {
-			footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
+			footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
 		}
 	} else if m.hasNoSlashMatchPopup() {
 		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
 		if running {
-			footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
+			footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
 		}
 	} else if running {
-		footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
+		footParts = append(footParts, RenderRunningHintAnimated(t, m.width, m.app.QueuedCount(), m.animFrame, animate))
 		// Keep one blank gap between streaming hint and combined status/composer block.
 		footParts = append(footParts, "")
 	}
@@ -1107,7 +1127,11 @@ func (m model) renderFooter(maxScrollOff int) string {
 		meter = strings.ReplaceAll(meter, fmt.Sprintf("$%.4f", cost), fmt.Sprintf("known $%.4f (partial; rates unknown)", cost))
 	}
 
-	footParts = append(footParts, renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter))
+	pulse := -1.0
+	if animate && running {
+		pulse = breathe(m.animFrame, 16)
+	}
+	footParts = append(footParts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, pulse))
 	return strings.Join(footParts, "\n")
 }
 
@@ -1117,7 +1141,11 @@ func (m model) layoutParts() (bodyLines []string, vpH int, footStr string) {
 	// Keep the welcome banner at the top of the scrollable transcript so
 	// scrolling up always reaches the header cleanly.
 	topBuf.WriteString(m.renderBanner(t))
-	conv := RenderConversationCached(m.app.VM, t, m.width, spinnerFrames[m.spinner], m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
+	spin := ""
+	if m.app.AnimationsEnabled() {
+		spin = spinnerFrames[m.spinner]
+	}
+	conv := RenderConversationCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
 	if conv != "" {
 		topBuf.WriteString("\n\n")
 		topBuf.WriteString(conv)
@@ -1232,7 +1260,7 @@ func (m model) renderBanner(t Theme) string {
 	if ag, ok := m.app.Cfg.Agents["main"]; ok {
 		in.Effort = ag.ReasoningEffort
 	}
-	return RenderBanner(in, t, m.width)
+	return RenderBannerAnimated(in, t, m.width, introPhase(m.introFrame, m.introActive))
 }
 
 func (m model) renderRequestPrompt() string {
