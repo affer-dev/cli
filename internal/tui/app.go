@@ -1312,7 +1312,11 @@ func (a *App) SetModel(ref string) {
 	if a.Agent != nil {
 		a.Agent.SetModel(ref)
 	}
-	_ = a.Store.SetSessionModel(a.sessionID, ref)
+	// Store is optional (headless/tests guard it elsewhere); a deferred
+	// session has no row yet and is created later with modelRef.
+	if a.Store != nil && !a.isSessionDeferred() {
+		_ = a.Store.SetSessionModel(a.SessionID(), ref)
+	}
 	a.recordModelChoice(ref)
 }
 
