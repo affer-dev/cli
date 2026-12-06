@@ -271,7 +271,8 @@ func (a *App) SaveProviderKey(provider, key string) (switchedTo string, err erro
 		}
 		store_, err := config.LoadAuth(path)
 		if err != nil {
-			store_ = config.AuthStore{}
+			// Don't overwrite an unreadable auth.json and lose other keys.
+			return "", fmt.Errorf("cannot read %s: %w", path, err)
 		}
 		store_[provider] = key
 		if err := config.SaveAuth(path, store_); err != nil {

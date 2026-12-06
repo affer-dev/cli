@@ -73,7 +73,11 @@ func (c *CLI) authLogin(args []string) int {
 	}
 	store_, err := config.LoadAuth(path)
 	if err != nil {
-		store_ = config.AuthStore{}
+		// LoadAuth already maps a missing file to an empty store; any other
+		// error (corrupt JSON, unreadable file) must not be "fixed" by
+		// overwriting auth.json and discarding every other saved key.
+		fmt.Fprintf(c.err(), "affer: cannot read %s: %v (fix or remove it, then retry)\n", path, err)
+		return ExitError
 	}
 	store_[provider] = key
 	if err := config.SaveAuth(path, store_); err != nil {
