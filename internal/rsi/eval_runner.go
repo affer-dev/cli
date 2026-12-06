@@ -198,7 +198,11 @@ func runSingleEvalCase(ec EvalCase, spec *harness.Spec) EvalCaseResult {
 		return res
 	}
 	for rel, content := range ec.Files {
-		dst := filepath.Join(workDir, filepath.FromSlash(rel))
+		dst, err := evalSeedPath(workDir, rel)
+		if err != nil {
+			fail(err.Error())
+			return res
+		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			fail(fmt.Sprintf("seed file dir %s: %v", rel, err))
 			return res
@@ -460,4 +464,16 @@ func (p *evalScriptProvider) capturedRequests() []ai.ChatRequest {
 	out := make([]ai.ChatRequest, len(p.reqs))
 	copy(out, p.reqs)
 	return out
+}
+
+// evalSeedPath resolves an eval case's seed-file key inside workDir. Eval
+// cases can come from a cloned repository (.affer/harness/evals), so keys that
+// are absolute or climb out with ".." must not write outside the sandbox.
+func evalSeedPath(workDir, rel string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if rel == "" || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" ||
+		clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("seed file %q: path must be relative and stay inside the eval workspace", rel)
+	}
+	return filepath.Join(workDir, clean), nil
 }
