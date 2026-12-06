@@ -385,21 +385,30 @@ func hasBashChain(cmd string) bool {
 // though Allow rules deliberately refuse chained commands.
 func bashDenyMatches(prefix, cmd string) bool {
 	for _, argv := range tools.ShellInvocations(cmd) {
-		if bashPrefixMatches(prefix, strings.Join(argv, " ")) {
+		// argv is already split into a single command, with quotes removed.
+		// Re-running the chain check on the joined words would treat a quoted
+		// metacharacter (rm -rf / "x;y") as a chain and let it evade the deny.
+		if bashPrefixMatchesWords(prefix, strings.Join(argv, " ")) {
 			return true
 		}
 	}
 	return false
 }
 func bashPrefixMatches(prefix, cmd string) bool {
+	if hasBashChain(strings.TrimSpace(cmd)) {
+		return false
+	}
+	return bashPrefixMatchesWords(prefix, cmd)
+}
+
+// bashPrefixMatchesWords is the word-boundary prefix match without the
+// chain rejection; callers must have split chains already.
+func bashPrefixMatchesWords(prefix, cmd string) bool {
 	prefix = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(prefix, ":*"), "*"))
 	if prefix == "" {
 		return false
 	}
 	cmdTrim := strings.TrimSpace(cmd)
-	if hasBashChain(cmdTrim) {
-		return false
-	}
 	pLow := strings.ToLower(prefix)
 	cLow := strings.ToLower(cmdTrim)
 	if cLow == pLow {
@@ -747,7 +756,13 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) (decisio
 	for _, r := range rules.Ask {
 		rt, rs := parseRule(r)
 		rt = restrictedTool(rt, call.Tool)
-		if applies, matched := matchRule(env, rt, rs, call); applies && (rs == "" || matched) && !injection {
+		applies, matched := matchRule(env, rt, rs, call)
+		if applies && rs != "" && (rt == "bash" || rt == "run_shell") {
+			// Like deny, an ask rule must fire for a matching command anywhere
+			// in a chain ("echo ok && rm x"); only allow rules refuse chains.
+			matched = bashDenyMatches(rs, argStr(call.Args, "command"))
+		}
+		if applies && (rs == "" || matched) && !injection {
 			if askFn != nil {
 				return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
 			}
