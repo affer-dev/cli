@@ -124,6 +124,7 @@ Exit codes: 0 ok · 1 error · 2 usage · 130 aborted (SIGINT)
 // Run parses global flags and dispatches to the subcommand.
 func (c *CLI) Run() int {
 	var positional []string
+	continueLast := false
 	for i := 0; i < len(c.Args); i++ {
 		a := c.Args[i]
 		// Global flags apply before the subcommand token; everything
@@ -134,7 +135,9 @@ func (c *CLI) Run() int {
 		}
 		switch {
 		case a == "-c" || a == "--continue":
-			positional = append(positional, "tui", "-c")
+			// Keep parsing global flags (affer -c --config x); the tui
+			// subcommand is assembled after the loop.
+			continueLast = true
 		case a == "--version" || a == "-V":
 			fmt.Fprintf(c.out(), "affer %s\n", Version)
 			return ExitOK
@@ -169,6 +172,9 @@ func (c *CLI) Run() int {
 		default:
 			positional = append(positional, a)
 		}
+	}
+	if continueLast {
+		positional = append([]string{"tui", "-c"}, positional...)
 	}
 	if c.DataDir != "" {
 		if c.Env == nil {

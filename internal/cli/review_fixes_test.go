@@ -33,3 +33,11 @@ func TestAuthLoginKeepsCorruptAuthFile(t *testing.T) {
 		t.Fatalf("auth.json was rewritten:\n%s", got)
 	}
 }
+
+// Global flags after -c/--continue must still be parsed as global flags.
+func TestContinueFlagKeepsParsingGlobalFlags(t *testing.T) {
+	code, out := runMain(t, "-c", "--version")
+	if code != ExitOK || !strings.Contains(out, "affer ") {
+		t.Fatalf("affer -c --version: code=%d out=%q", code, out)
+	}
+}
