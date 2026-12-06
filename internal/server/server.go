@@ -492,7 +492,12 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		Prompt    string `json:"prompt"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_json")
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, http.StatusBadRequest, "body_too_large")
+		} else {
+			writeErr(w, http.StatusBadRequest, "invalid_json")
+		}
 		return
 	}
 	if body.SessionID == "" || body.Prompt == "" {
@@ -505,11 +510,19 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	// Session ownership check.
 	if s.deps.Store != nil && body.SessionID != "" {
-		if sess, err := s.deps.Store.GetSession(body.SessionID); err == nil && sess != nil {
+		sess, err := s.deps.Store.GetSession(body.SessionID)
+		switch {
+		case err == nil && sess != nil:
 			if !sameProjectDir(sess.ProjectDir, s.deps.ProjectDir) {
 				writeErr(w, http.StatusForbidden, "forbidden")
 				return
 			}
+		case errors.Is(err, store.ErrNotFound):
+			// A new session id: the agent creates it under this project.
+		default:
+			// A failed lookup must not skip the ownership check (fail closed).
+			writeErr(w, http.StatusInternalServerError, "session_lookup_failed")
+			return
 		}
 	}
 	evs, err := s.deps.Runner.RunSession(r.Context(), body.SessionID, body.Prompt)
