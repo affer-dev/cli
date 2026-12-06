@@ -1167,16 +1167,25 @@ func (s *Store) RevertSession(id, beforeTurnID string) (int64, error) {
 		 WHERE si.session_id = ? AND st.ordinal >= ? AND si.message_id != ''`,
 		id, targetOrdinal,
 	)
-	var msgIDs []string
-	if err == nil {
-		for rows.Next() {
-			var mid string
-			if rows.Scan(&mid) == nil && mid != "" {
-				msgIDs = append(msgIDs, mid)
-			}
-		}
-		rows.Close()
+	if err != nil {
+		return 0, err
 	}
+	var msgIDs []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if mid != "" {
+			msgIDs = append(msgIDs, mid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
 
 	res, err := tx.Exec(`DELETE FROM session_turns WHERE session_id = ? AND ordinal >= ?`, id, targetOrdinal)
 	if err != nil {
@@ -1184,13 +1193,21 @@ func (s *Store) RevertSession(id, beforeTurnID string) (int64, error) {
 	}
 	removedTurns, _ := res.RowsAffected()
 
-	_, _ = tx.Exec(
+	// Every delete must succeed, or the deferred Rollback undoes the whole
+	// revert instead of committing a half-reverted session.
+	if _, err := tx.Exec(
 		`DELETE FROM session_items WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM session_turns WHERE session_id = ?) AND turn_id != ''`,
 		id, id,
-	)
+	); err != nil {
+		return 0, err
+	}
 	for _, mid := range msgIDs {
-		_, _ = tx.Exec(`DELETE FROM parts WHERE message_id = ?`, mid)
-		_, _ = tx.Exec(`DELETE FROM messages WHERE id = ? AND session_id = ?`, mid, id)
+		if _, err := tx.Exec(`DELETE FROM parts WHERE message_id = ?`, mid); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM messages WHERE id = ? AND session_id = ?`, mid, id); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
