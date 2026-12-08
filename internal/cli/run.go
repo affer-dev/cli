@@ -8,32 +8,22 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
-	"github.com/affer-dev/affer/internal/checkpoint"
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
-	afercontext "github.com/affer-dev/affer/internal/context"
-	"github.com/affer-dev/affer/internal/eventbus"
-	"github.com/affer-dev/affer/internal/harness"
-	"github.com/affer-dev/affer/internal/hooks"
-	"github.com/affer-dev/affer/internal/lsp"
-	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/runtime"
 	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
-	"github.com/affer-dev/affer/internal/subagents"
-	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
 	"github.com/affer-dev/affer/internal/tui"
 )
@@ -304,13 +294,6 @@ type RunResult struct {
 // RunOnce executes a single-turn agent run, writing output per format.
 // The returned int is the process exit code.
 func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) (RunResult, int) {
-	st, err := store.Open(dbPath(cfg))
-	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
-		return RunResult{}, ExitError
-	}
-	defer st.Close()
-
 	if flags != nil && flags.Offline {
 		c.Offline = true
 		cp := *cfg
@@ -320,29 +303,10 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		cp.Telemetry.Endpoint = ""
 		cfg = &cp
 	}
-
-	model := c.resolveModel(cfg, flags.Model, st)
-	if model == "" {
-		fmt.Fprintln(c.err(), "affer: no model configured and no connected provider found; pass --model <provider/id>, set \"model\" in affer.json, or run `affer auth login <provider>`")
-		return RunResult{}, ExitError
-	}
-	// Fail fast if the resolved primary provider/key cannot be resolved.
-	initProv, _, err := c.resolveProvider(cfg, model)
-	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
-		return RunResult{}, ExitError
-	}
-	_ = initProv.Close()
-	if !flags.Ephemeral {
-		modelselect.RecordRecentModel(c.effectiveDataDir(cfg), model)
-	}
-
-	sandboxMode := cfg.Sandbox.Mode
 	if flags != nil && flags.SandboxMode != "" {
 		cp := *cfg
 		cp.Sandbox.Mode = flags.SandboxMode
 		cfg = &cp
-		sandboxMode = flags.SandboxMode
 	}
 	if flags != nil && flags.MapBudgetSet {
 		cp := *cfg
@@ -352,113 +316,56 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 
 	root := projectDir()
 	warnUntrustedProject(c, cfg)
-	auth, _ := config.LoadAuth(paths.AuthPath())
-	titleModel := cfg.Agents["title"].Model.String()
-	if agCfg, ok := cfg.Agents["title"]; ok && !agCfg.Model.IsZero() {
-		titleModel = agCfg.Model.String()
-	} else if titleModel != "" && !modelselect.IsModelConnected(cfg, auth, titleModel) {
-		titleModel = ""
-	}
-	summarizerModel := cfg.SmallModel.String()
-	if agCfg, ok := cfg.Agents["summarizer"]; ok && !agCfg.Model.IsZero() {
-		summarizerModel = agCfg.Model.String()
-	} else if !modelselect.IsModelConnected(cfg, auth, summarizerModel) {
-		summarizerModel = model
-	}
-
-	perm := buildPermissionEngine(cfg, flags, root)
-	bus := eventbus.NewBus()
-	defer bus.Close()
 	if c.telemetry == nil {
 		c.telemetry = c.newTelemetry(cfg)
 	}
-	tel := c.telemetry
 
-	resolver := func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
-		if modelRef == "" {
-			modelRef = model
-		}
-		return c.resolveProvider(cfg, modelRef)
-	}
-	summarizer := makeAgentSummarizer(summarizerModel, resolver)
-
-	registry := tools.NewRegistry()
-	registerTaskProfiles(registry, root)
-	mcpClient := startMCPServers(ctx, cfg, flags.MCPConfig, registry)
-	if mcpClient != nil {
-		defer mcpClient.Close()
-	}
-	lspMgr := startLSPServers(ctx, root, cfg)
-	if lspMgr != nil {
-		defer lspMgr.Close()
-	}
-
-	loadHarness := func() *harness.Spec {
-		return harness.LoadForProject(root)
-	}
-	spec := loadHarness()
-
-	addDirs := append([]string(nil), cfg.Permissions.AdditionalDirectories...)
-	addDirs = append(addDirs, flags.AddDirs...)
-	memLoader := func(r string) ([]afercontext.MemoryFile, error) {
-		return afercontext.Load(afercontext.Options{
-			Root:           r,
-			Home:           paths.GlobalConfigDir(),
-			ContextPaths:   cfg.ContextPaths,
-			AdditionalDirs: addDirs,
-		})
-	}
-
-	ag := agent.New(agent.Options{
-		Model:                model,
-		TitleModel:           titleModel,
-		System:               flags.SystemPrompt,
-		SystemAppend:         flags.AppendSystemPrompt,
-		MaxRounds:            flags.MaxTurns,
-		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
-		ProjectDir:           root,
-		ShellPath:            cfg.Shell.Path,
-		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
-		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
-		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
-		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
-		SandboxMode:          sandboxMode,
-		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
-		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
-		Stderr:               c.err(),
-		Store:                st,
-		Bus:                  bus,
-		ShellHooks:           parseHooksFromConfig(cfg.Hooks),
-		Perm:                 perm,
-		Registry:             registry,
-		DataDir:              c.effectiveDataDir(cfg),
-		MapBudget:            cfg.MapBudget,
-		Offline:              cfg.Offline,
-		AutoCompact:          cfg.AutoCompact,
-		Skills:               loadSkills(root),
-		Telemetry:            tel,
-		SessionKind:          "run",
-		Ephemeral:            flags.Ephemeral,
-		Hooks: agent.Hooks{
-			HarnessLoader:     loadHarness,
-			ResolveProvider:   resolver,
-			MemoryLoader:      memLoader,
-			SubtreeLoader:     afercontext.LoadSubtree,
-			CompactSummarizer: summarizer,
-			Diagnostics:       lspDiagnosticsFn(lspMgr),
-			OnBeforeFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-			},
-			OnFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
-				lspOnWriteFn(lspMgr)(p)
-			},
-			Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
-			TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
-			TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		},
+	rt, err := runtime.Assemble(ctx, runtime.Options{
+		Config:          cfg,
+		DataDir:         c.effectiveDataDir(cfg),
+		ProjectDir:      root,
+		Stderr:          c.err(),
+		SessionKind:     "run",
+		Originator:      "affer-cli",
+		Ephemeral:       flags.Ephemeral,
+		ExplicitModel:   flags.Model,
+		SystemPrompt:    flags.SystemPrompt,
+		SystemAppend:    flags.AppendSystemPrompt,
+		MaxRounds:       flags.MaxTurns,
+		ExtraMCPConfig:  flags.MCPConfig,
+		PermMode:        permissions.Mode(flags.PermMode),
+		SkipPerms:       flags.SkipPerms,
+		AllowedTools:    flags.AllowedTools,
+		DisallowedTools: flags.DisallowedTools,
+		AdditionalDirs:  flags.AddDirs,
+		Telemetry:       c.telemetry,
 	})
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return RunResult{}, ExitError
+	}
+	defer rt.Close()
+
+	st := rt.Store
+	model := rt.Model
+	perm := rt.Perm
+	spec := rt.Harness
+	ag := rt.Agent
+
+	if model == "" {
+		fmt.Fprintln(c.err(), "affer: no model configured and no connected provider found; pass --model <provider/id>, set \"model\" in affer.json, or run `affer auth login <provider>`")
+		return RunResult{}, ExitError
+	}
+	// Fail fast if the resolved primary provider/key cannot be resolved.
+	initProv, _, err := rt.ResolveProv(model)
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return RunResult{}, ExitError
+	}
+	_ = initProv.Close()
+	if !flags.Ephemeral {
+		modelselect.RecordRecentModel(rt.DataDir, model)
+	}
 
 	sessionID := flags.SessionID
 	if sessionID == "" {
@@ -627,40 +534,6 @@ func expandRunPrompt(root, raw string) (prompt, reject string, err error) {
 	return raw, "", nil
 }
 
-// buildPermissionEngine maps config permissions onto the engine.
-func buildPermissionEngine(cfg *config.Config, flags *RunFlags, root string) *permissions.Engine {
-	pc := permissions.Config{ToolModes: map[string]permissions.Mode{}, Root: root}
-	switch {
-	case flags != nil && flags.SkipPerms:
-		pc.Mode = permissions.ModeBypass
-	case flags != nil && flags.PermMode != "":
-		pc.Mode = permissions.Mode(flags.PermMode)
-	case cfg.Permissions.DefaultMode != "":
-		pc.Mode = permissions.Mode(cfg.Permissions.DefaultMode)
-	default:
-		pc.Mode = permissions.ModeDefault
-	}
-	allow := append([]string(nil), cfg.Permissions.Rules.Allow...)
-	deny := append([]string(nil), cfg.Permissions.Rules.Deny...)
-	addDirs := append([]string(nil), cfg.Permissions.AdditionalDirectories...)
-	if flags != nil {
-		allow = append(allow, flags.AllowedTools...)
-		deny = append(deny, flags.DisallowedTools...)
-		addDirs = append(addDirs, flags.AddDirs...)
-	}
-	pc.Rules = permissions.Rules{
-		Allow: allow,
-		Ask:   cfg.Permissions.Rules.Ask,
-		Deny:  deny,
-	}
-	pc.BashAllow = cfg.Permissions.BashAllow
-	pc.AdditionalDirs = addDirs
-	for tool, mode := range cfg.Permissions.Modes {
-		pc.ToolModes[tool] = permissions.Mode(mode)
-	}
-	return &permissions.Engine{Cfg: pc, Session: &permissions.Session{Allowed: map[string]bool{}}}
-}
-
 // consumeEvents drains the agent event channel and renders output.
 func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, flags *RunFlags) RunResult {
 	var res RunResult
@@ -734,359 +607,8 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 	return res
 }
 
-func parseHooksFromConfig(raw map[string]any) []hooks.Hook {
-	var out []hooks.Hook
-	for event, v := range raw {
-		list, ok := v.([]any)
-		if !ok {
-			continue
-		}
-		for _, item := range list {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			h := hooks.Hook{Event: hooks.Event(event)}
-			if s, ok := m["command"].(string); ok {
-				h.Command = s
-			}
-			if s, ok := m["matcher"].(string); ok {
-				h.ToolName = s
-			} else if s, ok := m["toolName"].(string); ok {
-				h.ToolName = s
-			}
-			if n, ok := m["timeout"].(float64); ok {
-				h.Timeout = int(n)
-			}
-			if h.Command != "" {
-				out = append(out, h)
-			}
-		}
-	}
-	return out
-}
-
 func makeAgentSummarizer(modelRef string, resolver func(string) (ai.Provider, schema.ModelPrice, error)) compact.Summarizer {
-	if modelRef == "" || resolver == nil {
-		return nil
-	}
-	return func(ctx context.Context, transcript string) (string, error) {
-		prov, price, err := resolver(modelRef)
-		if err != nil {
-			return "", err
-		}
-		defer prov.Close()
-		_, modelID := ai.ParseModelRef(modelRef)
-		maxTokens := price.DefaultMaxTokens
-		if maxTokens <= 0 {
-			maxTokens = 8192
-		}
-		stream, err := prov.Chat(ctx, ai.ChatRequest{
-			Model: modelID,
-			System: "Summarize the conversation transcript for context continuation. " +
-				"Preserve key decisions, file paths, and open tasks. Be concise.",
-			Messages: []schema.Message{{
-				ID: newSessionID(), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),
-				Parts: []schema.Part{{ID: newSessionID(), Type: schema.PartText, Text: transcript}},
-			}},
-			MaxTokens: maxTokens,
-		})
-		if err != nil {
-			return "", err
-		}
-		return compact.CollectSummary(ctx, stream)
-	}
-}
-
-func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, registry *tools.Registry) *mcp.Client {
-	cfgs := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
-	for _, name := range sortedKeys(cfg.MCPServers) {
-		if mc := toMCPServerConfig(name, cfg.MCPServers[name]); mc.Transport != "" {
-			cfgs = append(cfgs, mc)
-		}
-	}
-	if mcpConfig != "" {
-		raw := strings.TrimSpace(mcpConfig)
-		var data []byte
-		if strings.HasPrefix(raw, "{") {
-			data = []byte(raw)
-		} else if b, err := os.ReadFile(raw); err == nil {
-			data = b
-		}
-		if len(data) > 0 {
-			var doc struct {
-				MCPServers map[string]*config.MCPServerConfig `json:"mcpServers"`
-			}
-			if json.Unmarshal(data, &doc) == nil && len(doc.MCPServers) > 0 {
-				for _, name := range sortedKeys(doc.MCPServers) {
-					if mc := toMCPServerConfig(name, doc.MCPServers[name]); mc.Transport != "" {
-						cfgs = append(cfgs, mc)
-					}
-				}
-			}
-		}
-	}
-	if len(cfgs) == 0 {
-		return nil
-	}
-	client := mcp.NewClient()
-	client.ConnectAll(ctx, cfgs, 0)
-	mcpTools := client.Tools()
-	deferTools := tools.ShouldDeferMCPTools(len(mcpTools))
-	for _, t := range mcpTools {
-		mt := t
-		def := tools.Def{Name: mt.Name, Server: mt.Server, Description: mt.Description, Params: mt.Schema}
-		impl := func(tc *tools.Context, args map[string]any) tools.Result {
-			cctx, cancel := context.WithTimeout(tc.GoContext(), 300*time.Second)
-			defer cancel()
-			callResult, callErr := client.CallToolResult(cctx, mt.Name, args)
-			materialized, materializeErr := callResult.Materialize(tc.OutputDir, tc.SupportsImages)
-			out := tools.Result{
-				Output:      materialized.Output,
-				Attachments: materialized.Attachments,
-				IsErr:       materialized.IsError || callErr != nil || materializeErr != nil,
-			}
-			// CallToolResult preserves a server error payload while returning its
-			// transport/RPC error. Keep both so the model sees the payload and the
-			// reason the call was classified as failed.
-			if callErr != nil {
-				if out.Output != "" {
-					out.Output += "\n" + callErr.Error()
-				} else {
-					out.Output = callErr.Error()
-				}
-			}
-			return out
-		}
-		if deferTools {
-			registry.AddDeferred(def, impl)
-		} else {
-			registry.Add(def, impl)
-		}
-	}
-	return client
-}
-
-func startLSPServers(ctx context.Context, root string, cfg *config.Config) *lsp.Manager {
-	if len(cfg.LSP) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(cfg.LSP))
-	for k := range cfg.LSP {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	var cfgs []lsp.ServerConfig
-	for _, name := range names {
-		m := cfg.LSP[name]
-		cmdStr, _ := m["command"].(string)
-		if cmdStr == "" {
-			continue
-		}
-		var args []string
-		if rawArgs, ok := m["args"].([]any); ok {
-			for _, a := range rawArgs {
-				if s, ok := a.(string); ok {
-					args = append(args, s)
-				}
-			}
-		}
-		cfgs = append(cfgs, lsp.ServerConfig{Name: name, Command: cmdStr, Args: args})
-	}
-	if len(cfgs) == 0 {
-		return nil
-	}
-	mgr := lsp.NewManager(root)
-	mgr.StartAll(ctx, cfgs)
-	return mgr
-}
-
-func lspDiagnosticsFn(mgr *lsp.Manager) func(string) (string, error) {
-	if mgr == nil {
-		return nil
-	}
-	return func(path string) (string, error) {
-		return mgr.GetDiagnostics(path), nil
-	}
-}
-
-func lspOnWriteFn(mgr *lsp.Manager) func(string) {
-	if mgr == nil {
-		return nil
-	}
-	return func(path string) {
-		uri := lsp.PathToURI(path)
-		if b, err := os.ReadFile(path); err == nil {
-			text, decodeErr := tools.DecodeText(b)
-			if decodeErr != nil {
-				// LSP positions are UTF-8 text. Do not broadcast undecoded bytes
-				// as if they were valid source; the next diagnostics request can
-				// retry after the file becomes decodable.
-				return
-			}
-			mgr.DidOpenAll(uri, "", text)
-			mgr.DidChangeAll(uri, text)
-			mgr.DidSaveAll(uri)
-		}
-	}
-}
-
-func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(string, string, string) (string, error) {
-	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver, cfg, tel...)
-	return func(description, prompt, agentName string) (string, error) {
-		return fn("", "", description, prompt, agentName)
-	}
-}
-
-func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(string, string, string, string, string) (string, error) {
-	fn := makeTaskFnWithContext(root, primaryModel, st, bus, perm, registry, resolver, cfg, tel...)
-	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		return fn(context.Background(), parentSessionID, parentTurnID, description, prompt, agentName)
-	}
-}
-
-func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(context.Context, string, string, string, string, string) (string, error) {
-	var rec *telemetry.Recorder
-	if len(tel) > 0 {
-		rec = tel[0]
-	}
-	return func(parentCtx context.Context, parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		def, ok := subagents.Get(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents"), agentName)
-		if !ok {
-			b := subagents.Builtin()
-			def = &b
-		}
-		model := def.Model
-		if model == "" {
-			model = primaryModel
-		}
-		child := agent.New(agent.Options{
-			Model:                model,
-			System:               def.System,
-			SystemAppend:         harness.DefaultTaskPrompt,
-			ProjectDir:           root,
-			ShellPath:            cfg.Shell.Path,
-			ShellArgs:            append([]string(nil), cfg.Shell.Args...),
-			BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
-			BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
-			BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
-			SandboxMode:          cfg.Sandbox.Mode,
-			SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
-			SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
-			Store:                st,
-			Bus:                  bus,
-			Perm:                 perm,
-			Registry:             registry,
-			MaxRounds:            def.MaxRounds,
-			MaxTokens:            cfg.AgentTuning(agentName).MaxTokens,
-			ReasoningEffort:      cfg.AgentTuning(agentName).ReasoningEffort,
-			IsSubagent:           true,
-			SessionAllowedTools:  def.Tools,
-			Skills:               loadSkills(root),
-			Telemetry:            rec,
-			SessionKind:          "subagent",
-			Hooks: agent.Hooks{
-				HarnessLoader:   func() *harness.Spec { return harness.LoadForProject(root) },
-				ResolveProvider: resolver,
-				OnBeforeFileWrite: func(sessionID, p string) {
-					_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-				},
-				OnFileWrite: func(sessionID, p string) {
-					_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
-				},
-			},
-		})
-		sessID := newSessionID()
-		now := time.Now().UnixMilli()
-		rootSessionID := sessID
-		depth := 0
-		if parentSessionID != "" {
-			rootSessionID = parentSessionID
-			depth = 1
-			if parent, perr := st.GetSession(parentSessionID); perr == nil {
-				if parent.SessionID != "" {
-					rootSessionID = parent.SessionID
-				}
-				depth = parent.AgentDepth + 1
-			}
-		}
-		if _, err := st.CreateSession(&schema.Session{
-			ID:              sessID,
-			ParentID:        parentSessionID,
-			ParentSessionID: rootSessionID,
-			SessionID:       rootSessionID,
-			Title:           description,
-			ProjectDir:      root,
-			Model:           model,
-			Source:          "subagent",
-			Originator:      "affer-cli",
-			HistoryMode:     "paginated",
-			AgentRole:       agentName,
-			AgentNickname:   description,
-			AgentDepth:      depth,
-			HarnessVersion:  harness.LoadForProject(root).Version,
-			TimeCreated:     now,
-			TimeUpdated:     now,
-			RecencyAt:       now,
-		}); err != nil {
-			return "", err
-		}
-		if parentSessionID != "" {
-			_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
-				ParentSessionID: parentSessionID,
-				ParentTurnID:    parentTurnID,
-				ChildSessionID:  sessID,
-				AgentRole:       agentName,
-				AgentNickname:   description,
-				Depth:           depth,
-				Status:          "running",
-				CreatedAt:       now,
-			})
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
-		defer cancel()
-		ch, err := child.RunSession(ctx, sessID, prompt, nil)
-		if err != nil {
-			if parentSessionID != "" {
-				_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
-					ParentSessionID: parentSessionID,
-					ParentTurnID:    parentTurnID,
-					ChildSessionID:  sessID,
-					AgentRole:       agentName,
-					AgentNickname:   description,
-					Depth:           depth,
-					Status:          "failed",
-				})
-			}
-			return "", err
-		}
-		summary, taskErr := agent.CollectTaskResult(ch)
-		status := "completed"
-		if taskErr != nil {
-			status = "failed"
-		}
-		if parentSessionID != "" {
-			_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
-				ParentSessionID: parentSessionID,
-				ParentTurnID:    parentTurnID,
-				ChildSessionID:  sessID,
-				AgentRole:       agentName,
-				AgentNickname:   description,
-				Depth:           depth,
-				Status:          status,
-			})
-		}
-		return summary, taskErr
-	}
-}
-
-// newSessionID mints a time-ordered UUIDv7 session id.
-func registerTaskProfiles(registry *tools.Registry, root string) {
-	profiles := map[string]string{}
-	for _, def := range subagents.LoadAll(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents")) {
-		profiles[def.Name] = def.Description
-	}
-	registry.SetTaskProfiles(profiles)
+	return runtime.MakeSummarizer(modelRef, resolver)
 }
 
 func newSessionID() string {

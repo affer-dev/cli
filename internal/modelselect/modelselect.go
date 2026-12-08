@@ -194,11 +194,12 @@ func ResolveInitial(opts ResolveOptions) string {
 		return exp
 	}
 	cfg := opts.Cfg
-	if cfg != nil && !cfg.Model.IsZero() && cfg.Model.String() != config.DefaultModel {
-		return cfg.Model.String()
-	}
-
 	auth, _ := config.LoadAuth(paths.AuthPath())
+	if cfg != nil && !cfg.Model.IsZero() && cfg.Model.String() != config.DefaultModel {
+		if !cfg.Offline || IsModelConnected(cfg, auth, cfg.Model.String()) {
+			return cfg.Model.String()
+		}
+	}
 
 	// Prefer recent connected models saved in tui-state.json.
 	st := LoadState(opts.DataDir)
@@ -222,13 +223,11 @@ func ResolveInitial(opts ResolveOptions) string {
 	// so passive no-auth presets like ollama don't eclipse unconfigured state unless
 	// explicitly used or configured in cfg.Providers).
 	for _, prov := range []string{"gemini", "openai", "openrouter", "anthropic", "groq", "deepseek"} {
-		if cp, ok := cfgProviders(cfg)[prov]; ok && cp != nil && cp.Disabled {
+		if !IsProviderConnected(cfg, auth, prov) {
 			continue
 		}
-		if config.ResolveKey(prov, cfg, auth, paths.AuthPath()).Key != "" {
-			if chosen := PickModelForProvider(cfg, opts.DataDir, prov, opts.SessionModels); chosen != "" {
-				return chosen
-			}
+		if chosen := PickModelForProvider(cfg, opts.DataDir, prov, opts.SessionModels); chosen != "" {
+			return chosen
 		}
 	}
 
@@ -242,6 +241,9 @@ func ResolveInitial(opts ResolveOptions) string {
 	sort.Strings(customNames)
 	for _, name := range customNames {
 		pc := cfgProviders(cfg)[name]
+		if cfg != nil && cfg.Offline && local.CheckEndpointAllowed(pc.BaseURL, true) != nil {
+			continue
+		}
 		hasKey := config.ResolveKey(name, cfg, auth, paths.AuthPath()).Key != ""
 		hasLocal := pc.BaseURL != "" && (ai.Presets[name].NoAuth || len(pc.Models) > 0)
 		if (hasKey || hasLocal) && len(pc.Models) > 0 {

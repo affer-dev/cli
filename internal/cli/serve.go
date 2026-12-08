@@ -6,18 +6,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/affer-dev/affer/internal/agent"
-	"github.com/affer-dev/affer/internal/ai"
-	"github.com/affer-dev/affer/internal/checkpoint"
-	afercontext "github.com/affer-dev/affer/internal/context"
-	"github.com/affer-dev/affer/internal/eventbus"
-	"github.com/affer-dev/affer/internal/harness"
-	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/runtime"
 	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/server"
-	"github.com/affer-dev/affer/internal/store"
-	"github.com/affer-dev/affer/internal/tools"
 )
 
 // cmdServe implements `affer serve [--port N] [--sandbox <mode>] [--map-budget <n>]`.
@@ -105,104 +97,33 @@ func (c *CLI) cmdServe(args []string) int {
 		cp.Telemetry.Endpoint = ""
 		cfg = &cp
 	}
-	st, err := store.Open(dbPath(cfg))
-	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
-		return ExitError
-	}
-	defer st.Close()
-
-	root := projectDir()
-	model := c.resolveModel(cfg, "", st)
-	perm := buildPermissionEngine(cfg, nil, root)
-	bus := eventbus.NewBus()
-	defer bus.Close()
 	if c.telemetry == nil {
 		c.telemetry = c.newTelemetry(cfg)
 	}
-	tel := c.telemetry
-	registry := tools.NewRegistry()
-	registerTaskProfiles(registry, root)
-	ctx := context.Background()
-	mcpClient := startMCPServers(ctx, cfg, "", registry)
-	if mcpClient != nil {
-		defer mcpClient.Close()
-	}
-	lspMgr := startLSPServers(ctx, root, cfg)
-	if lspMgr != nil {
-		defer lspMgr.Close()
-	}
 
-	resolver := func(modelRef string) (ai.Provider, aiPrice, error) {
-		return resolveVia(cfg, modelRef)
-	}
-	summarizerModel := cfg.SmallModel.String()
-	if agCfg, ok := cfg.Agents["summarizer"]; ok && !agCfg.Model.IsZero() {
-		summarizerModel = agCfg.Model.String()
-	}
-	memLoader := func(r string) ([]afercontext.MemoryFile, error) {
-		return afercontext.Load(afercontext.Options{
-			Root:           r,
-			Home:           paths.GlobalConfigDir(),
-			ContextPaths:   cfg.ContextPaths,
-			AdditionalDirs: cfg.Permissions.AdditionalDirectories,
-		})
-	}
-	ag := agent.New(agent.Options{
-		Model:                model,
-		TitleModel:           cfg.Agents["title"].Model.String(),
-		SystemAppend:         "You are running in HTTP server mode.",
-		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
-		ProjectDir:           root,
-		ShellPath:            cfg.Shell.Path,
-		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
-		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
-		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
-		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
-		SandboxMode:          cfg.Sandbox.Mode,
-		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
-		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
-		Stderr:               c.err(),
-		Store:                st,
-		Bus:                  bus,
-		ShellHooks:           parseHooksFromConfig(cfg.Hooks),
-		Perm:                 perm,
-		Registry:             registry,
-		AutoCompact:          cfg.AutoCompact,
-		Skills:               loadSkills(root),
-		DataDir:              c.effectiveDataDir(cfg),
-		MapBudget:            cfg.MapBudget,
-		Offline:              cfg.Offline,
-		Telemetry:            tel,
-		SessionKind:          "serve",
-		Hooks: agent.Hooks{
-			HarnessLoader:     func() *harness.Spec { return harness.LoadForProject(root) },
-			ResolveProvider:   resolver,
-			MemoryLoader:      memLoader,
-			SubtreeLoader:     afercontext.LoadSubtree,
-			CompactSummarizer: makeAgentSummarizer(summarizerModel, resolver),
-			Diagnostics:       lspDiagnosticsFn(lspMgr),
-			OnBeforeFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-			},
-			OnFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
-				lspOnWriteFn(lspMgr)(p)
-			},
-			Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
-			TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
-			TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
-			AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
-				return permissions.TierDeny, server.ErrPermissionRequired
-			},
+	rt, err := runtime.Assemble(context.Background(), runtime.Options{
+		Config:       cfg,
+		DataDir:      c.effectiveDataDir(cfg),
+		ProjectDir:   projectDir(),
+		Stderr:       c.err(),
+		SessionKind:  "serve",
+		Originator:   "affer-cli",
+		SystemAppend: "You are running in HTTP server mode.",
+		Telemetry:    c.telemetry,
+		AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+			return permissions.TierDeny, server.ErrPermissionRequired
 		},
 	})
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	defer rt.Close()
 
 	srv := server.New(server.ServerDeps{
-		Runner:     server.RealAgent{A: ag},
-		Store:      st,
-		ProjectDir: root,
+		Runner:     server.RealAgent{A: rt.Agent},
+		Store:      rt.Store,
+		ProjectDir: rt.ProjectDir,
 	})
 	fmt.Fprintf(c.out(), "affer server listening on 127.0.0.1:%d\n", port)
 	if err := srv.Serve(port); err != nil {

@@ -115,7 +115,7 @@ func (c *CLI) cmdTUI(args []string) int {
 	}
 	opts := tui.Options{
 		Config:        cfg,
-		DataDir:       c.DataDir,
+		DataDir:       c.effectiveDataDir(cfg),
 		SessionID:     sessionID,
 		Ephemeral:     ephemeral,
 		InitialPrompt: strings.Join(prompt, " "),

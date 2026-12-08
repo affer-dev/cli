@@ -233,11 +233,18 @@ func (c *CLI) Run() int {
 		positional = append([]string{"tui", "-c"}, positional...)
 	}
 	if c.DataDir != "" {
-		if c.Env == nil {
-			os.Setenv("AFFER_DATA_DIR", c.DataDir)
-		} else {
+		if c.Env != nil {
 			c.Env["AFFER_DATA_DIR"] = c.DataDir
 		}
+		prevDataDir, hadPrevDataDir := os.LookupEnv("AFFER_DATA_DIR")
+		_ = os.Setenv("AFFER_DATA_DIR", c.DataDir)
+		defer func() {
+			if hadPrevDataDir {
+				_ = os.Setenv("AFFER_DATA_DIR", prevDataDir)
+			} else {
+				_ = os.Unsetenv("AFFER_DATA_DIR")
+			}
+		}()
 	}
 	if _, ok := os.LookupEnv("NO_COLOR"); ok {
 		c.NoColor = true

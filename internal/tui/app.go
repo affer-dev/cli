@@ -13,7 +13,6 @@ import (
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
-	"github.com/affer-dev/affer/internal/checkpoint"
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
@@ -21,11 +20,11 @@ import (
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
-	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/lsp"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/runtime"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/skills"
 	"github.com/affer-dev/affer/internal/store"
@@ -72,6 +71,7 @@ type App struct {
 	Skills           []skills.Skill
 	Harness          *harness.Spec
 
+	rt         *runtime.Runtime
 	permEngine *permissions.Engine
 	dataDir    string
 	bus        *eventbus.Bus
@@ -169,35 +169,16 @@ func NewApp(opts Options) (*App, error) {
 	if pr := paths.FindProjectRoot(root); pr != "" {
 		root = pr
 	}
-	dataDir := opts.DataDir
-	if dataDir == "" {
-		dataDir = cfg.Data.Directory
-	}
-	if dataDir == "" {
-		dataDir = paths.DataDir()
-	}
-	st, err := store.Open(paths.DefaultDBPath(dataDir))
-	if err != nil {
-		return nil, err
-	}
+	dataDir := runtime.EffectiveDataDir(opts.DataDir, cfg)
 
 	app := &App{
-		Cfg:       cfg,
-		Store:     st,
-		VM:        NewViewModel(),
-		sessionID: opts.SessionID,
-		Root:      root,
-		dataDir:   dataDir,
-		catalog:   ai.EffectiveCatalog(dataDir),
-		bus:       eventbus.NewBus(),
-		telemetry: func() *telemetry.Recorder {
-			if cfg.Offline {
-				return nil
-			}
-			return telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion)
-		}(),
+		Cfg:           cfg,
+		VM:            NewViewModel(),
+		sessionID:     opts.SessionID,
+		Root:          root,
+		dataDir:       dataDir,
+		catalog:       ai.EffectiveCatalog(dataDir),
 		themeName:     cfg.TUI.Theme,
-		modelRef:      pickInitialModel(cfg, dataDir, st),
 		effort:        cfg.AgentTuning("main").ReasoningEffort,
 		effortDefault: cfg.AgentTuning("main").ReasoningEffort,
 		ephemeral:     opts.Ephemeral,
@@ -207,16 +188,63 @@ func NewApp(opts Options) (*App, error) {
 	if len(app.catalog) == 0 {
 		app.catalog = ai.AllBuiltinCatalog()
 	}
-	if app.telemetry != nil && app.telemetry.NoticePending() {
-		app.telemetry.MarkNoticeShown()
-		app.VM.AddNotice("telemetry: " + telemetry.DefaultNotice)
-	}
 	app.Theme = GetTheme(app.themeName)
 	if app.themeName == "" {
 		app.themeName = config.DefaultTheme
 	}
-	app.resolveProv = app.providerResolver(dataDir)
 
+	rt, err := runtime.Assemble(context.Background(), runtime.Options{
+		Config:           cfg,
+		DataDir:          dataDir,
+		ProjectDir:       root,
+		Stderr:           io.Discard,
+		SessionKind:      "tui",
+		Originator:       "affer-tui",
+		Ephemeral:        opts.Ephemeral,
+		ExplicitModel:    opts.ModelOverride,
+		PermMode:         pickInitialPermMode(cfg, dataDir),
+		MCPTimeout:       5 * time.Second,
+		LSPTimeout:       5 * time.Second,
+		TelemetryVersion: appVersion,
+		CatalogFn: func() map[string]schema.ModelPrice {
+			app.catalogMu.RLock()
+			defer app.catalogMu.RUnlock()
+			out := make(map[string]schema.ModelPrice, len(app.catalog))
+			for k, v := range app.catalog {
+				out[k] = v
+			}
+			return out
+		},
+		Ask:               app.askFn(),
+		AskPermission:     app.askPermissionFn(),
+		SessionIDFallback: app.SessionID,
+		ActiveModelFn:     func() string { app.mu.Lock(); defer app.mu.Unlock(); return app.modelRef },
+		HarnessLoader:     app.loadHarness,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	app.rt = rt
+	app.Cfg = rt.Config
+	app.Store = rt.Store
+	app.bus = rt.Bus
+	app.telemetry = rt.Telemetry
+	app.permEngine = rt.Perm
+	app.mcpClient = rt.MCP
+	app.lspMgr = rt.LSP
+	app.Harness = rt.Harness
+	app.Skills = rt.Skills
+	app.resolveProv = rt.ResolveProv
+	app.Agent = rt.Agent
+	app.modelRef = rt.Model
+
+	if app.telemetry != nil && app.telemetry.NoticePending() {
+		app.telemetry.MarkNoticeShown()
+		app.VM.AddNotice("telemetry: " + telemetry.DefaultNotice)
+	}
+
+	st := app.Store
 	if app.sessionID == "" {
 		app.sessionID = store.NewUUIDv7()
 	} else if resolved, rerr := st.ResolveSession(app.sessionID, root, true); rerr == nil {
@@ -228,8 +256,9 @@ func NewApp(opts Options) (*App, error) {
 	var loadedSess *schema.Session
 	if sess, err := st.GetSession(app.sessionID); err == nil {
 		loadedSess = sess
-		if sess.Model != "" {
+		if sess.Model != "" && opts.ModelOverride == "" {
 			app.modelRef = sess.Model
+			app.Agent.SetModel(app.modelRef)
 		}
 		app.inTok, app.outTok, app.cacheTok = sess.PromptTokens, sess.CompletionTokens, sess.CacheReadTokens
 		app.contextTok = int(sess.LastInputTokens)
@@ -249,122 +278,12 @@ func NewApp(opts Options) (*App, error) {
 		// conversation with a model (prevents saving empty unused sessions).
 		app.sessionDeferred = true
 	}
-
-	if opts.ModelOverride != "" {
-		app.modelRef = opts.ModelOverride
-	}
-	app.setupPermissions()
 	if loadedSess != nil {
 		app.restoreSessionPermissions(loadedSess)
 	}
 
-	summarizerModel := cfg.SmallModel.String()
-	if a, ok := cfg.Agents["summarizer"]; ok && !a.Model.IsZero() {
-		summarizerModel = a.Model.String()
-	} else if sp, _ := ai.ParseModelRef(summarizerModel); !app.HasProviderAuth(sp) {
-		summarizerModel = app.modelRef
-	}
-	titleModel := cfg.SmallModel.String()
-	if a, ok := cfg.Agents["title"]; ok && !a.Model.IsZero() {
-		titleModel = a.Model.String()
-	} else if tp, _ := ai.ParseModelRef(titleModel); !app.HasProviderAuth(tp) {
-		titleModel = ""
-	}
-
-	registry := tools.NewRegistry()
-	profiles := map[string]string{}
-	for _, def := range subagents.LoadAll(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents")) {
-		profiles[def.Name] = def.Description
-	}
-	registry.SetTaskProfiles(profiles)
-	if len(cfg.MCPServers) > 0 {
-		app.mcpClient = connectTUIMCP(cfg, registry)
-	}
-	if len(cfg.LSP) > 0 {
-		app.lspMgr = startTUILSP(root, cfg)
-	}
-
-	var diagFn func(string) (string, error)
-	var lspWriteFn func(string)
-	if app.lspMgr != nil {
-		mgr := app.lspMgr
-		diagFn = func(p string) (string, error) {
-			return mgr.GetDiagnostics(p), nil
-		}
-		lspWriteFn = func(p string) {
-			uri := lsp.PathToURI(p)
-			if b, err := os.ReadFile(p); err == nil {
-				text, decodeErr := tools.DecodeText(b)
-				if decodeErr != nil {
-					return
-				}
-				mgr.DidOpenAll(uri, "", text)
-				mgr.DidChangeAll(uri, text)
-				mgr.DidSaveAll(uri)
-			}
-		}
-	}
-	onWriteFn := func(p string) {
-		_, _ = checkpoint.SnapshotAfter(st, app.sessionID, "", p)
-		if lspWriteFn != nil {
-			lspWriteFn(p)
-		}
-	}
-
-	app.Harness = harness.LoadForProject(root)
-	loadedSkills := skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(root, ".affer", "skills"))
-	aopts := agent.Options{
-		Model:                app.modelRef,
-		TitleModel:           titleModel,
-		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
-		ProjectDir:           root,
-		ShellPath:            cfg.Shell.Path,
-		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
-		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
-		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
-		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
-		SandboxMode:          cfg.Sandbox.Mode,
-		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
-		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
-		Stderr:               io.Discard,
-		Store:                st,
-		Bus:                  app.bus,
-		Perm:                 app.permEngine,
-		Registry:             registry,
-		ShellHooks:           parseConfigHooks(cfg.Hooks),
-		DataDir:              dataDir,
-		MapBudget:            cfg.MapBudget,
-		Offline:              cfg.Offline,
-		AutoCompact:          cfg.AutoCompact,
-		Skills:               loadedSkills,
-		Telemetry:            app.telemetry,
-		SessionKind:          "tui",
-		Ephemeral:            app.ephemeral,
-		Hooks: agent.Hooks{
-			HarnessLoader:     app.loadHarness,
-			ResolveProvider:   app.resolveProv,
-			MemoryLoader:      app.memoryLoader(),
-			SubtreeLoader:     afercontext.LoadSubtree,
-			CompactSummarizer: app.makeSummarizer(summarizerModel),
-			Ask:               app.askFn(),
-			AskPermission:     app.askPermissionFn(),
-			Diagnostics:       diagFn,
-			OnBeforeFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-			},
-			OnFileWrite: func(_, p string) {
-				onWriteFn(p)
-			},
-			Task:            app.taskFn(registry),
-			TaskWithParent:  app.taskFnWithParent(registry),
-			TaskWithContext: app.taskFnWithContext(registry),
-		},
-	}
-	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
-	app.Skills = loadedSkills
-	app.mcpNames = listMCPServers(cfg)
+	app.mcpNames = listMCPServers(app.Cfg)
 	app.refreshQueuedCount()
 	return app, nil
 }
@@ -407,233 +326,24 @@ func (a *App) Close() {
 }
 
 func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
-	cfgs := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
-	for _, name := range listMCPServers(cfg) {
-		sc := cfg.MCPServers[name]
-		if sc == nil {
-			continue
-		}
-		mc := mcp.ServerConfig{
-			Name:      name,
-			Transport: sc.Transport,
-			Command:   sc.Command,
-			Args:      sc.Args,
-			Env:       sc.Env,
-			URL:       sc.URL,
-			Headers:   sc.Headers,
-			Disabled:  sc.Disabled,
-		}
-		if mc.Transport == "" {
-			if sc.Command != "" {
-				mc.Transport = "stdio"
-			} else if sc.URL != "" {
-				mc.Transport = "http"
-			}
-		}
-		cfgs = append(cfgs, mc)
-	}
-	if len(cfgs) == 0 {
-		return nil
-	}
-	c := mcp.NewClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c.ConnectAll(ctx, cfgs, 0)
-	mcpTools := c.Tools()
-	deferTools := tools.ShouldDeferMCPTools(len(mcpTools))
-	for _, t := range mcpTools {
-		mt := t
-		def := tools.Def{Name: mt.Name, Server: mt.Server, Description: mt.Description, Params: mt.Schema}
-		impl := func(tc *tools.Context, args map[string]any) tools.Result {
-			cctx, cc := context.WithTimeout(tc.GoContext(), 300*time.Second)
-			defer cc()
-			callResult, callErr := c.CallToolResult(cctx, mt.Name, args)
-			return materializeMCPToolResult(callResult, callErr, tc.OutputDir, tc.SupportsImages)
-		}
-		if deferTools {
-			registry.AddDeferred(def, impl)
-		} else {
-			registry.Add(def, impl)
-		}
-	}
-	return c
+	return runtime.StartMCPServers(ctx, cfg, "", registry)
 }
 
-// materializeMCPToolResult is the TUI/registry boundary for MCP content. It
-// deliberately keeps result text and attachments when the server reports an
-// error or binary conversion partially fails, so tools.ReplaySafe can spill
-// the complete text instead of receiving the legacy shortened projection.
 func materializeMCPToolResult(result mcp.ToolResult, callErr error, outputDir string, supportsImages bool) tools.Result {
-	materialized, conversionErr := result.Materialize(outputDir, supportsImages)
-	out := materialized.Output
-	if callErr != nil {
-		if out != "" {
-			out += "\n\n"
-		}
-		out += "MCP call failed: " + callErr.Error()
-	}
-	if conversionErr != nil {
-		if out == "" {
-			out = conversionErr.Error()
-		}
-		if !strings.Contains(out, conversionErr.Error()) {
-			out += "\n\n" + conversionErr.Error()
-		}
-	}
-	return tools.Result{Output: out, Attachments: materialized.Attachments, IsErr: materialized.IsError || callErr != nil || conversionErr != nil}
-}
-
-func startTUILSP(root string, cfg *config.Config) *lsp.Manager {
-	names := make([]string, 0, len(cfg.LSP))
-	for k := range cfg.LSP {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	var cfgs []lsp.ServerConfig
-	for _, name := range names {
-		m := cfg.LSP[name]
-		cmdStr, _ := m["command"].(string)
-		if cmdStr == "" {
-			continue
-		}
-		var args []string
-		if rawArgs, ok := m["args"].([]any); ok {
-			for _, a := range rawArgs {
-				if s, ok := a.(string); ok {
-					args = append(args, s)
-				}
-			}
-		}
-		cfgs = append(cfgs, lsp.ServerConfig{Name: name, Command: cmdStr, Args: args})
-	}
-	if len(cfgs) == 0 {
-		return nil
-	}
-	mgr := lsp.NewManager(root)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	mgr.StartAll(ctx, cfgs)
-	return mgr
-}
-
-// --- provider resolver ---
-
-func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
-	return func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
-		if strings.TrimSpace(modelRef) == "" {
-			return nil, schema.ModelPrice{}, fmt.Errorf("no model connected; run /connect or /model to choose a connected model")
-		}
-		provName, modelID := ai.ParseModelRef(modelRef)
-		if modelID == "" {
-			return nil, schema.ModelPrice{}, fmt.Errorf("invalid model ref %q", modelRef)
-		}
-		pcfg, preset := ai.Presets[provName]
-		if cp, ok := a.Cfg.Providers[provName]; ok && cp != nil {
-			if cp.BaseURL != "" {
-				pcfg.BaseURL = cp.BaseURL
-			}
-			if cp.Type != "" {
-				pcfg.Type = string(cp.Type)
-			}
-			if pcfg.Type == "" {
-				pcfg.Type = "openai-compatible"
-			}
-			pcfg.Name, pcfg.Headers, pcfg.Disabled = provName, cp.ResolveHeaders(os.Getenv), cp.Disabled
-			pcfg.APIKey = config.ResolveKey(provName, a.Cfg, nil, paths.AuthPath()).Key
-		} else {
-			if !preset {
-				return nil, schema.ModelPrice{}, fmt.Errorf("unknown provider %q", provName)
-			}
-			if key := config.ResolveKey(provName, a.Cfg, nil, paths.AuthPath()).Key; key != "" {
-				pcfg.APIKey = key
-			}
-		}
-		if err := local.CheckEndpointAllowed(pcfg.BaseURL, a.Cfg != nil && a.Cfg.Offline); err != nil {
-			return nil, schema.ModelPrice{}, err
-		}
-		catalog := ai.EffectiveCatalog(dataDir)
-		a.catalogMu.RLock()
-		catalog = ai.MergeCatalog(catalog, a.catalog)
-		a.catalogMu.RUnlock()
-		pcfg.Models = make(map[string]schema.ModelPrice)
-		for ref, metadata := range catalog {
-			providerName, id := ai.ParseModelRef(ref)
-			if providerName == provName {
-				pcfg.Models[id] = metadata
-			}
-		}
-		price, known := pcfg.Models[modelID]
-		if !known {
-			price.PricingUnknown = !pcfg.NoAuth
-			pcfg.Models[modelID] = price
-		}
-		if local.IsLocalProvider(provName, pcfg.BaseURL) {
-			price, _ = local.EnrichModelPrice(context.Background(), provName, pcfg.BaseURL, modelID, price, a.Cfg.MapBudget)
-			pcfg.Models[modelID] = price
-		}
-		prov, err := ai.NewProvider(pcfg)
-		if err != nil {
-			return nil, schema.ModelPrice{}, err
-		}
-		return prov, price, nil
-	}
+	return runtime.MaterializeMCPToolResult(result, callErr, outputDir, supportsImages)
 }
 
 func (a *App) makeSummarizer(modelRef string) compact.Summarizer {
-	if modelRef == "" {
-		return nil
-	}
-	return func(ctx context.Context, transcript string) (string, error) {
-		prov, price, err := a.resolveProv(modelRef)
-		if err != nil {
-			return "", err
-		}
-		defer prov.Close()
-		_, modelID := ai.ParseModelRef(modelRef)
-		maxTokens := price.DefaultMaxTokens
-		if maxTokens <= 0 {
-			maxTokens = 8192
-		}
-		stream, err := prov.Chat(ctx, ai.ChatRequest{
-			Model: modelID,
-			System: "Summarize the conversation transcript for context continuation. " +
-				"Preserve key decisions, file paths, and open tasks. Be concise.",
-			Messages: []schema.Message{{
-				ID: newID("msg"), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),
-				Parts: []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: transcript}},
-			}},
-			MaxTokens: maxTokens,
-		})
-		if err != nil {
-			return "", err
-		}
-		return compact.CollectSummary(ctx, stream)
-	}
+	return runtime.MakeSummarizer(modelRef, a.resolveProv)
 }
 
 // --- permissions ---
 
 func (a *App) setupPermissions() {
-	var pc config.PermissionsConfig
-	if a.Cfg != nil {
-		pc = a.Cfg.Permissions
-	}
 	mode := pickInitialPermMode(a.Cfg, a.dataDir)
-	toolModes := map[string]permissions.Mode{}
-	for t, m := range pc.Modes {
-		toolModes[t] = permissions.Mode(m)
-	}
-	a.permEngine = &permissions.Engine{
-		Cfg: permissions.Config{
-			Mode:           mode,
-			Rules:          permissions.Rules{Allow: pc.Rules.Allow, Ask: pc.Rules.Ask, Deny: pc.Rules.Deny},
-			BashAllow:      pc.BashAllow,
-			ToolModes:      toolModes,
-			AdditionalDirs: pc.AdditionalDirectories,
-			Root:           a.Root,
-		},
-		Session: &permissions.Session{Allowed: map[string]bool{}},
-	}
+	a.permEngine = runtime.BuildPermissionEngine(a.Cfg, a.Root, mode, false, nil, nil, nil)
 }
 
 func (a *App) ensurePermEngineLocked() {
@@ -752,47 +462,11 @@ func (a *App) askFn() func([]tools.AskQuestion) ([]tools.AskAnswer, error) {
 // --- memory / hooks / mcp ---
 
 func (a *App) memoryLoader() func(string) ([]afercontext.MemoryFile, error) {
-	return func(root string) ([]afercontext.MemoryFile, error) {
-		return afercontext.Load(afercontext.Options{
-			Root:           root,
-			Home:           paths.GlobalConfigDir(),
-			ContextPaths:   a.Cfg.ContextPaths,
-			AdditionalDirs: a.Cfg.Permissions.AdditionalDirectories,
-		})
-	}
+	return runtime.MemoryLoader(a.Cfg)
 }
 
-// parseConfigHooks converts cfg.Hooks (map[string]any) into hook list.
 func parseConfigHooks(raw map[string]any) []hooks.Hook {
-	var out []hooks.Hook
-	for event, v := range raw {
-		list, ok := v.([]any)
-		if !ok {
-			continue
-		}
-		for _, item := range list {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			h := hooks.Hook{Event: hooks.Event(event)}
-			if s, ok := m["command"].(string); ok {
-				h.Command = s
-			}
-			if s, ok := m["matcher"].(string); ok {
-				h.ToolName = s
-			} else if s, ok := m["toolName"].(string); ok {
-				h.ToolName = s
-			}
-			if n, ok := m["timeout"].(float64); ok {
-				h.Timeout = int(n)
-			}
-			if h.Command != "" {
-				out = append(out, h)
-			}
-		}
-	}
-	return out
+	return runtime.ParseConfigHooks(raw)
 }
 
 func listMCPServers(cfg *config.Config) []string {
@@ -802,155 +476,6 @@ func listMCPServers(cfg *config.Config) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// --- subagent task spawning ---
-
-func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentName string) (string, error) {
-	fn := a.taskFnWithParent(registry)
-	return func(description, prompt, agentName string) (string, error) {
-		return fn("", "", description, prompt, agentName)
-	}
-}
-
-func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-	fn := a.taskFnWithContext(registry)
-	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		return fn(context.Background(), parentSessionID, parentTurnID, description, prompt, agentName)
-	}
-}
-
-func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, string, string, string, string, string) (string, error) {
-	return func(parentCtx context.Context, parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		def, ok := subagents.Get(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(a.Root, ".affer", "agents"), agentName)
-		if !ok {
-			b := subagents.Builtin()
-			def = &b
-		}
-		model := def.Model
-		if model == "" {
-			model = a.modelRef
-		}
-		child := agent.New(agent.Options{
-			Model:                model,
-			System:               def.System,
-			SystemAppend:         harness.DefaultTaskPrompt,
-			ProjectDir:           a.Root,
-			ShellPath:            a.Cfg.Shell.Path,
-			ShellArgs:            append([]string(nil), a.Cfg.Shell.Args...),
-			BannedCommands:       append([]string(nil), a.Cfg.Bash.Banned...),
-			BashDefaultTimeoutMs: a.Cfg.Bash.DefaultTimeoutMs,
-			BashMaxTimeoutMs:     a.Cfg.Bash.MaxTimeoutMs,
-			SandboxMode:          a.Cfg.Sandbox.Mode,
-			SandboxAllowNet:      a.Cfg.Sandbox.AllowNetwork,
-			SandboxExtraDirs:     append([]string(nil), a.Cfg.Sandbox.ExtraWritable...),
-			Stderr:               io.Discard,
-			Store:                a.Store,
-			Bus:                  a.bus,
-			Perm:                 a.permEngine,
-			Registry:             registry,
-			MaxRounds:            def.MaxRounds,
-			MaxTokens:            a.Cfg.AgentTuning(agentName).MaxTokens,
-			ReasoningEffort:      a.Cfg.AgentTuning(agentName).ReasoningEffort,
-			IsSubagent:           true,
-			SessionAllowedTools:  def.Tools,
-			Skills:               skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(a.Root, ".affer", "skills")),
-			Telemetry:            a.telemetry,
-			SessionKind:          "subagent",
-			Ephemeral:            a.ephemeral,
-			Hooks: agent.Hooks{
-				HarnessLoader:   a.loadHarness,
-				ResolveProvider: a.resolveProv,
-				OnBeforeFileWrite: func(sessionID, p string) {
-					_, _ = checkpoint.SnapshotBefore(a.Store, sessionID, "", p)
-				},
-				OnFileWrite: func(sessionID, p string) {
-					_, _ = checkpoint.SnapshotAfter(a.Store, sessionID, "", p)
-				},
-			},
-		})
-		sessID := store.NewUUIDv7()
-		now := time.Now().UnixMilli()
-		rootID := sessID
-		depth := 0
-		if parentSessionID != "" {
-			rootID = parentSessionID
-			depth = 1
-			if parent, perr := a.Store.GetSession(parentSessionID); perr == nil {
-				if parent.SessionID != "" {
-					rootID = parent.SessionID
-				}
-				depth = parent.AgentDepth + 1
-			}
-		}
-		if _, err := a.Store.CreateSession(&schema.Session{
-			ID:              sessID,
-			ParentID:        parentSessionID,
-			ParentSessionID: rootID,
-			SessionID:       rootID,
-			Title:           description,
-			ProjectDir:      a.Root,
-			Model:           model,
-			Source:          "subagent",
-			Originator:      "affer-tui",
-			HistoryMode:     "paginated",
-			AgentRole:       agentName,
-			AgentNickname:   description,
-			AgentDepth:      depth,
-			HarnessVersion:  a.harnessVersion(),
-			TimeCreated:     now,
-			TimeUpdated:     now,
-			RecencyAt:       now,
-		}); err != nil {
-			return "", err
-		}
-		if parentSessionID != "" {
-			_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
-				ParentSessionID: parentSessionID,
-				ParentTurnID:    parentTurnID,
-				ChildSessionID:  sessID,
-				AgentRole:       agentName,
-				AgentNickname:   description,
-				Depth:           depth,
-				Status:          "running",
-				CreatedAt:       now,
-			})
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
-		defer cancel()
-		ch, err := child.RunSession(ctx, sessID, prompt, nil)
-		if err != nil {
-			if parentSessionID != "" {
-				_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
-					ParentSessionID: parentSessionID,
-					ParentTurnID:    parentTurnID,
-					ChildSessionID:  sessID,
-					AgentRole:       agentName,
-					AgentNickname:   description,
-					Depth:           depth,
-					Status:          "failed",
-				})
-			}
-			return "", err
-		}
-		summary, taskErr := agent.CollectTaskResult(ch)
-		status := "completed"
-		if taskErr != nil {
-			status = "failed"
-		}
-		if parentSessionID != "" {
-			_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
-				ParentSessionID: parentSessionID,
-				ParentTurnID:    parentTurnID,
-				ChildSessionID:  sessID,
-				AgentRole:       agentName,
-				AgentNickname:   description,
-				Depth:           depth,
-				Status:          status,
-			})
-		}
-		return summary, taskErr
-	}
 }
 
 // --- generation lifecycle ---
