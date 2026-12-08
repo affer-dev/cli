@@ -23,6 +23,7 @@ import (
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/telemetry"
@@ -59,6 +60,10 @@ type Options struct {
 	BannedCommands       []string
 	BashDefaultTimeoutMs int
 	BashMaxTimeoutMs     int
+	SandboxMode          string
+	SandboxAllowNet      bool
+	SandboxExtraDirs     []string
+	Sandbox              sandbox.Sandbox
 
 	Store           *storepkg.Store
 	Bus             *eventbus.Bus
@@ -543,7 +548,17 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		Banned:               append([]string(nil), a.opts.BannedCommands...),
 		BashDefaultTimeoutMs: a.opts.BashDefaultTimeoutMs,
 		BashMaxTimeoutMs:     a.opts.BashMaxTimeoutMs,
-		Shells:               a.shells,
+		SandboxMode:          a.opts.SandboxMode,
+		SandboxAllowNet:      a.opts.SandboxAllowNet,
+		SandboxExtraDirs:     append([]string(nil), a.opts.SandboxExtraDirs...),
+		Sandbox:              a.opts.Sandbox,
+		OnSandboxEvent: func(level, source, message string) {
+			if a.opts.Bus == nil {
+				return
+			}
+			a.opts.Bus.Publish(eventbus.Event{Level: level, Source: source, Message: message})
+		},
+		Shells: a.shells,
 	}
 	if opts.Perm != nil {
 		tctx.AdditionalDirs = opts.Perm.AdditionalDirsList()
@@ -565,7 +580,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}
 	}
 
-	recovered413 := false
+	recoveryLevel := 0
 	invalidRounds := 0
 	var contextTokens int64
 	lastErrTool := ""
@@ -743,7 +758,15 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			}
 		}
 
-		// Context exhausted: recover once, then retry the round.
+		// The provider reported the request does not fit. That is what
+		// auto-compact is for: condense autonomously instead of making the
+		// user find /compact after a failed turn.
+		if !status413 && errMsg != "" && ai.IsContextOverflow(errMsg) {
+			status413 = true
+		}
+
+		// Context exhausted: compact and retry, escalating when the request
+		// still does not fit.
 		if status413 {
 			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 				ModelRef:   opts.Model,
@@ -752,27 +775,41 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				RetryCount: retries,
 				LatencyMs:  time.Since(roundStart).Milliseconds(),
 			})
-			if recovered413 {
+			// Only the prompt itself is a dead end; an oversized thread can
+			// still be summarized and retried.
+			if errMsg != "" && ai.IsContextOverflow(errMsg) {
+				msg := "context window exhausted: this prompt does not fit the model window"
+				ev(schema.AgentEvent{Type: "error", Message: msg})
+				ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
+				return
+			}
+			if recoveryLevel == 0 {
+				ev(schema.AgentEvent{Type: "notice", Message: "context exhausted; recovering context"})
+			}
+			if recoveryLevel >= compact.RecoveryLevels {
 				msg := "context window exhausted again after recovery"
 				ev(schema.AgentEvent{Type: "error", Message: msg})
 				ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
 				return
 			}
-			recovered413 = true
-			ev(schema.AgentEvent{Type: "notice", Message: "context exhausted; recovering context (keepLastUserTurn)"})
+			// The first pass keeps the active turn so the retry round still
+			// sees its tool results; later passes fold everything because the
+			// kept turn was itself too large.
 			summ := opts.CompactSummarizer
 			if summ == nil {
 				summ = func(context.Context, string) (string, error) { return "", nil }
 			}
 			_, cerr := compact.RecoverContext(ctx, compact.Options{
 				Store: store, SessionID: sessionID, ContextWindow: price.ContextWindow,
-				Summarizer: summ, Price: price,
+				Summarizer: summ, Price: price, NoKeepLastUserTurn: recoveryLevel > 0,
 			})
 			if cerr != nil {
 				ev(schema.AgentEvent{Type: "error", Message: "context recovery failed: " + cerr.Error()})
 				ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: cerr.Error()})
 				return
 			}
+			recoveryLevel++
+			ev(schema.AgentEvent{Type: "compact", Message: "context exhausted; older turns replaced with a summary"})
 			reloadHistory() // compaction moved the summary boundary and re-appended the kept turn
 			continue        // retry the round
 		}

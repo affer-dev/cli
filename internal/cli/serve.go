@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
@@ -13,16 +14,19 @@ import (
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/server"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/tools"
 )
 
-// cmdServe implements `affer serve [--port N]`.
+// cmdServe implements `affer serve [--port N] [--sandbox <mode>]`.
 func (c *CLI) cmdServe(args []string) int {
 	port := 3457
+	sandboxMode := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		key, after, hasEq := strings.Cut(a, "=")
 		switch {
 		case a == "--port":
 			if i+1 >= len(args) {
@@ -36,6 +40,22 @@ func (c *CLI) cmdServe(args []string) int {
 				return ExitUsage
 			}
 			port = n
+		case key == "--sandbox":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(c.err(), "affer serve: --sandbox requires a value")
+					return ExitUsage
+				}
+				i++
+				val = args[i]
+			}
+			mode, err := sandbox.ParseMode(val)
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer serve: %v\n", err)
+				return ExitUsage
+			}
+			sandboxMode = string(mode)
 		default:
 			fmt.Fprintf(c.err(), "affer serve: unknown flag %q\n", a)
 			return ExitUsage
@@ -45,6 +65,11 @@ func (c *CLI) cmdServe(args []string) int {
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
+	}
+	if sandboxMode != "" {
+		cp := *cfg
+		cp.Sandbox.Mode = sandboxMode
+		cfg = &cp
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
@@ -102,6 +127,9 @@ func (c *CLI) cmdServe(args []string) int {
 		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
 		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
 		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		SandboxMode:          cfg.Sandbox.Mode,
+		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
+		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 		Store:                st,
 		Bus:                  bus,
 		Hooks:                parseHooksFromConfig(cfg.Hooks),

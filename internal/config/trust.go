@@ -177,8 +177,9 @@ func stripUntrustedProject(layer map[string]any) []string {
 	}
 
 	drop(layer, "hooks", "hooks")
-	drop(layer, "lsp", "lsp")     // LSP entries launch commands
-	drop(layer, "shell", "shell") // custom shell binary
+	drop(layer, "lsp", "lsp")         // LSP entries launch commands
+	drop(layer, "shell", "shell")     // custom shell binary
+	drop(layer, "sandbox", "sandbox") // prevent untrusted repo weakening sandbox or widening writable paths
 	drop(layer, "telemetry", "telemetry")
 
 	if bash, ok := layer["bash"].(map[string]any); ok {

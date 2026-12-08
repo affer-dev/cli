@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/sandbox"
 )
 
 const (
@@ -191,12 +193,143 @@ func shellFor(ctx *Context) string {
 	return findBash()
 }
 
-func shellCommand(ctx *Context, command string) *exec.Cmd {
+type preparedShellCmd struct {
+	cmd     *exec.Cmd
+	cleanup func()
+	backend string
+	mode    sandbox.Mode
+}
+
+func shellCommand(ctx *Context, command string) (*preparedShellCmd, error) {
 	args := []string{"-c", command}
 	if ctx != nil && len(ctx.ShellArgs) > 0 {
 		args = append(append([]string(nil), ctx.ShellArgs...), args...)
 	}
-	return exec.Command(shellFor(ctx), args...)
+	bin := shellFor(ctx)
+	if ctx == nil || strings.TrimSpace(ctx.SandboxMode) == "" {
+		return &preparedShellCmd{cmd: exec.Command(bin, args...), cleanup: func() {}, backend: "none"}, nil
+	}
+	mode, err := sandbox.ParseMode(ctx.SandboxMode)
+	if err != nil {
+		ctx.emitSandboxEvent("error", "sandbox", err.Error())
+		return nil, err
+	}
+	sb := ctx.Sandbox
+	if sb == nil {
+		sb = sandbox.Default()
+	}
+	execSpec, cleanup, err := sb.Prepare(ctx.GoContext(), sandbox.Spec{
+		WorkspaceRoot: ctx.Root,
+		Mode:          mode,
+		AllowNetwork:  ctx.SandboxAllowNet,
+		ExtraWritable: ctx.sandboxWritableDirs(),
+		Command:       bin,
+		Args:          args,
+	})
+	if cleanup == nil {
+		cleanup = func() {}
+	}
+	if err != nil {
+		cleanup()
+		ctx.emitSandboxEvent("error", "sandbox", err.Error())
+		return nil, err
+	}
+	if execSpec.Warning != "" {
+		ctx.warnSandboxOnce(execSpec.Warning)
+	}
+	cmd := exec.Command(execSpec.Program, execSpec.Args...)
+	if len(execSpec.Env) > 0 {
+		cmd.Env = mergeProcessEnv(os.Environ(), execSpec.Env)
+	}
+	return &preparedShellCmd{
+		cmd:     cmd,
+		cleanup: cleanup,
+		backend: execSpec.Backend,
+		mode:    mode,
+	}, nil
+}
+
+func (ctx *Context) sandboxWritableDirs() []string {
+	if ctx == nil {
+		return nil
+	}
+	ctx.dirsMu.RLock()
+	extra := append([]string(nil), ctx.AdditionalDirs...)
+	ctx.dirsMu.RUnlock()
+	out := make([]string, 0, len(ctx.SandboxExtraDirs)+len(extra))
+	out = append(out, ctx.SandboxExtraDirs...)
+	out = append(out, extra...)
+	return out
+}
+
+func (ctx *Context) emitSandboxEvent(level, source, message string) {
+	if ctx != nil && ctx.OnSandboxEvent != nil && message != "" {
+		ctx.OnSandboxEvent(level, source, message)
+	}
+}
+
+func (ctx *Context) warnSandboxOnce(msg string) {
+	if ctx == nil || msg == "" {
+		return
+	}
+	ctx.sandboxWarnOnce.Do(func() {
+		ctx.emitSandboxEvent("warn", "sandbox", msg)
+		errOut := ctx.Stderr
+		if errOut == nil {
+			errOut = os.Stderr
+		}
+		fmt.Fprintln(errOut, msg)
+	})
+}
+
+func mergeProcessEnv(base, overrides []string) []string {
+	idx := make(map[string]int, len(base))
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		idx[k] = len(out)
+		out = append(out, kv)
+	}
+	for _, kv := range overrides {
+		k, _, _ := strings.Cut(kv, "=")
+		if pos, ok := idx[k]; ok {
+			out[pos] = kv
+		} else {
+			idx[k] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func looksLikeSandboxDenial(output string) bool {
+	low := strings.ToLower(output)
+	for _, tok := range []string{
+		"read-only file system",
+		"permission denied",
+		"operation not permitted",
+		"sandbox-exec",
+		"bwrap",
+		"landlock",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func summarizeSandboxFailure(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			if len(line) > 200 {
+				return line[:200] + "..."
+			}
+			return line
+		}
+	}
+	return "non-zero exit under sandbox"
 }
 
 func shellTimeouts(ctx *Context) (time.Duration, time.Duration) {
@@ -232,7 +365,12 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		}
 	}
 
-	cmd := shellCommand(ctx, execCmd)
+	prep, err := shellCommand(ctx, execCmd)
+	if err != nil {
+		return Result{IsErr: true, Output: err.Error()}
+	}
+	defer prep.cleanup()
+	cmd := prep.cmd
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	var out captureBuffer
@@ -290,17 +428,25 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	if status != "" {
 		status = "\n" + status
 	}
+	rawOut := decodeConsoleOutput(out.String())
+	if runErr != nil && prep.backend != "none" && prep.mode != sandbox.ModeDangerFullAccess && looksLikeSandboxDenial(rawOut) {
+		ctx.emitSandboxEvent("warn", "sandbox.denial", fmt.Sprintf("command denied under sandbox (%s/%s): %s", prep.backend, prep.mode, summarizeSandboxFailure(rawOut)))
+	}
 	isErr := timedOut || canceled || runErr != nil
-	output := ctx.formatShellOutput(command, decodeConsoleOutput(out.String()), isErr, status)
+	output := ctx.formatShellOutput(command, rawOut, isErr, status)
 	return Result{IsErr: isErr, Output: output}
 }
 
 func runBackground(ctx *Context, command string) Result {
+	prep, err := shellCommand(ctx, command)
+	if err != nil {
+		return Result{IsErr: true, Output: err.Error()}
+	}
+	cmd := prep.cmd
 	ctx.Shells.mu.Lock()
 	ctx.Shells.pruneExpiredLocked("")
 	ctx.Shells.seq++
 	id := fmt.Sprintf("shell_%d", ctx.Shells.seq)
-	cmd := shellCommand(ctx, command)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	entry := &ShellEntry{ID: id, cmd: cmd, buf: &ringBuf{}, running: true, StartedAt: time.Now()}
@@ -308,6 +454,7 @@ func runBackground(ctx *Context, command string) Result {
 	cmd.Stderr = entry.buf
 	if err := cmd.Start(); err != nil {
 		ctx.Shells.mu.Unlock()
+		prep.cleanup()
 		return Result{IsErr: true, Output: err.Error()}
 	}
 	entry.pg = assignProcessGroup(cmd)
@@ -329,6 +476,11 @@ func runBackground(ctx *Context, command string) Result {
 			_, _ = entry.buf.Write([]byte("\n[exit: " + err.Error() + "]"))
 		}
 		ctx.Shells.mu.Unlock()
+		outStr, _ := entry.buf.readFrom(0)
+		if err != nil && prep.backend != "none" && prep.mode != sandbox.ModeDangerFullAccess && looksLikeSandboxDenial(outStr) {
+			ctx.emitSandboxEvent("warn", "sandbox.denial", fmt.Sprintf("background command denied under sandbox (%s/%s): %s", prep.backend, prep.mode, summarizeSandboxFailure(outStr)))
+		}
+		prep.cleanup()
 	}()
 	return Result{Output: fmt.Sprintf("started in background as %s (use bash_output to poll)", id)}
 }

@@ -260,6 +260,16 @@ type TelemetryConfig struct {
 	Endpoint string `json:"endpoint,omitempty"` // Cloudflare Worker ingest URL
 }
 
+// ValidSandboxModes lists the supported command sandbox modes.
+var ValidSandboxModes = []string{"read-only", "workspace-write", "danger-full-access"}
+
+// SandboxConfig configures OS-level containment for spawned shell commands.
+type SandboxConfig struct {
+	Mode          string   `json:"mode,omitempty"`          // read-only | workspace-write | danger-full-access
+	AllowNetwork  bool     `json:"allowNetwork,omitempty"`  // permit network access inside sandbox
+	ExtraWritable []string `json:"extraWritable,omitempty"` // extra paths writable in workspace-write mode
+}
+
 // Config is the fully resolved affer configuration.
 type Config struct {
 	Schema       string                      `json:"$schema,omitempty"`
@@ -273,6 +283,7 @@ type Config struct {
 	TUI          TUIConfig                   `json:"tui,omitzero"`
 	Shell        ShellConfig                 `json:"shell,omitzero"`
 	Bash         BashConfig                  `json:"bash,omitzero"`
+	Sandbox      SandboxConfig               `json:"sandbox,omitzero"`
 	MCPServers   map[string]*MCPServerConfig `json:"mcpServers,omitempty"`
 	LSP          map[string]map[string]any   `json:"lsp,omitempty"`
 	Hooks        map[string]any              `json:"hooks,omitempty"`
@@ -288,7 +299,7 @@ type Config struct {
 var TopLevelKeys = map[string]bool{
 	"$schema": true, "model": true, "smallModel": true, "agents": true,
 	"providers": true, "permissions": true, "contextPaths": true,
-	"autoCompact": true, "tui": true, "shell": true, "bash": true,
+	"autoCompact": true, "tui": true, "shell": true, "bash": true, "sandbox": true,
 	"mcpServers": true, "lsp": true, "hooks": true, "data": true,
 	"telemetry": true,
 }
@@ -316,6 +327,9 @@ func NewDefault() *Config {
 			Banned:           append([]string(nil), DefaultBannedCommands...),
 			DefaultTimeoutMs: DefaultBashTimeoutMs,
 			MaxTimeoutMs:     DefaultBashMaxMs,
+		},
+		Sandbox: SandboxConfig{
+			Mode: "workspace-write",
 		},
 	}
 }

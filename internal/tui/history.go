@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/tools"
@@ -133,6 +134,15 @@ func (m *model) startShell(command string) tea.Cmd {
 		toolCtx := &tools.Context{Root: m.app.Root, ExecutionContext: ctx, SessionID: m.app.SessionID()}
 		if m.app.Cfg != nil {
 			toolCtx.Banned = m.app.Cfg.Bash.Banned
+			toolCtx.SandboxMode = m.app.Cfg.Sandbox.Mode
+			toolCtx.SandboxAllowNet = m.app.Cfg.Sandbox.AllowNetwork
+			toolCtx.SandboxExtraDirs = append([]string(nil), m.app.Cfg.Sandbox.ExtraWritable...)
+		}
+		if m.app.bus != nil {
+			bus := m.app.bus
+			toolCtx.OnSandboxEvent = func(level, source, msg string) {
+				bus.Publish(eventbus.Event{Level: level, Source: source, Message: msg})
+			}
 		}
 		return shellDoneMsg{command, tools.NewRegistry().Run(toolCtx, "bash", string(args))}
 	}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/tui"
 )
@@ -13,10 +14,12 @@ import (
 // config into internal/tui.RunInteractive.
 func (c *CLI) cmdTUI(args []string) int {
 	var sessionID string
+	var sandboxMode string
 	var prompt []string
 	var continueLast, ephemeral bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		key, after, hasEq := strings.Cut(a, "=")
 		switch {
 		case a == "--ephemeral":
 			ephemeral = true
@@ -29,6 +32,22 @@ func (c *CLI) cmdTUI(args []string) int {
 			}
 			i++
 			sessionID = args[i]
+		case key == "--sandbox":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(c.err(), "affer tui: --sandbox requires a value")
+					return ExitUsage
+				}
+				i++
+				val = args[i]
+			}
+			mode, err := sandbox.ParseMode(val)
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer tui: %v\n", err)
+				return ExitUsage
+			}
+			sandboxMode = string(mode)
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
 				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
@@ -45,6 +64,11 @@ func (c *CLI) cmdTUI(args []string) int {
 	cfg, ok := c.ensureFolderTrust(cfg)
 	if !ok {
 		return ExitError
+	}
+	if sandboxMode != "" {
+		cp := *cfg
+		cp.Sandbox.Mode = sandboxMode
+		cfg = &cp
 	}
 	if continueLast && sessionID == "" {
 		if st, serr := store.Open(dbPath(cfg)); serr == nil {

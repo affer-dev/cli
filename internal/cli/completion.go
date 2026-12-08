@@ -51,7 +51,7 @@ _affer_completions() {
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
-      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --sandbox --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
     resume)
       COMPREPLY=( $(compgen -W "--last --all --archived --print --model --json" -- "$cur") ) ;;
     fork)
@@ -75,6 +75,7 @@ _affer() {
   _arguments -C \
     '--config[extra config path]' \
     '--data-dir[override data directory]' \
+    '--sandbox[OS command sandbox mode]' \
     '--no-telemetry[disable telemetry for this run]' \
     '--version[print version]' \
     '--help[print help]' \
@@ -100,6 +101,7 @@ const fishCompletion = `# affer fish completion
 complete -c affer -n "__fish_use_subcommand" -a "` + afferCommands + `"
 complete -c affer -l config -d 'extra config path' -r
 complete -c affer -l data-dir -d 'override data directory' -r
+complete -c affer -l sandbox -d 'OS command sandbox mode' -r
 complete -c affer -l version -d 'print version'
 complete -c affer -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"

@@ -29,6 +29,7 @@ import (
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/subagents"
@@ -53,6 +54,7 @@ type RunFlags struct {
 	MaxTurns           int
 	Model              string
 	PermMode           string
+	SandboxMode        string
 	SkipPerms          bool
 	IncludePartial     bool
 	AllowedTools       []string
@@ -182,6 +184,16 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 				return nil, bad("--permission-mode requires a value", nil)
 			}
 			f.PermMode = v
+		case key == "--sandbox":
+			v, ok := val("--sandbox")
+			if !ok {
+				return nil, bad("--sandbox requires a value", nil)
+			}
+			mode, err := sandbox.ParseMode(v)
+			if err != nil {
+				return nil, bad("%v", err)
+			}
+			f.SandboxMode = string(mode)
 		case a == "--dangerously-skip-permissions":
 			f.SkipPerms = true
 		case a == "--include-partial-messages":
@@ -299,6 +311,14 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		modelselect.RecordRecentModel(c.effectiveDataDir(cfg), model)
 	}
 
+	sandboxMode := cfg.Sandbox.Mode
+	if flags != nil && flags.SandboxMode != "" {
+		cp := *cfg
+		cp.Sandbox.Mode = flags.SandboxMode
+		cfg = &cp
+		sandboxMode = flags.SandboxMode
+	}
+
 	root := projectDir()
 	warnUntrustedProject(c, cfg)
 	auth, _ := config.LoadAuth(paths.AuthPath())
@@ -373,6 +393,9 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
 		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
 		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		SandboxMode:          sandboxMode,
+		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
+		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 		Store:                st,
 		Bus:                  bus,
 		Hooks:                parseHooksFromConfig(cfg.Hooks),
@@ -662,8 +685,8 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 			fmt.Fprintln(out)
 		}
 		if flags.Usage && res.Usage != nil {
-			fmt.Fprintf(out, "usage: input=%d output=%d cache_read=%d cost=$%.6f",
-				res.Usage.Input, res.Usage.Output, res.Usage.CacheRead, res.Usage.Cost)
+			fmt.Fprintf(out, "usage: input=%d output=%d cache_read=%d cache_hit=%d%% cost=$%.6f",
+				res.Usage.Input, res.Usage.Output, res.Usage.CacheRead, res.Usage.CacheHitPercent(), res.Usage.Cost)
 			if res.Usage.PricingUnknown {
 				fmt.Fprint(out, " pricing=unknown")
 			}
@@ -916,6 +939,9 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
 			BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
 			BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+			SandboxMode:          cfg.Sandbox.Mode,
+			SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
+			SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 			Store:                st,
 			Bus:                  bus,
 			Perm:                 perm,

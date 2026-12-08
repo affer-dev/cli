@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/version"
 )
@@ -53,7 +54,12 @@ func (io IO) in() io.Reader {
 }
 
 // Main is the entrypoint: every exit path returns one of 0/1/2/130.
-func Main(args []string) int { return New(IO{}, args).Run() }
+func Main(args []string) int {
+	if sandbox.IsLandlockHelper(args) {
+		return sandbox.RunLandlockHelperFromEnv()
+	}
+	return New(IO{}, args).Run()
+}
 
 // Env abstracts environment access for tests.
 type Env map[string]string
@@ -65,6 +71,7 @@ type CLI struct {
 	Args         []string
 	Config       string // --config
 	DataDir      string // --data-dir
+	SandboxMode  string // --sandbox
 	NoColor      bool
 	NoTelemetry  bool
 	helpOnly     bool
@@ -113,6 +120,7 @@ Commands:
 Global flags:
   --config <path>   extra affer.json layer
   --data-dir <dir>  override the data directory (AFFER_DATA_DIR)
+  --sandbox <mode>  OS command sandbox mode (read-only|workspace-write|danger-full-access)
   --no-telemetry    disable telemetry recording/export for this run
   --version         print version and exit
   --help            print this help
@@ -160,6 +168,25 @@ func (c *CLI) Run() int {
 			c.DataDir = c.Args[i]
 		case strings.HasPrefix(a, "--data-dir="):
 			c.DataDir = strings.TrimPrefix(a, "--data-dir=")
+		case a == "--sandbox":
+			if i+1 >= len(c.Args) {
+				fmt.Fprintln(c.err(), "affer: --sandbox requires a value")
+				return ExitUsage
+			}
+			i++
+			mode, err := sandbox.ParseMode(c.Args[i])
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				return ExitUsage
+			}
+			c.SandboxMode = string(mode)
+		case strings.HasPrefix(a, "--sandbox="):
+			mode, err := sandbox.ParseMode(strings.TrimPrefix(a, "--sandbox="))
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				return ExitUsage
+			}
+			c.SandboxMode = string(mode)
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
 		case a == "--":
@@ -282,9 +309,9 @@ func (c *CLI) Run() int {
 func (c *CLI) printSubcommandHelp(cmd string) {
 	switch cmd {
 	case "run":
-		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
 	case "tui":
-		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral]\n")
+		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>]\n")
 	case "resume":
 		fmt.Fprint(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
 	case "fork":
@@ -316,7 +343,7 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 	case "doctor":
 		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
 	case "serve":
-		fmt.Fprint(c.out(), "usage: affer serve [--port 3457]\n")
+		fmt.Fprint(c.out(), "usage: affer serve [--port 3457] [--sandbox <mode>]\n")
 	case "upgrade":
 		fmt.Fprint(c.out(), "usage: affer upgrade [--check]\n")
 	case "completion":

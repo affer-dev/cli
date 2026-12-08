@@ -23,6 +23,9 @@ func (c *CLI) loadConfig() (*config.Config, error) {
 	if c.DataDir != "" {
 		cfg.Data.Directory = c.DataDir
 	}
+	if c.SandboxMode != "" {
+		cfg.Sandbox.Mode = c.SandboxMode
+	}
 	return cfg, nil
 }
 

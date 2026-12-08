@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
@@ -85,6 +87,15 @@ type Context struct {
 	BashMaxTimeoutMs     int
 	// Shells tracks background shells (auto-initialized by bash).
 	Shells *ShellTable
+
+	// OS sandbox settings for command execution (internal/sandbox).
+	SandboxMode      string
+	SandboxAllowNet  bool
+	SandboxExtraDirs []string
+	Sandbox          sandbox.Sandbox
+	OnSandboxEvent   func(level, source, message string)
+	Stderr           io.Writer
+	sandboxWarnOnce  sync.Once
 
 	mtimesMu sync.Mutex
 	mtimes   map[string]int64 // last-seen read mtimes (stale-edit guard)

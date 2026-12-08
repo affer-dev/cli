@@ -178,22 +178,22 @@ func NewApp(opts Options) (*App, error) {
 	}
 
 	app := &App{
-		Cfg:       cfg,
-		Store:     st,
-		VM:        NewViewModel(),
-		sessionID: opts.SessionID,
-		Root:      root,
-		dataDir:   dataDir,
-		catalog:   ai.EffectiveCatalog(dataDir),
-		bus:       eventbus.NewBus(),
-		telemetry: telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
+		Cfg:           cfg,
+		Store:         st,
+		VM:            NewViewModel(),
+		sessionID:     opts.SessionID,
+		Root:          root,
+		dataDir:       dataDir,
+		catalog:       ai.EffectiveCatalog(dataDir),
+		bus:           eventbus.NewBus(),
+		telemetry:     telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
 		themeName:     cfg.TUI.Theme,
 		modelRef:      pickInitialModel(cfg, dataDir, st),
 		effort:        cfg.AgentTuning("main").ReasoningEffort,
 		effortDefault: cfg.AgentTuning("main").ReasoningEffort,
 		ephemeral:     opts.Ephemeral,
-		reqCh:     make(chan uiRequest, 8),
-		closedCh:  make(chan struct{}),
+		reqCh:         make(chan uiRequest, 8),
+		closedCh:      make(chan struct{}),
 	}
 	if len(app.catalog) == 0 {
 		app.catalog = ai.AllBuiltinCatalog()
@@ -314,6 +314,9 @@ func NewApp(opts Options) (*App, error) {
 		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
 		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
 		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		SandboxMode:          cfg.Sandbox.Mode,
+		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
+		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 		Store:                st,
 		Bus:                  app.bus,
 		Perm:                 app.permEngine,
@@ -797,7 +800,11 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			BannedCommands:       append([]string(nil), a.Cfg.Bash.Banned...),
 			BashDefaultTimeoutMs: a.Cfg.Bash.DefaultTimeoutMs,
 			BashMaxTimeoutMs:     a.Cfg.Bash.MaxTimeoutMs,
+			SandboxMode:          a.Cfg.Sandbox.Mode,
+			SandboxAllowNet:      a.Cfg.Sandbox.AllowNetwork,
+			SandboxExtraDirs:     append([]string(nil), a.Cfg.Sandbox.ExtraWritable...),
 			Store:                a.Store,
+			Bus:                  a.bus,
 			Perm:                 a.permEngine,
 			Registry:             registry,
 			ResolveProvider:      a.resolveProv,
@@ -1326,6 +1333,19 @@ func (a *App) CostAndTokens() (float64, int64, int64, int64) {
 	return a.cost, a.inTok, a.outTok, a.cacheTok
 }
 
+// CacheStats reports the session's prompt-cache hit rate (0-1) and the USD
+// served cache reads saved against the current model's catalog price.
+func (a *App) CacheStats() (hitRate, savedUSD float64) {
+	a.mu.Lock()
+	in, cache, ref := a.inTok, a.cacheTok, a.modelRef
+	a.mu.Unlock()
+	a.catalogMu.RLock()
+	price := a.catalog[ref]
+	a.catalogMu.RUnlock()
+	return schema.CacheHitRate(cache, in+cache),
+		schema.Usage{CacheRead: int(cache)}.CacheSavings(price)
+}
+
 func (a *App) ListSessions() []SessionInfo {
 	return a.ListSessionsScoped(false)
 }
@@ -1663,11 +1683,11 @@ func (a *App) StatusSummary() string {
 	cost, in, out, cache := a.CostAndTokens()
 	ver := a.harnessVersion()
 	if ver != "" {
-		return fmt.Sprintf("session %s  model %s  mode %s  harness %s  cost $%.4f  tokens in=%d out=%d cache=%d",
-			a.sessionID, a.modelRef, a.PermMode(), ver, cost, in, out, cache)
+		return fmt.Sprintf("session %s  model %s  mode %s  harness %s  cost $%.4f  tokens in=%s out=%s cache=%s",
+			a.sessionID, a.modelRef, a.PermMode(), ver, cost, humanTokens(in), humanTokens(out), humanTokens(cache))
 	}
-	return fmt.Sprintf("session %s  model %s  mode %s  cost $%.4f  tokens in=%d out=%d cache=%d",
-		a.sessionID, a.modelRef, a.PermMode(), cost, in, out, cache)
+	return fmt.Sprintf("session %s  model %s  mode %s  cost $%.4f  tokens in=%s out=%s cache=%s",
+		a.sessionID, a.modelRef, a.PermMode(), cost, humanTokens(in), humanTokens(out), humanTokens(cache))
 }
 
 func (a *App) TodosSummary() string {

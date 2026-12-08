@@ -61,6 +61,7 @@ func validateNode(file string, root *schema.Node) []string {
 	v.checkTUI(root)
 	v.checkShell(root)
 	v.checkBash(root)
+	v.checkSandbox(root)
 	v.checkMCP(root)
 	v.checkLSP(root)
 	v.checkHooks(root)
@@ -399,6 +400,38 @@ func (v *validator) checkBash(root *schema.Node) {
 	v.checkPositiveNumber(n, "maxTimeoutMs", "$.bash.maxTimeoutMs")
 }
 
+func (v *validator) checkSandbox(root *schema.Node) {
+	n := v.checkObject(root, "sandbox", "$.sandbox")
+	if n == nil {
+		return
+	}
+	v.rejectUnknown(n, "$.sandbox", "mode", "allowNetwork", "extraWritable")
+	if m, ok := n.Props["mode"]; ok {
+		if m.Kind != schema.KindString {
+			v.ve.add(v.file, v.keyNode(n, "mode"), "$.sandbox.mode", "must be a string")
+		} else {
+			mode := strings.ToLower(strings.TrimSpace(m.Str))
+			valid := false
+			for _, allowed := range ValidSandboxModes {
+				if mode == allowed {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				v.ve.add(v.file, v.keyNode(n, "mode"), "$.sandbox.mode",
+					fmt.Sprintf("mode %q must be one of read-only, workspace-write, danger-full-access", m.Str))
+			}
+		}
+	}
+	if a, ok := n.Props["allowNetwork"]; ok && a.Kind != schema.KindBool {
+		v.ve.add(v.file, v.keyNode(n, "allowNetwork"), "$.sandbox.allowNetwork", "must be a boolean")
+	}
+	if ew, ok := n.Props["extraWritable"]; ok {
+		v.checkStringsAt(ew, "$.sandbox.extraWritable", v.keyNode(n, "extraWritable"))
+	}
+}
+
 func (v *validator) checkMCP(root *schema.Node) {
 	n := v.checkObject(root, "mcpServers", "$.mcpServers")
 	if n == nil {
@@ -559,6 +592,12 @@ func decodeConfig(root *schema.Node) *Config {
 			if t := n.Props["maxTimeoutMs"]; t != nil && t.Kind == schema.KindNumber {
 				cfg.Bash.MaxTimeoutMs = int(t.Num)
 			}
+		case "sandbox":
+			cfg.Sandbox.Mode = strings.ToLower(strings.TrimSpace(nodeString(n, "mode")))
+			if a := n.Props["allowNetwork"]; a != nil && a.Kind == schema.KindBool {
+				cfg.Sandbox.AllowNetwork = a.Bool
+			}
+			cfg.Sandbox.ExtraWritable = nodeStrings(n.Props["extraWritable"])
 		case "mcpServers":
 			cfg.MCPServers = map[string]*MCPServerConfig{}
 			for _, name := range n.Keys {

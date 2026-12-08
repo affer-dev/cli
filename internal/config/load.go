@@ -76,6 +76,9 @@ func Load(opts Options) (*Config, error) {
 			"defaultTimeoutMs": float64(DefaultBashTimeoutMs),
 			"maxTimeoutMs":     float64(DefaultBashMaxMs),
 		},
+		"sandbox": map[string]any{
+			"mode": "workspace-write",
+		},
 		"telemetry": map[string]any{
 			"enabled":  false,
 			"mode":     "off",
