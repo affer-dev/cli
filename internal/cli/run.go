@@ -792,13 +792,7 @@ func makeAgentSummarizer(modelRef string, resolver func(string) (ai.Provider, sc
 		if err != nil {
 			return "", err
 		}
-		var b strings.Builder
-		for ae := range stream {
-			if ae.Type == "text_delta" {
-				b.WriteString(ae.Text)
-			}
-		}
-		return b.String(), nil
+		return compact.CollectSummary(ctx, stream)
 	}
 }
 

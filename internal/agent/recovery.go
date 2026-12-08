@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
 	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/schema"
@@ -16,24 +15,63 @@ import (
 )
 
 // recoverTurnContext attempts context compaction when the provider rejects a
-// round due to context overflow. Returns true when the round should be retried.
-func (a *Agent) recoverTurnContext(ctx context.Context, st *sessionRunState, errMsg string, retries int, roundStart time.Time) bool {
+// round due to context overflow or a per-session model-turn cap. Returns true
+// when the round should be retried.
+func (a *Agent) recoverTurnContext(ctx context.Context, st *sessionRunState, turnLimit bool, errStatus, retries int, roundStart time.Time) bool {
 	opts := st.opts
 	ev := st.ev
+	httpStatus := 413
+	errKind := "context_overflow"
+	if turnLimit {
+		httpStatus = errStatus
+		if httpStatus == 0 {
+			httpStatus = 400
+		}
+		errKind = "session_turn_limit"
+	}
 	opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 		ModelRef:   opts.Model,
-		HTTPStatus: 413,
-		ErrorKind:  "context_overflow",
+		HTTPStatus: httpStatus,
+		ErrorKind:  errKind,
 		RetryCount: retries,
 		LatencyMs:  time.Since(roundStart).Milliseconds(),
 	})
-	// Only the prompt itself is a dead end; an oversized thread can
-	// still be summarized and retried.
-	if errMsg != "" && ai.IsContextOverflow(errMsg) {
-		msg := "context window exhausted: this prompt does not fit the model window"
-		ev(schema.AgentEvent{Type: "error", Message: msg})
-		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
-		return false
+	if turnLimit {
+		if st.turnLimitStreak >= 1 {
+			msg := "session turn limit exceeded again after compaction; start a new session with /new"
+			ev(schema.AgentEvent{Type: "error", Message: msg})
+			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
+			return false
+		}
+		ev(schema.AgentEvent{Type: "notice", Message: "session turn limit reached; compacting context"})
+		summ := opts.Hooks.CompactSummarizer
+		if summ == nil {
+			summ = func(context.Context, string) (string, error) { return "", nil }
+		}
+		prevSummaryID := st.summaryID
+		newSummaryID, cerr := compact.RecoverContext(ctx, compact.Options{
+			Store: opts.Store, SessionID: st.sessionID, ContextWindow: st.price.ContextWindow,
+			Summarizer: summ, Price: st.price, SummarizeActiveTurn: true,
+		})
+		if ctx.Err() != nil {
+			a.finishAborted(ctx, st.ch, st.sessionID, ev)
+			return false
+		}
+		if cerr != nil {
+			ev(schema.AgentEvent{Type: "error", Message: "context recovery failed: " + cerr.Error()})
+			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: cerr.Error()})
+			return false
+		}
+		if newSummaryID == "" || newSummaryID == prevSummaryID {
+			msg := "session turn limit exceeded; compaction did not rotate session state"
+			ev(schema.AgentEvent{Type: "error", Message: msg})
+			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
+			return false
+		}
+		st.turnLimitStreak++
+		ev(schema.AgentEvent{Type: "compact", Message: "session turn limit reached; older turns replaced with a summary"})
+		st.reloadHistory() // compaction moved the summary boundary and rotated summary_message_id
+		return true
 	}
 	if st.recoveryLevel == 0 {
 		ev(schema.AgentEvent{Type: "notice", Message: "context exhausted; recovering context"})
@@ -55,6 +93,10 @@ func (a *Agent) recoverTurnContext(ctx context.Context, st *sessionRunState, err
 		Store: opts.Store, SessionID: st.sessionID, ContextWindow: st.price.ContextWindow,
 		Summarizer: summ, Price: st.price, NoKeepLastUserTurn: st.recoveryLevel > 0,
 	})
+	if ctx.Err() != nil {
+		a.finishAborted(ctx, st.ch, st.sessionID, ev)
+		return false
+	}
 	if cerr != nil {
 		ev(schema.AgentEvent{Type: "error", Message: "context recovery failed: " + cerr.Error()})
 		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: cerr.Error()})

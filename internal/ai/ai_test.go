@@ -711,6 +711,24 @@ func TestPreClampAndStatus413(t *testing.T) {
 	}
 }
 
+// A gateway that rejects the prompt as too long must surface 413 even when it
+// answers 400 (openai-compatible proxies), so the agent compacts and retries.
+func TestOpenAIOverflowReports413(t *testing.T) {
+	mock := mockapi.MockOpenAI(mockapi.Scenario{Responses: []mockapi.Response{{
+		Status: 400,
+		Body:   `{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum","type":"invalid_request_error"}}`,
+	}}})
+	defer mock.Close()
+	p, _ := NewProvider(cfgFor(mock.URL, "openai-compatible"))
+	evs := collect(mustChat(t, p, chatReq()))
+	if len(evs) == 0 || evs[0].Type != "error" || evs[0].Status != 413 {
+		t.Fatalf("overflow must report 413, got %+v", evs)
+	}
+	if !IsContextOverflow(evs[0].Message) {
+		t.Fatalf("message not recognized as overflow: %q", evs[0].Message)
+	}
+}
+
 // ---- replay cap ----
 
 func TestReplayCapToolResult(t *testing.T) {

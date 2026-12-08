@@ -3,6 +3,7 @@ package compact
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -309,6 +310,71 @@ func TestRecoverContextSkipsContextOnlyAndToolResultMessages(t *testing.T) {
 	recent, _ := st.History("s1", false)
 	if len(recent) != 5 || recent[1].Parts[0].Text != "current question" {
 		t.Fatalf("recovery must keep the whole active turn from the real prompt, got %d msgs: %+v", len(recent), recent)
+	}
+}
+
+// A summarizer whose request no longer fits the model window must be retried
+// with a narrower transcript instead of failing compaction outright.
+func TestCompactShrinksTranscriptOnSummarizerOverflow(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.CreateSession(&schema.Session{ID: "s1", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1})
+	for i := 0; i < 30; i++ {
+		m := msg("m"+strconv.Itoa(i), schema.RoleUser, strings.Repeat("long history line ", 2000))
+		m.SessionID = "s1"
+		if err := st.AppendMessage(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var widths []int
+	summarizer := func(ctx context.Context, transcript string) (string, error) {
+		widths = append(widths, len(transcript))
+		if len(transcript) > 200000 {
+			return "", errors.New("ai: openai: 400 Bad Request: prompt is too long: 210000 tokens > 200000 maximum")
+		}
+		return "condensed history", nil
+	}
+	if _, err := Compact(context.Background(), Options{Store: st, SessionID: "s1", ContextWindow: 1000000,
+		Summarizer: summarizer}); err != nil {
+		t.Fatal(err)
+	}
+	if len(widths) < 2 || widths[len(widths)-1] >= widths[0] {
+		t.Fatalf("expected a narrower retry, widths = %v", widths)
+	}
+	recent, _ := st.History("s1", false)
+	if len(recent) != 1 || !strings.Contains(recent[0].Parts[0].Text, "condensed history") {
+		t.Fatalf("summary from the retried call not stored: %+v", recent)
+	}
+}
+
+// Whole-thread recovery folds the active turn too, so a turn that is itself
+// larger than the window can still be retried.
+func TestRecoverContextFoldsWholeThread(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.CreateSession(&schema.Session{ID: "s1", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1})
+	for _, m := range []schema.Message{msg("u1", schema.RoleUser, "old prompt"), msg("a1", schema.RoleAssistant, "old answer"),
+		msg("u2", schema.RoleUser, "current huge question")} {
+		m.SessionID = "s1"
+		if err := st.AppendMessage(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := RecoverContext(context.Background(), Options{Store: st, SessionID: "s1", ContextWindow: 100000,
+		Summarizer: func(ctx context.Context, t string) (string, error) { return "summary", nil }, NoKeepLastUserTurn: true}); err != nil {
+		t.Fatal(err)
+	}
+	recent, _ := st.History("s1", false)
+	if len(recent) != 1 || !strings.HasPrefix(recent[0].Parts[0].Text, SummaryMarker) {
+		t.Fatalf("whole-thread recovery must leave only the summary, got %+v", recent)
 	}
 }
 

@@ -245,7 +245,8 @@ ALTER TABLE sessions ADD COLUMN last_input_tokens INTEGER DEFAULT 0;
 * Lifecycle: `SessionStart` hook → `UserPromptSubmit` hook (can block) → `RepairTrailingToolCalls` → persist user message + attachments → loop up to `MaxRounds` (default `100`). Exhaustion reports incomplete work; the final three rounds include a remaining-budget instruction. Each user turn adds a bounded snapshot of the OS, Bash environment, project/current directory, local time, and scoped Git status.
 * Stream `provider.Chat(...)`. Extract `<thought>`, `<thinking>`, `<think>` tags into `ReasoningPart` **only** when properly closed and **outside** fenced code blocks (`` ```...``` ``).
 * Persist assistant turn atomically (`text`, `tool_call`s, `reasoning`, `finish`).
-* If provider emits `status: 413` (context exhausted), trigger `recoverContext(keepLastUserTurn=true)` once and retry the round.
+* If provider emits `status: 413` or a context-overflow error body (`ai.IsContextOverflow`: "prompt is too long", "exceeds model context", …), compact while keeping the active user turn, emit a `compact` event, and retry. If the retry still does not fit, fold the active turn too, up to `compact.RecoveryLevels` passes before reporting "context window exhausted again after recovery".
+* For `session_turn_limit_exceeded`, compact the active tool exchange while retaining the current user request, rotate the provider cache key with the summary boundary, and retry once. A repeated limit reports a `/new` recovery action. Cache keys stay within 64 characters; gateway reset behavior depends on the provider.
 * When `len(toolCalls) == 0`:
   * Dispatch `Stop` hook; if blocked with a reason, append `[Stop Hook Feedback]: <reason>` as a user message and continue.
   * Check auto-compact (`autoCompact != false && !isSubagent && contextTokens >= floor(contextWindow * 0.80)`).
@@ -261,7 +262,9 @@ ALTER TABLE sessions ADD COLUMN last_input_tokens INTEGER DEFAULT 0;
 * `AUTO_COMPACT_THRESHOLD = 0.80`.
 * `BuildSummarizerWindow` caps input to `50%` of `contextWindow` (min `16,000` chars, `8,000` chars per message head+tail) while retaining any prior `[Conversation Summary]` message and prepending an honest omission notice if earlier messages were dropped.
 * Store `[Conversation Summary]\n...` as an assistant message, update `summary_message_id`, record summarizer usage with `updateLastInput=false`, and call `SetLastInputTokens(sessionID, estimateTokens(summary))`.
+* If the summarizer request itself overflows the model window, re-fold at half width (`shrinkingRetries = 2`, floor `4,000` bytes), including single-message truncation. CLI and TUI summarizers propagate streamed provider errors and cancellation. Canceled compaction leaves history and the summary boundary unchanged.
 * If the summarizer fails or returns empty text, fall back to deterministic `TruncateSessionContext` (builds a digest of dropped user prompts, tool counts, touched files, and flattened recent turns).
+* `Options.NoKeepLastUserTurn` folds the whole thread (summary only), used by the escalating recovery pass.
 
 ### 7.3 Memory Hierarchy (`internal/context`)
 Load in order (deduplicated by resolved path):

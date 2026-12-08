@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"sort"
@@ -114,7 +115,7 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 		MaxTokens:       st.maxTokens,
 		ReasoningEffort: opts.ReasoningEffort,
 		ThinkingBudget:  ai.ThinkingBudget(opts.ReasoningEffort, st.maxTokens),
-		CacheKey:        "affer-" + sessionID,
+		CacheKey:        sessionCacheKey(sessionID, st.summaryID),
 		OnRetry: func(info ai.RetryInfo) {
 			retries++
 			waitStr := info.Wait.Round(100 * time.Millisecond).String()
@@ -135,6 +136,11 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 			a.finishAborted(ctx, st.ch, sessionID, ev)
 			return false
 		}
+		if ai.IsSessionTurnLimit(err.Error()) || ai.IsContextOverflow(err.Error()) {
+			return a.recoverTurnContext(ctx, st, ai.IsSessionTurnLimit(err.Error()), 0, retries, roundStart)
+		}
+		st.recoveryLevel = 0
+		st.turnLimitStreak = 0
 		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 			ModelRef:   opts.Model,
 			ErrorKind:  telemetry.ClassifyProviderErrorKind(0, err.Error()),
@@ -156,7 +162,19 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 	status413 := false
 	curPhase := schema.PhaseGenerating
 
-	for ae := range stream {
+streamLoop:
+	for {
+		var ae schema.AiEvent
+		select {
+		case <-ctx.Done():
+			a.finishAborted(ctx, st.ch, sessionID, ev)
+			return false
+		case next, ok := <-stream:
+			if !ok {
+				break streamLoop
+			}
+			ae = next
+		}
 		switch ae.Type {
 		case "text_delta":
 			if curPhase != schema.PhaseGenerating {
@@ -196,18 +214,25 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		a.finishAborted(ctx, st.ch, sessionID, ev)
+		return false
+	}
 
-	// The provider reported the request does not fit. That is what
-	// auto-compact is for: condense autonomously instead of making the
-	// user find /compact after a failed turn.
-	if !status413 && errMsg != "" && ai.IsContextOverflow(errMsg) {
+	// The provider reported the request does not fit or hit the upstream
+	// conversation turn limit. Compact autonomously (and rotate the
+	// prompt_cache_key via summary_message_id) instead of failing the turn.
+	turnLimit := !status413 && errMsg != "" && ai.IsSessionTurnLimit(errMsg)
+	if !status413 && !turnLimit && errMsg != "" && ai.IsContextOverflow(errMsg) {
 		status413 = true
 	}
 
-	if status413 {
-		return a.recoverTurnContext(ctx, st, errMsg, retries, roundStart)
+	if status413 || turnLimit {
+		return a.recoverTurnContext(ctx, st, turnLimit, lastErrStatus, retries, roundStart)
 	}
 	if errMsg != "" {
+		st.recoveryLevel = 0
+		st.turnLimitStreak = 0
 		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 			ModelRef:   opts.Model,
 			HTTPStatus: lastErrStatus,
@@ -240,6 +265,8 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 	}
 
 	if len(calls) == 0 && strings.TrimSpace(cleanText) == "" && !hasReplayContent && stopReason == schema.StopTruncated {
+		st.recoveryLevel = 0
+		st.turnLimitStreak = 0
 		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 			ModelRef:   opts.Model,
 			ErrorKind:  "stream_drop",
@@ -259,6 +286,8 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 		return false
 	}
 
+	st.recoveryLevel = 0
+	st.turnLimitStreak = 0
 	opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 		ModelRef:   opts.Model,
 		HTTPStatus: 200,
@@ -533,4 +562,20 @@ func GenerateTitle(ctx context.Context, factory func(modelRef string) (ai.Provid
 		title = title[:80]
 	}
 	return title
+}
+
+// sessionCacheKey derives the provider prompt-cache key. The summary boundary
+// is part of the key because compaction rewrites the prompt prefix: rotating
+// the key on compaction keeps the provider from matching a stale cache entry
+// (and, on gateways that meter turns per cache key, starts a fresh turn
+// counter).
+func sessionCacheKey(sessionID, summaryID string) string {
+	key := "affer-" + sessionID
+	if summaryID != "" {
+		key += "-" + summaryID
+	}
+	if summaryID != "" || len(key) > 64 {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+	}
+	return key
 }

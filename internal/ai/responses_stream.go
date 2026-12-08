@@ -83,11 +83,13 @@ func (st *responsesStream) fail(code, message string) bool {
 		status = http.StatusRequestEntityTooLarge
 	case "rate_limit_exceeded":
 		status = http.StatusTooManyRequests
-	case "invalid_prompt", "invalid_request_error":
+	case "invalid_prompt", "invalid_request_error", "session_turn_limit_exceeded":
 		status = http.StatusBadRequest
 	}
 	if message == "" {
 		message = code
+	} else if code == "session_turn_limit_exceeded" && !strings.Contains(strings.ToLower(message), code) {
+		message = code + ": " + message
 	}
 	emitError(st.ctx, st.ch, status, "ai: responses: "+message)
 	return false

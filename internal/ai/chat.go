@@ -95,6 +95,18 @@ func (b *baseProvider) precheck(req ChatRequest, price schema.ModelPrice) (int, 
 		}
 	}
 
+	maxTok, ev := fitMaxTokens(req, price)
+	if ev != nil {
+		return 0, ev
+	}
+	return maxTok, nil
+}
+
+// fitMaxTokens picks the output budget for a request. Inputs estimated to fill
+// (or exceed) at least 95% of the context window produce a 413 error event:
+// the caller must compact instead of asking the provider a doomed question.
+// The clamp leaves headroom for prompt growth between rounds.
+func fitMaxTokens(req ChatRequest, price schema.ModelPrice) (int, *schema.AiEvent) {
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
 		maxTok = price.DefaultMaxTokens
@@ -477,13 +489,49 @@ var overflowMarkers = []string{
 	"context length", "context_length_exceeded", "context window",
 	"context window exceeded", "prompt is too long", "maximum context",
 	"input is too long", "too many tokens", "exceeds the model",
-	"reduce the length", "token limit",
+	"reduce the length", "token limit", "exceeds model context",
 }
 
 func isOverflowBody(body string) bool {
 	lb := strings.ToLower(body)
 	for _, m := range overflowMarkers {
 		if strings.Contains(lb, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsContextOverflow reports whether a provider error message means the request
+// did not fit the model context window, whichever status the adapter attached.
+// The agent uses it to compact and retry instead of surfacing a dead turn.
+func IsContextOverflow(errMsg string) bool { return isOverflowBody(errMsg) }
+
+var turnLimitMarkers = []string{
+	"session_turn_limit_exceeded",
+	"turn_limit_exceeded",
+}
+
+var turnLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)reached\s+\d+\s+model\s+turns`),
+	regexp.MustCompile(`已回复\s*\d+\s*轮.*上限`),
+}
+
+// IsSessionTurnLimit reports whether a provider error indicates the upstream
+// conversation hit a per-session model-turn limit (for example OpenAI/Codex
+// gateway limits tracked via prompt_cache_key).
+func IsSessionTurnLimit(errMsg string) bool {
+	if errMsg == "" {
+		return false
+	}
+	lb := strings.ToLower(errMsg)
+	for _, m := range turnLimitMarkers {
+		if strings.Contains(lb, m) {
+			return true
+		}
+	}
+	for _, re := range turnLimitPatterns {
+		if re.MatchString(errMsg) {
 			return true
 		}
 	}

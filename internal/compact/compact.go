@@ -6,12 +6,14 @@ package compact
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/google/uuid"
@@ -21,6 +23,10 @@ import (
 // auto-compact triggers.
 const AUTO_COMPACT_THRESHOLD = 0.80
 
+// RecoveryLevels bounds how many escalating compactions the agent attempts
+// before giving up on a turn whose prompt does not fit the context window.
+const RecoveryLevels = 2
+
 // SummaryMarker prefixes the stored compaction summary message.
 const SummaryMarker = "[Conversation Summary]"
 
@@ -28,6 +34,11 @@ const (
 	charsPerToken    = 4
 	minWindowChars   = 16000
 	perMessageCutoff = 8000 // head + tail chars kept per message
+	// shrinkingRetries halves the transcript again when the summarizer
+	// request itself overflows the model context window.
+	shrinkingRetries = 2
+	// shrinkMinChars stops the fold before the digest loses the recent turns.
+	shrinkMinChars = 4000
 )
 
 // Summarizer condenses a transcript into a short summary. It is
@@ -126,6 +137,15 @@ func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
 	if maxChars < minWindowChars {
 		maxChars = minWindowChars
 	}
+	return buildSummarizerWindowWithin(msgs, maxChars)
+}
+
+// buildSummarizerWindowWithin honors an explicit byte budget, including on
+// windows smaller than the default minimum and on a single large message.
+func buildSummarizerWindowWithin(msgs []schema.Message, maxChars int) Window {
+	if maxChars < 1 {
+		maxChars = 1
+	}
 
 	// Walk backwards, keeping as many recent messages as fit. Prior
 	// summaries are always retained regardless of budget.
@@ -173,7 +193,22 @@ func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
 	if len(kept) == 0 {
 		w.Transcript = "(no messages)"
 	}
+	w.Transcript = boundTranscript(w.Transcript, maxChars)
 	return w
+}
+
+// boundTranscript keeps the prior summary at the front and the latest context
+// at the end when whole messages alone cannot satisfy the budget.
+func boundTranscript(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	const marker = "\n[... truncated ...]\n"
+	if maxBytes <= len(marker) {
+		return utf8Prefix(text, maxBytes)
+	}
+	remaining := maxBytes - len(marker)
+	return utf8Prefix(text, (remaining+1)/2) + marker + utf8Suffix(text, remaining/2)
 }
 
 // TruncateSessionContext builds a deterministic digest of the dropped
@@ -270,6 +305,12 @@ type Options struct {
 	Summarizer      Summarizer
 	SummarizerUsage *schema.Usage // optional token usage of the summarizer LLM call
 	Price           schema.ModelPrice
+	// NoKeepLastUserTurn folds the whole thread instead of holding the active
+	// turn back, so the next round sends only the summary and new prompt.
+	NoKeepLastUserTurn bool
+	// SummarizeActiveTurn includes the active tool exchange in the summary,
+	// then re-appends only its user request to reset history-based turn counts.
+	SummarizeActiveTurn bool
 }
 
 // Compact summarizes the session history, stores the summary as an
@@ -313,9 +354,15 @@ func isUserTurn(m schema.Message) bool {
 // host context. After compaction those trailing messages are re-appended so
 // the next provider round still sees the full active turn.
 func RecoverContext(ctx context.Context, opts Options) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	msgs, err := opts.Store.History(opts.SessionID, true)
 	if err != nil {
 		return "", err
+	}
+	if opts.NoKeepLastUserTurn {
+		return compactMessages(ctx, opts, msgs)
 	}
 	lastUser := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
@@ -335,13 +382,17 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	if lastUser < 0 {
 		return compactMessages(ctx, opts, msgs)
 	}
-	id, err := compactMessages(ctx, opts, msgs[:lastUser])
+	toSummarize, trailing := msgs[:lastUser], msgs[lastUser:]
+	if opts.SummarizeActiveTurn {
+		toSummarize, trailing = msgs, msgs[lastUser:lastUser+1]
+	}
+	id, err := compactMessages(ctx, opts, toSummarize)
 	if err != nil {
 		return "", err
 	}
 	// Re-append the trailing turn (fresh IDs) so the retry round has valid pairs.
 	now := time.Now().UnixMilli()
-	for _, src := range msgs[lastUser:] {
+	for _, src := range trailing {
 		parts := make([]schema.Part, len(src.Parts))
 		for i, p := range src.Parts {
 			p.ID = newID("part")
@@ -355,19 +406,57 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	return id, nil
 }
 
+// summarizeWithRetry asks the summarizer to condense the transcript. When the
+// summarizer request itself no longer fits the model context window (a long
+// session compacted late), the transcript is folded again at half width so
+// compaction still yields a summary instead of falling back immediately.
+func summarizeWithRetry(ctx context.Context, opts Options, msgs []schema.Message, w Window) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	summary, err := opts.Summarizer(ctx, w.Transcript)
+	for i := 0; err != nil && i < shrinkingRetries; i++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if !ai.IsContextOverflow(err.Error()) {
+			break
+		}
+		chars := len(w.Transcript) / 2
+		if chars < shrinkMinChars {
+			break
+		}
+		w = buildSummarizerWindowWithin(msgs, chars)
+		summary, err = opts.Summarizer(ctx, w.Transcript)
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	return summary, err
+}
+
 func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if opts.Summarizer == nil {
 		return "", fmt.Errorf("compact: no summarizer configured")
 	}
 	w := BuildSummarizerWindow(msgs, opts.ContextWindow)
 
-	summary, err := opts.Summarizer(ctx, w.Transcript)
+	summary, err := summarizeWithRetry(ctx, opts, msgs, w)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
 	if err != nil || strings.TrimSpace(summary) == "" {
 		summary = TruncateSessionContext(w.Dropped, w.Kept)
 	}
 	summary = strings.TrimSpace(summary)
 	if summary == "" {
 		summary = "(empty session)"
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	now := time.Now().UnixMilli()

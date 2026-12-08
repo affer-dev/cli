@@ -56,12 +56,19 @@ func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 				text := readJSONBody(resp.Body)
 				resp.Body.Close()
-				if adapt < maxOverflowAdapt && isOverflowBody(text) {
+				if isOverflowBody(text) {
 					reported, _ := parseOverflowTokens(text)
-					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
-						max = nextMax
-						continue
+					if adapt < maxOverflowAdapt {
+						if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
+							max = nextMax
+							continue
+						}
 					}
+					// The prompt itself no longer fits, so shrinking the
+					// output budget cannot help. Report the same status the
+					// other adapters use so the agent compacts and retries.
+					emitError(ctx, ch, http.StatusRequestEntityTooLarge, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
+					return
 				}
 				emitError(ctx, ch, resp.StatusCode, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
 				return

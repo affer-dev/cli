@@ -40,19 +40,21 @@ type sessionRunState struct {
 	modelID        string
 	cwd            *string
 
-	histMsgs       []schema.Message
-	histCount      int64
-	memText        string
-	repoMapText    string
-	rootMemory     map[string]bool
-	memoryLoaded   bool
-	repoMapLoaded  bool
-	recoveryLevel  int
-	invalidRounds  int
-	contextTokens  int64
-	lastErrTool    string
-	errToolStreak  int
-	stopHookActive bool
+	histMsgs        []schema.Message
+	histCount       int64
+	memText         string
+	repoMapText     string
+	rootMemory      map[string]bool
+	memoryLoaded    bool
+	repoMapLoaded   bool
+	recoveryLevel   int
+	turnLimitStreak int
+	invalidRounds   int
+	contextTokens   int64
+	summaryID       string
+	lastErrTool     string
+	errToolStreak   int
+	stopHookActive  bool
 
 	turnInTok      int64
 	turnOutTok     int64
@@ -312,11 +314,17 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 	st.histMsgs = histMsgs
 	st.histCount, _ = store.MessageCount(sessionID)
+	if sess, serr := store.GetSession(sessionID); serr == nil {
+		st.summaryID = sess.SummaryMessageID
+	}
 	st.reloadHistory = func() {
 		if msgs, herr := store.History(sessionID, false); herr == nil {
 			st.histMsgs = msgs
 		}
 		st.histCount, _ = store.MessageCount(sessionID)
+		if sess, serr := store.GetSession(sessionID); serr == nil {
+			st.summaryID = sess.SummaryMessageID
+		}
 	}
 
 	for round := 1; round <= opts.MaxRounds; round++ {
