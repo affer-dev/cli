@@ -16,6 +16,13 @@ import (
 // appendRolloutAndProject writes a record to the session's JSONL rollout (when non-ephemeral & file-backed)
 // and projects the newly written record directly into SQLite without re-reading the file on the hot path.
 func (s *Store) appendRolloutAndProject(sessionID string, typ rollout.RecordType, payload any) error {
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.appendRolloutAndProjectLocked(sessionID, typ, payload)
+}
+
+func (s *Store) appendRolloutAndProjectLocked(sessionID string, typ rollout.RecordType, payload any) error {
 	sess, err := s.GetSession(sessionID)
 	if err != nil {
 		return err
@@ -32,7 +39,7 @@ func (s *Store) appendRolloutAndProject(sessionID string, typ rollout.RecordType
 		return err
 	}
 	if info, statErr := os.Stat(rp); statErr == nil && info.Size() > st.NextRolloutByteOffset {
-		if _, projErr := s.ProjectSession(sessionID); projErr == nil {
+		if _, projErr := s.reconcileSessionLocked(sessionID); projErr == nil {
 			st, _ = s.getOrInitProjectionState(sessionID)
 		}
 	}
@@ -99,31 +106,7 @@ func (s *Store) GetProjectionState(sessionID string) (*schema.ProjectionState, e
 // ProjectSession incrementally tails new complete JSONL records from the session's rollout file
 // and projects turns, items, lifecycle events, and spawn edges into SQLite.
 func (s *Store) ProjectSession(sessionID string) (*schema.ProjectionState, error) {
-	sess, err := s.GetSession(sessionID)
-	if err != nil {
-		return nil, err
-	}
-	st, err := s.getOrInitProjectionState(sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if sess.RolloutPath == "" || sess.Ephemeral {
-		return st, nil
-	}
-	recs, nextOff, nextOrd, err := rollout.ReadFromOffset(sess.RolloutPath, st.NextRolloutByteOffset, st.NextRolloutOrdinal)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return st, nil
-		}
-		return nil, err
-	}
-	if len(recs) == 0 && nextOff == st.NextRolloutByteOffset && nextOrd == st.NextRolloutOrdinal {
-		return st, nil
-	}
-	if err := s.projectRecordsSlice(sessionID, recs, nextOff, nextOrd); err != nil {
-		return nil, err
-	}
-	return s.getOrInitProjectionState(sessionID)
+	return s.ReconcileSession(sessionID)
 }
 
 func parseRolloutTimestampMs(ts string) int64 {
@@ -307,6 +290,26 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 		case "unpinned":
 			_, err := tx.Exec(`UPDATE sessions SET is_pinned = 0 WHERE id = ?`, sessionID)
 			return err
+		case "title_changed":
+			title := p.Message
+			if title == "" {
+				title, _ = p.Data["title"].(string)
+			}
+			if title != "" {
+				_, err := tx.Exec(`UPDATE sessions SET title = ?, time_updated = MAX(time_updated, ?) WHERE id = ?`, title, recMs, sessionID)
+				return err
+			}
+		case "messages_truncated":
+			cutoffMsg, _ := p.Data["cutoff_message_id"].(string)
+			var cutoff int64
+			if cutoffMsg != "" {
+				if err := tx.QueryRow(`SELECT rowid FROM messages WHERE id = ? AND session_id = ?`, cutoffMsg, sessionID).Scan(&cutoff); err != nil {
+					return nil
+				}
+			}
+			_, _ = tx.Exec(`DELETE FROM session_items WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff)
+			_, _ = tx.Exec(`DELETE FROM parts WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff)
+			_, _ = tx.Exec(`DELETE FROM messages WHERE session_id = ? AND rowid > ?`, sessionID, cutoff)
 		}
 		return nil
 

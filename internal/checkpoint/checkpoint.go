@@ -216,6 +216,11 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 		if err := st.DeleteMessagesAfter(sessionID, cutoffMsg); err != nil {
 			return err
 		}
+		if doCode && cutoffIdx < len(snaps) {
+			if err := st.DeleteSnapshotsFrom(sessionID, snaps[cutoffIdx].ID); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

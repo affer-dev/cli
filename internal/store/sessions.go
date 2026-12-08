@@ -542,48 +542,24 @@ func (s *Store) MessageCount(sessionID string) (int64, error) {
 	return n, err
 }
 
-// AppendMessage inserts a message and its parts in one transaction and writes response_items to the rollout.
+// AppendMessage persists a message and its parts via the unified rollout-first
+// session ledger (single SQLite transaction for messages, parts, and projection).
 func (s *Store) AppendMessage(msg *schema.Message) error {
-	return s.appendMessageInternal(msg, true)
+	return s.appendMessageLedger(msg, true)
 }
 
 func (s *Store) appendMessageInternal(msg *schema.Message, writeRollout bool) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO messages(id, session_id, role, time_created) VALUES(?,?,?,?)`,
-		msg.ID, msg.SessionID, string(msg.Role), msg.TimeCreated); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("store: append message: %w", err)
-	}
-	for i := range msg.Parts {
-		p := msg.Parts[i]
-		data, err := marshalPart(p)
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO parts(id, message_id, session_id, type, call_id, data, time_created)
-			VALUES(?,?,?,?,?,?,?)`,
-			p.ID, msg.ID, msg.SessionID, string(p.Type), nullString(p.CallID), data, p.Time); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("store: append part: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if writeRollout {
-		s.recordMessageToTurnAndRollout(msg)
-	}
-	return nil
+	return s.appendMessageLedger(msg, writeRollout)
 }
 
 // DeleteMessagesAfter truncates messages (and their parts) after the
 // given message id; the message itself is kept. If messageID is empty,
 // all messages are removed.
 func (s *Store) DeleteMessagesAfter(sessionID, messageID string) error {
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -599,6 +575,11 @@ func (s *Store) DeleteMessagesAfter(sessionID, messageID string) error {
 			tx.Rollback()
 			return err
 		}
+	}
+	if _, err := tx.Exec(`DELETE FROM session_items WHERE session_id = ? AND message_id IN
+		(SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff); err != nil {
+		tx.Rollback()
+		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM parts WHERE session_id = ? AND message_id IN
 		(SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff); err != nil {
@@ -616,7 +597,14 @@ func (s *Store) DeleteMessagesAfter(sessionID, messageID string) error {
 		tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	_ = s.appendRolloutAndProjectLocked(sessionID, rollout.TypeEventMsg, rollout.EventMsgPayload{
+		EventType: "messages_truncated",
+		Data:      map[string]any{"cutoff_message_id": messageID},
+	})
+	return nil
 }
 
 // ForkSession atomically copies all messages and parts of srcID into a

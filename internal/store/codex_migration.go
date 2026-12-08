@@ -182,6 +182,8 @@ func (s *Store) rebuildMessagesFromRollout(sessionID, rolloutPath string) error 
 		nowMs := parseRolloutTimestampMs(rec.Timestamp)
 		var pt schema.Part
 		switch p.ItemType {
+		case "context":
+			pt = schema.Part{ID: ptID, Type: schema.PartContext, Text: p.Content, Time: nowMs}
 		case "reasoning":
 			pt = schema.Part{ID: ptID, Type: schema.PartReasoning, Text: p.Content, Time: nowMs}
 		case "tool_call":

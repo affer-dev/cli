@@ -136,15 +136,22 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 		 WHERE si.session_id = ? AND st.ordinal < ? AND si.message_id != ''`,
 		srcID, cutoffOrdinal,
 	)
-	if err == nil {
-		for rows.Next() {
-			var mid string
-			if rows.Scan(&mid) == nil {
-				allowedMsgs[mid] = true
-			}
-		}
-		rows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for rows.Next() {
+		var mid string
+		if scanErr := rows.Scan(&mid); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		allowedMsgs[mid] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
 
 	now := time.Now().UnixMilli()
 	forked := &schema.Session{

@@ -10,6 +10,9 @@ import (
 
 // SnapshotInsert stores a file snapshot row.
 func (s *Store) SnapshotInsert(snap *schema.Snapshot) error {
+	mu := s.sessionMu(snap.SessionID)
+	mu.Lock()
+	defer mu.Unlock()
 	_, err := s.db.Exec(`INSERT INTO files(id, session_id, message_id, path, content, version, time_created)
 		VALUES(?,?,?,?,?,?,?)`,
 		snap.ID, snap.SessionID, nullString(snap.MessageID), snap.Path, snap.Content, snap.Version, snap.TimeCreated)
@@ -17,6 +20,29 @@ func (s *Store) SnapshotInsert(snap *schema.Snapshot) error {
 		return fmt.Errorf("store: insert snapshot: %w", err)
 	}
 	return nil
+}
+
+// DeleteSnapshotsFrom deletes snapshots for sessionID starting at fromSnapshotID
+// (inclusive by insertion rowid). When fromSnapshotID is empty, all snapshots
+// for sessionID are deleted.
+func (s *Store) DeleteSnapshotsFrom(sessionID, fromSnapshotID string) error {
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+	if fromSnapshotID == "" {
+		_, err := s.db.Exec(`DELETE FROM files WHERE session_id = ?`, sessionID)
+		return err
+	}
+	var cutoff int64
+	err := s.db.QueryRow(`SELECT rowid FROM files WHERE id = ? AND session_id = ?`, fromSnapshotID, sessionID).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`DELETE FROM files WHERE session_id = ? AND rowid >= ?`, sessionID, cutoff)
+	return err
 }
 
 // SnapshotsForSession returns all snapshots for a session and path,

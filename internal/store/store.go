@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -15,7 +16,9 @@ import (
 
 // Store is a handle to the affer session database.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	mu     sync.Mutex
+	sessMu map[string]*sync.Mutex
 }
 
 // Open opens (creating if necessary) the database at dbPath, applies

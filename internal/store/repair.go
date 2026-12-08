@@ -146,13 +146,10 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 		SessionID:   sessionID,
 		Role:        schema.RoleUser,
 		TimeCreated: now,
-	}
-	if _, err := tx.Exec(`INSERT INTO messages(id, session_id, role, time_created) VALUES(?,?,?,?)`,
-		msg.ID, msg.SessionID, string(msg.Role), msg.TimeCreated); err != nil {
-		return fmt.Errorf("store: append repair message: %w", err)
+		Parts:       make([]schema.Part, 0, len(calls)),
 	}
 	for i, c := range calls {
-		p := schema.Part{
+		msg.Parts = append(msg.Parts, schema.Part{
 			ID:      fmt.Sprintf("repair_part_%s_%d_%d", sessionID, now, i),
 			Type:    schema.PartToolResult,
 			CallID:  c.CallID,
@@ -160,16 +157,8 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 			Output:  "tool call was interrupted; no result recorded",
 			IsError: true,
 			Time:    now,
-		}
-		data, err := marshalPart(p)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO parts(id, message_id, session_id, type, call_id, data, time_created)
-			VALUES(?,?,?,?,?,?,?)`,
-			p.ID, msg.ID, msg.SessionID, string(p.Type), nullString(p.CallID), data, p.Time); err != nil {
-			return fmt.Errorf("store: append repair part: %w", err)
-		}
+		})
 	}
-	return tx.Commit()
+	_ = tx.Rollback()
+	return s.AppendMessage(msg)
 }
