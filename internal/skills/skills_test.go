@@ -48,8 +48,20 @@ Project review guide.`), 0o644); err != nil {
 	}
 
 	loaded := Load(user, proj)
-	if len(loaded) != 3 {
-		t.Fatalf("expected 3 loaded skills (excluding .hidden), got %d: %+v", len(loaded), loaded)
+	// 2 discovered (hidden dir excluded; the project code-review overrides the
+	// user code-review and dedupe drops the shadowed copy) plus the compiled-in
+	// frontend-design-skill.
+	discovered := 0
+	for _, sk := range loaded {
+		if sk.Source != builtinSource {
+			discovered++
+		}
+	}
+	if discovered != 2 || len(loaded) != discovered+len(Builtin()) {
+		t.Fatalf("expected 2 discovered skills plus %d built-in, got %d: %+v", len(Builtin()), len(loaded), loaded)
+	}
+	if _, ok := Find(loaded, "frontend-design-skill"); !ok {
+		t.Fatal("expected the built-in frontend-design-skill to be installed")
 	}
 
 	sk, ok := Find(loaded, "code-review")

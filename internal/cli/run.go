@@ -435,6 +435,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,
 		AutoCompact:          cfg.AutoCompact,
+		Skills:               loadSkills(root),
 		Telemetry:            tel,
 		SessionKind:          "run",
 		Ephemeral:            flags.Ephemeral,
@@ -980,6 +981,7 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			ReasoningEffort:      cfg.AgentTuning(agentName).ReasoningEffort,
 			IsSubagent:           true,
 			SessionAllowedTools:  def.Tools,
+			Skills:               loadSkills(root),
 			Telemetry:            rec,
 			SessionKind:          "subagent",
 			Hooks: agent.Hooks{

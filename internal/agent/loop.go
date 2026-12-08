@@ -13,6 +13,7 @@ import (
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 	storepkg "github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
@@ -383,6 +384,9 @@ func (a *Agent) buildToolContext(ctx context.Context, st *sessionRunState) *tool
 		Offline:   opts.Offline,
 		RecentFilesFn: func() []string {
 			return a.recentFiles(st.sessionID)
+		},
+		Skills: func() []skills.Skill {
+			return append([]skills.Skill(nil), opts.Skills...)
 		},
 		Shells: a.shells,
 	}

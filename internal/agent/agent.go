@@ -18,6 +18,7 @@ import (
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 	storepkg "github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
@@ -115,6 +116,9 @@ type Options struct {
 	// LocalProfile optionally overrides capability profile adaptation for local runtimes.
 	LocalProfile *local.CapabilityProfile
 
+	// Skills are the SKILL.md modules available to the skill tool this run.
+	Skills []skills.Skill
+
 	AutoCompact bool
 	IsSubagent  bool
 	// SessionAllowedTools restricts exposed tools; empty = all.
@@ -193,6 +197,14 @@ func New(opts Options) *Agent {
 		}
 	}
 	return a
+}
+
+// SetSkills replaces the SKILL.md modules exposed to the skill tool. Called
+// after /reload so a newly installed skill is usable without restarting.
+func (a *Agent) SetSkills(list []skills.Skill) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.opts.Skills = append([]skills.Skill(nil), list...)
 }
 
 // SetModel updates the primary model reference used on subsequent runs.

@@ -169,6 +169,7 @@ func (c *CLI) cmdServe(args []string) int {
 		Perm:                 perm,
 		Registry:             registry,
 		AutoCompact:          cfg.AutoCompact,
+		Skills:               loadSkills(root),
 		DataDir:              c.effectiveDataDir(cfg),
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,

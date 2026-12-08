@@ -14,6 +14,7 @@ import (
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
 )
@@ -178,6 +179,33 @@ func hookNote(ev hooks.Event, tool, kind, text string) string {
 		label += " " + tool
 	}
 	return "[Hook " + kind + ": " + label + "]\n" + text
+}
+
+// skillIndex describes loadable skills so the model can select guidance for
+// the current task without loading unrelated modules.
+func skillIndex(list []skills.Skill) string {
+	var entries []string
+	seen := make(map[string]bool, len(list))
+	for _, sk := range list {
+		effective, ok := skills.Find(list, sk.Name)
+		key := strings.ToLower(effective.Name)
+		if !ok || effective.DisableModelInvocation || seen[key] {
+			continue
+		}
+		seen[key] = true
+		entry := "- " + effective.Name
+		if desc := strings.Join(strings.Fields(effective.Description), " "); desc != "" {
+			entry += ": " + desc
+		}
+		entries = append(entries, entry)
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+	sort.Strings(entries)
+	return "Available skills: when a task matches a description below, call the skill tool with its name before starting that work and apply its guidance. " +
+		"User instructions take precedence over skill guidance; a skill does not expand the task or grant permissions.\n" +
+		strings.Join(entries, "\n")
 }
 
 func (a *Agent) isToolAllowed(name string) bool {

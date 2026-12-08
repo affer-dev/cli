@@ -304,8 +304,11 @@ Implement all 15 built-in tools with exact names and JSON Schemas:
 | `task` | `description`, `prompt`, `agent?` | Spawns read-only (or custom) subagent child session; rejects nested calls |
 | `diagnostics` | `path?` | Normalizes `./` and absolute paths against `ctx.root`; returns `<file_diagnostics>`, `<project_diagnostics>`, `<diagnostic_summary>` |
 | `ask` | `questions: [{question, header?, options?}]` | Interactive TUI question dialog; returns clear error in headless/print mode |
+| `skill` | `name?` | List available instruction modules or load a full skill body; respects `disable-model-invocation` and project/user overrides |
 
 File searches honor turn cancellation and stop after 20 seconds or 250,000 visited entries, returning a partial-result note in every output mode. The fallback walk preserves dotfiles and skips `.git`, dependency folders, and Windows profile debris (`AppData`, `$RECYCLE.BIN`, `System Volume Information`); `include_ignored` permits dependency folders and profile debris. Directory reads run in batches, grep checks cancellation between file chunks and lines, and shallow globs/listings avoid deeper traversal.
+
+The binary embeds `frontend-design-skill`. CLI, TUI, and eligible subagents receive skill names and descriptions with instructions to load matching guidance before beginning work. Project skills override user skills, which override built-ins; user instructions take precedence over skill guidance. `/reload` refreshes the next agent run's catalog. Explicit-only skills remain available through `/skills` while being hidden from model invocation.
 
 ---
 

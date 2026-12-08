@@ -17,6 +17,7 @@ import (
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 )
 
 // MaxOutputBytes is the most text a tool or helper may produce before it is
@@ -103,6 +104,10 @@ type Context struct {
 	Offline       bool
 	RecentFilesFn func() []string
 
+	// Skills returns the installed SKILL.md modules for the skill tool; nil
+	// disables the tool.
+	Skills func() []skills.Skill
+
 	mtimesMu sync.Mutex
 	mtimes   map[string]int64 // last-seen read mtimes (stale-edit guard)
 }
@@ -147,6 +152,7 @@ func NewRegistry() *Registry {
 	registerAsk(r)
 	registerToolSearch(r)
 	registerRepoMap(r)
+	registerSkill(r)
 	return r
 }
 

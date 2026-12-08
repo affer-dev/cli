@@ -308,6 +308,7 @@ func NewApp(opts Options) (*App, error) {
 	}
 
 	app.Harness = harness.LoadForProject(root)
+	loadedSkills := skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(root, ".affer", "skills"))
 	aopts := agent.Options{
 		Model:                app.modelRef,
 		TitleModel:           titleModel,
@@ -331,6 +332,7 @@ func NewApp(opts Options) (*App, error) {
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,
 		AutoCompact:          cfg.AutoCompact,
+		Skills:               loadedSkills,
 		Telemetry:            app.telemetry,
 		SessionKind:          "tui",
 		Ephemeral:            app.ephemeral,
@@ -356,7 +358,7 @@ func NewApp(opts Options) (*App, error) {
 	}
 	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
-	app.Skills = skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(root, ".affer", "skills"))
+	app.Skills = loadedSkills
 	app.mcpNames = listMCPServers(cfg)
 	app.refreshQueuedCount()
 	return app, nil
@@ -823,6 +825,7 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			ReasoningEffort:      a.Cfg.AgentTuning(agentName).ReasoningEffort,
 			IsSubagent:           true,
 			SessionAllowedTools:  def.Tools,
+			Skills:               skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(a.Root, ".affer", "skills")),
 			Telemetry:            a.telemetry,
 			SessionKind:          "subagent",
 			Ephemeral:            a.ephemeral,
@@ -1838,7 +1841,18 @@ func (a *App) ReloadExtensions() (int, int, int) {
 	a.Custom = customs
 	a.Skills = sks
 	a.mu.Unlock()
-	return len(customs), len(sks), len(mems)
+	if a.Agent != nil {
+		a.Agent.SetSkills(sks)
+	}
+	// Built-ins are always present, so the reload notice reports only the
+	// user/project skills that were actually (re)discovered.
+	discovered := 0
+	for _, sk := range sks {
+		if !skills.IsBuiltin(sk) {
+			discovered++
+		}
+	}
+	return len(customs), discovered, len(mems)
 }
 
 func (a *App) ValidateModelRef(ref string) (string, string, bool) {

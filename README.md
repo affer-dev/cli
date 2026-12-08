@@ -144,7 +144,7 @@ Run `/diff` inside a Git repository to open a dedicated two-pane review workspac
 | **Files & Search** | `read`, `write`, `edit`, `patch`, `glob`, `grep`, `ls` |
 | **Shell & Tasks** | `bash`, `bash_output`, `kill_shell`, `todo`, `task` |
 | **Web, LSP & Prompts** | `fetch`, `diagnostics`, `ask` |
-| **Extensions** | `AFFER.md` memory, `.affer/commands/*.md`, `.affer/skills/*/SKILL.md`, `.affer/agents/*.md`, MCP (stdio & Streamable HTTP), LSP servers, 8-event shell hooks |
+| **Extensions** | Built-in `frontend-design-skill`, `AFFER.md` memory, `.affer/commands/*.md`, `.affer/skills/*/SKILL.md`, `.affer/agents/*.md`, MCP (stdio & Streamable HTTP), LSP servers, 8-event shell hooks |
 
 ### Keybindings & Slash Commands
 

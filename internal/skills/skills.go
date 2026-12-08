@@ -18,14 +18,16 @@ type Skill struct {
 	Description            string `json:"description,omitempty"`
 	Body                   string `json:"-"`
 	Path                   string `json:"path,omitempty"`
-	Source                 string `json:"source"` // "user" | "project"
+	Source                 string `json:"source"` // "builtin" | "user" | "project"
 	DisableModelInvocation bool   `json:"disableModelInvocation,omitempty"`
 }
 
-// Load discovers skills from userDir (e.g. ~/.config/affer/skills) and
-// projectDir (e.g. <root>/.affer/skills), returning deterministic sorted entries.
+// Load discovers built-in skills, then skills from userDir
+// (e.g. ~/.config/affer/skills) and projectDir (e.g. <root>/.affer/skills).
+// A user or project skill overrides a built-in skill of the same name; a
+// project skill overrides a user skill. The result is deterministically sorted.
 func Load(userDir, projectDir string) []Skill {
-	var out []Skill
+	out := Builtin()
 	scan := func(root, source string) {
 		if strings.TrimSpace(root) == "" {
 			return
@@ -74,17 +76,51 @@ func Load(userDir, projectDir string) []Skill {
 	}
 	scan(userDir, "user")
 	scan(projectDir, "project")
+	out = dedupeSkills(out)
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
+		if !strings.EqualFold(out[i].Name, out[j].Name) {
 			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 		}
-		return out[i].Source < out[j].Source
+		return sourceRank(out[i].Source) > sourceRank(out[j].Source)
 	})
 	return out
 }
 
-// Find locates a loaded skill by name or ID (case-insensitive). Project skills
-// override user skills when both share the same name.
+// sourceRank orders skill sources by precedence: project over user over
+// compiled-in defaults.
+func sourceRank(source string) int {
+	switch source {
+	case "project":
+		return 3
+	case "user":
+		return 2
+	case builtinSource:
+		return 1
+	}
+	return 0
+}
+
+// dedupeSkills keeps the highest-precedence skill for each name, preserving
+// first-seen order.
+func dedupeSkills(in []Skill) []Skill {
+	out := make([]Skill, 0, len(in))
+	index := make(map[string]int, len(in))
+	for _, sk := range in {
+		key := strings.ToLower(sk.Name)
+		if at, ok := index[key]; ok {
+			if sourceRank(sk.Source) > sourceRank(out[at].Source) {
+				out[at] = sk
+			}
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, sk)
+	}
+	return out
+}
+
+// Find locates a loaded skill by name or ID (case-insensitive). Higher-ranked
+// sources win when several skills share a name.
 func Find(list []Skill, name string) (Skill, bool) {
 	q := strings.TrimSpace(strings.ToLower(name))
 	if q == "" {
@@ -93,10 +129,11 @@ func Find(list []Skill, name string) (Skill, bool) {
 	var match *Skill
 	for i := range list {
 		sk := &list[i]
-		if strings.ToLower(sk.Name) == q || strings.ToLower(sk.ID) == q {
-			if sk.Source == "project" || match == nil {
-				match = sk
-			}
+		if strings.ToLower(sk.Name) != q && strings.ToLower(sk.ID) != q {
+			continue
+		}
+		if match == nil || sourceRank(sk.Source) > sourceRank(match.Source) {
+			match = sk
 		}
 	}
 	if match == nil {
@@ -110,7 +147,6 @@ func parseSkillFile(root, path, source string) (Skill, bool) {
 	if err != nil {
 		return Skill{}, false
 	}
-	meta, body := splitFrontmatter(string(data))
 	dir := filepath.Dir(path)
 	id := filepath.Base(dir)
 	if dir == root && filepath.Base(path) != "SKILL.md" {
@@ -118,21 +154,26 @@ func parseSkillFile(root, path, source string) (Skill, bool) {
 	} else if dir == root {
 		id = filepath.Base(root)
 	}
+	return parseSkillContent(id, string(data), path, source), true
+}
+
+// parseSkillContent builds a Skill from raw SKILL.md text. Built-in skills use
+// it directly from the embedded filesystem.
+func parseSkillContent(id, raw, path, source string) Skill {
+	meta, body := splitFrontmatter(raw)
 	name := strings.TrimSpace(meta["name"])
 	if name == "" {
 		name = id
 	}
-	desc := strings.TrimSpace(meta["description"])
-	disableModel := strings.EqualFold(strings.TrimSpace(meta["disable-model-invocation"]), "true")
 	return Skill{
 		ID:                     id,
 		Name:                   name,
-		Description:            desc,
+		Description:            strings.TrimSpace(meta["description"]),
 		Body:                   strings.TrimSpace(body),
 		Path:                   path,
 		Source:                 source,
-		DisableModelInvocation: disableModel,
-	}, true
+		DisableModelInvocation: strings.EqualFold(strings.TrimSpace(meta["disable-model-invocation"]), "true"),
+	}
 }
 
 func splitFrontmatter(raw string) (map[string]string, string) {

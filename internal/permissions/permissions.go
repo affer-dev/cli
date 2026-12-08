@@ -894,7 +894,7 @@ func IsReadOnly(tool string) bool {
 
 func readOnly(tool string) bool {
 	switch strings.ToLower(tool) {
-	case "read", "glob", "grep", "ls", "repomap", "diagnostics", "todo", "ask", "task", "bash_output", "tool_search":
+	case "read", "glob", "grep", "ls", "repomap", "diagnostics", "todo", "ask", "task", "bash_output", "tool_search", "skill":
 		return true
 	}
 	return false
@@ -902,7 +902,7 @@ func readOnly(tool string) bool {
 
 func acceptEditTool(tool string) bool {
 	switch strings.ToLower(tool) {
-	case "read", "write", "edit", "patch", "ls", "glob", "grep", "repomap", "todo", "diagnostics":
+	case "read", "write", "edit", "patch", "ls", "glob", "grep", "repomap", "todo", "diagnostics", "skill":
 		return true
 	}
 	return false

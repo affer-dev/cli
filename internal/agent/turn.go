@@ -67,6 +67,14 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 	// Memory discovered later (subtrees, hooks) goes into the stored
 	// message stream instead.
 	sysAppend := opts.SystemAppend
+	if a.isToolAllowed("skill") {
+		if index := skillIndex(opts.Skills); index != "" {
+			if sysAppend != "" {
+				sysAppend += "\n\n"
+			}
+			sysAppend += index
+		}
+	}
 	if st.localHint != "" {
 		if sysAppend != "" {
 			sysAppend += "\n\n" + st.localHint
