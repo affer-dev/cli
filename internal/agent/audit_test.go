@@ -27,7 +27,7 @@ func (p *auditCaptureProvider) Chat(ctx context.Context, req ai.ChatRequest) (ch
 func TestAgentSendsRuntimeContextAndConfiguredEffort(t *testing.T) {
 	env, dir := newEnv(t)
 	capture := &auditCaptureProvider{fakeProvider: fakeProvider{scripts: [][]schema.AiEvent{textScript("done")}}}
-	env.ag.opts.ResolveProvider = resolver(capture)
+	env.ag.opts.Hooks.ResolveProvider = resolver(capture)
 	env.ag.opts.MaxTokens = 16384
 	env.ag.opts.ReasoningEffort = "high"
 	env.ag.opts.System = "Custom instructions remain in force."

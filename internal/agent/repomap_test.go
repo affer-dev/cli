@@ -81,8 +81,10 @@ func TestAgentInjectsRepoMapAtBudgetAndPreservesPrefix(t *testing.T) {
 		Store:      st,
 		Perm:       &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModePlan, Root: root}},
 		Registry:   tools.NewRegistry(),
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-			return prov, schema.ModelPrice{ContextWindow: 100000}, nil
+		Hooks: Hooks{
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return prov, schema.ModelPrice{ContextWindow: 100000}, nil
+			},
 		},
 	})
 
@@ -210,8 +212,10 @@ func TestRepoMapSessionTokenMeasurement(t *testing.T) {
 			Store:      st,
 			Perm:       &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModePlan, Root: repoRoot}},
 			Registry:   tools.NewRegistry(),
-			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-				return prov, schema.ModelPrice{ContextWindow: 200000}, nil
+			Hooks: Hooks{
+				ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+					return prov, schema.ModelPrice{ContextWindow: 200000}, nil
+				},
 			},
 		})
 		ch, rerr := ag.RunSession(context.Background(), sid, tc.prompt, nil)

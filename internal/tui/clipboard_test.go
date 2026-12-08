@@ -289,8 +289,10 @@ func TestClipboardImageReachesAgentAndQueuedHistory(t *testing.T) {
 	app.Agent = agent.New(agent.Options{
 		Model: "test/m", ProjectDir: app.Root, Store: app.Store, Registry: tools.NewRegistry(),
 		Perm: &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeBypass}},
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-			return provider, schema.ModelPrice{ContextWindow: 100000, DefaultMaxTokens: 1024, SupportsAttachments: true}, nil
+		Hooks: agent.Hooks{
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return provider, schema.ModelPrice{ContextWindow: 100000, DefaultMaxTokens: 1024, SupportsAttachments: true}, nil
+			},
 		},
 	})
 	m := newModel(app)

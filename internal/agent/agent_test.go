@@ -124,7 +124,7 @@ func newEnv(t *testing.T) (*testEnv, string) {
 	fp := &fakeProvider{}
 	ag := New(Options{
 		Model: "test/model-1", ProjectDir: dir, Store: st,
-		ResolveProvider: resolver(fp),
+		Hooks: Hooks{ResolveProvider: resolver(fp)},
 	})
 	return &testEnv{dir: dir, st: st, fp: fp, ag: ag}, dir
 }
@@ -225,7 +225,7 @@ func TestParallelReadBatchConcurrent(t *testing.T) {
 	defer cancel()
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
-	env.ag.opts.Task = func(desc, prompt, agentName string) (string, error) {
+	env.ag.opts.Hooks.Task = func(desc, prompt, agentName string) (string, error) {
 		started <- struct{}{}
 		select {
 		case <-release:
@@ -275,7 +275,7 @@ func TestPermissionDenial(t *testing.T) {
 	env, _ := newEnv(t)
 	perm := &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeDefault}}
 	env.ag.opts.Perm = perm
-	env.ag.opts.AskPermission = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+	env.ag.opts.Hooks.AskPermission = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 		return permissions.TierDeny, nil
 	}
 	env.fp.scripts = [][]schema.AiEvent{
@@ -340,7 +340,7 @@ func TestPermissionDenialCancelsParallelRound(t *testing.T) {
 	env.ag.opts.Perm = perm
 	var asks int
 	var mu sync.Mutex
-	env.ag.opts.AskPermission = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+	env.ag.opts.Hooks.AskPermission = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 		mu.Lock()
 		asks++
 		n := asks
@@ -378,7 +378,7 @@ func TestPermissionDenialCancelsParallelRound(t *testing.T) {
 
 func TestPreToolUseHookBlocksReal(t *testing.T) {
 	env, _ := newEnv(t)
-	env.ag.opts.Hooks = makeHooks(hooks.PreToolUse, `exit 2`, "read")
+	env.ag.opts.ShellHooks = makeHooks(hooks.PreToolUse, `exit 2`, "read")
 	env.fp.scripts = [][]schema.AiEvent{
 		{
 			{Type: "tool_call", CallID: "c1", Tool: "read", Args: map[string]any{"path": "whatever.txt"}},
@@ -397,11 +397,11 @@ func TestPreToolUseHookBlocksReal(t *testing.T) {
 func TestAutoCompactAtThreshold(t *testing.T) {
 	env, _ := newEnv(t)
 	env.ag.opts.AutoCompact = true
-	env.ag.opts.CompactSummarizer = func(ctx context.Context, transcript string) (string, error) {
+	env.ag.opts.Hooks.CompactSummarizer = func(ctx context.Context, transcript string) (string, error) {
 		return "compact summary text", nil
 	}
 	// ContextWindow 1000; usage input 900 ≥ 0.80*1000 → triggers.
-	env.ag.opts.ResolveProvider = func(ref string) (ai.Provider, schema.ModelPrice, error) {
+	env.ag.opts.Hooks.ResolveProvider = func(ref string) (ai.Provider, schema.ModelPrice, error) {
 		p := fakePrice()
 		p.ContextWindow = 1000
 		return env.fp, p, nil
@@ -436,6 +436,55 @@ func TestAutoCompactAtThreshold(t *testing.T) {
 	}
 }
 
+// A gateway refusing the request ("prompt is too long") must not end the turn
+// with a bare error while auto-compact is on: the agent compacts on its own and
+// retries, then keeps its final answer.
+func TestAutoCompactRecoversFromProviderOverflow(t *testing.T) {
+	env, _ := newEnv(t)
+	env.ag.opts.AutoCompact = true
+	env.ag.opts.Hooks.CompactSummarizer = func(ctx context.Context, transcript string) (string, error) {
+		return "compact summary text", nil
+	}
+	env.fp.scripts = [][]schema.AiEvent{
+		{
+			{Type: "text_delta", Text: "first answer"},
+			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 10}},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+		{
+			// No width is reported, so the agent compacts instead of
+			// treating it as an oversized prompt.
+			{Type: "error", Status: 413, Message: "ai: response does not fit the model context window"},
+		},
+		{
+			{Type: "text_delta", Text: "second answer"},
+			{Type: "usage", Usage: &schema.Usage{Input: 50, Output: 10}},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+	}
+	run := func(prompt string) []schema.AgentEvent {
+		ch, _ := env.ag.RunSession(context.Background(), "s1", prompt, nil)
+		return drain(t, ch)
+	}
+	if evs := run("hi"); findEvent(evs, "complete") == nil {
+		t.Fatalf("first turn produced no completion: %+v", evs)
+	}
+	evs := run("again")
+	if findEvent(evs, "error") != nil {
+		t.Fatalf("overflow must be recovered, not surfaced: %+v", evs)
+	}
+	if findEvent(evs, "compact") == nil {
+		t.Fatalf("expected an automatic compaction: %+v", evs)
+	}
+	done := findEvent(evs, "complete")
+	if done == nil || done.Reason != schema.CompleteDone {
+		t.Fatalf("expected done after recovery, got %+v", done)
+	}
+	if env.fp.call != 3 {
+		t.Fatalf("provider calls = %d, want 3 (overflow, compact, retry)", env.fp.call)
+	}
+}
+
 func TestMaxTokensCompletion(t *testing.T) {
 	env, _ := newEnv(t)
 	env.fp.scripts = [][]schema.AiEvent{
@@ -461,7 +510,7 @@ func TestStopHookFeedbackContinues(t *testing.T) {
 	env, dir := newEnv(t)
 	// Block the first Stop, then allow.
 	flag := filepath.Join(dir, "stopflag")
-	env.ag.opts.Hooks = makeHooks(
+	env.ag.opts.ShellHooks = makeHooks(
 		hooks.Stop,
 		fmt.Sprintf(`if [ ! -f %q ]; then touch %q; echo '{"decision":"block","reason":"add more detail"}'; fi`, flag, flag),
 		"")
@@ -589,7 +638,7 @@ func TestThinkTagInsideCodeFenceNotExtracted(t *testing.T) {
 
 func TestUserPromptSubmitHookBlocks(t *testing.T) {
 	env, _ := newEnv(t)
-	env.ag.opts.Hooks = makeHooks(hooks.UserPromptSubmit, `exit 2`, "")
+	env.ag.opts.ShellHooks = makeHooks(hooks.UserPromptSubmit, `exit 2`, "")
 	ch, _ := env.ag.RunSession(context.Background(), "s1", "bad prompt", nil)
 	evs := drain(t, ch)
 	if findEvent(evs, "user_message") != nil {
@@ -679,7 +728,7 @@ func TestAgentSurfacesRetryStatusAndEmptyTruncatedError(t *testing.T) {
 	}
 	ag := New(Options{
 		Model: "test/m", ProjectDir: dir, Store: st,
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp, fakePrice(), nil },
+		Hooks: Hooks{ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp, fakePrice(), nil }},
 	})
 	ch, err := ag.RunSession(context.Background(), "s-retry", "hi", nil)
 	if err != nil {
@@ -709,7 +758,7 @@ func TestAgentSurfacesRetryStatusAndEmptyTruncatedError(t *testing.T) {
 	}
 	ag2 := New(Options{
 		Model: "test/m", ProjectDir: dir, Store: st,
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp2, fakePrice(), nil },
+		Hooks: Hooks{ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp2, fakePrice(), nil }},
 	})
 	ch2, _ := ag2.RunSession(context.Background(), "s-trunc", "hi", nil)
 	evs2 := drain(t, ch2)
@@ -752,7 +801,7 @@ func TestPlanModeFiltersMutatingToolsAndContinuesWithReadOnlyCalls(t *testing.T)
 			},
 		},
 	}
-	env.ag.opts.ResolveProvider = resolver(cp)
+	env.ag.opts.Hooks.ResolveProvider = resolver(cp)
 
 	ch, err := env.ag.RunSession(context.Background(), "s1", "make a plan", nil)
 	if err != nil {
@@ -820,8 +869,8 @@ func TestHarnessCompositionAndTurnVersion(t *testing.T) {
 			scripts: [][]schema.AiEvent{textScript("ok")},
 		},
 	}
-	env.ag.opts.ResolveProvider = resolver(cp)
-	env.ag.opts.HarnessLoader = func() *harness.Spec {
+	env.ag.opts.Hooks.ResolveProvider = resolver(cp)
+	env.ag.opts.Hooks.HarnessLoader = func() *harness.Spec {
 		return harness.Load("", hDir)
 	}
 
@@ -866,7 +915,7 @@ func TestAgentTelemetryRecordsTurnProviderAndFailureSignals(t *testing.T) {
 	env.ag.opts.Telemetry = rec
 	env.ag.opts.SessionKind = "run"
 	env.ag.opts.Ephemeral = true
-	env.ag.opts.ResolveProvider = resolver(&fakeProvider{scripts: [][]schema.AiEvent{
+	env.ag.opts.Hooks.ResolveProvider = resolver(&fakeProvider{scripts: [][]schema.AiEvent{
 		{
 			{Type: "tool_call", CallID: "c1", Tool: "ls", InvalidArgs: `{"broken":`},
 			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 40}},

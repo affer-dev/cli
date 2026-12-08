@@ -102,8 +102,10 @@ func TestGate6AgentLoopEndToEnd(t *testing.T) {
 		ProjectDir: dir,
 		Store:      st,
 		Registry:   nil, // default registry with the real read tool
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-			return provider, gateMockPrice(), nil
+		Hooks: agent.Hooks{
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return provider, gateMockPrice(), nil
+			},
 		},
 	})
 
@@ -310,8 +312,8 @@ func TestGate6PlanModeBlocksEdits(t *testing.T) {
 	}}
 	ag := agent.New(agent.Options{
 		Model: "test/model-1", ProjectDir: dir, Store: st,
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return fp, gateMockPrice(), nil },
-		Perm:            &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModePlan}},
+		Hooks: agent.Hooks{ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return fp, gateMockPrice(), nil }},
+		Perm:  &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModePlan}},
 	})
 	ch, err := ag.RunSession(context.Background(), "s-plan", "delete things", nil)
 	if err != nil {
@@ -421,8 +423,8 @@ func TestGate6PreToolUseExit2Hook(t *testing.T) {
 	}
 	ag := agent.New(agent.Options{
 		Model: "test/model-1", ProjectDir: dir, Store: st, Perm: perm,
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return fp, gateMockPrice(), nil },
-		Hooks:           []hooks.Hook{{Event: hooks.PreToolUse, ToolName: "write_file", Command: script}},
+		Hooks:      agent.Hooks{ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return fp, gateMockPrice(), nil }},
+		ShellHooks: []hooks.Hook{{Event: hooks.PreToolUse, ToolName: "write_file", Command: script}},
 	})
 	ch, err := ag.RunSession(context.Background(), "s-hook", "write a file", nil)
 	if err != nil {

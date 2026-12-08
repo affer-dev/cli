@@ -70,8 +70,10 @@ func TestAgentAdaptsMapBudgetAndPromptForTightLocalModel(t *testing.T) {
 		Store:        st,
 		Perm:         &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeBypass, Root: root}},
 		Registry:     tools.NewRegistry(),
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-			return prov, local.ToModelPrice(prof), nil
+		Hooks: Hooks{
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return prov, local.ToModelPrice(prof), nil
+			},
 		},
 	})
 

@@ -154,7 +154,6 @@ func (c *CLI) cmdServe(args []string) int {
 		SystemAppend:         "You are running in HTTP server mode.",
 		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
 		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
-		HarnessLoader:        func() *harness.Spec { return harness.LoadForProject(root) },
 		ProjectDir:           root,
 		ShellPath:            cfg.Shell.Path,
 		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
@@ -166,32 +165,35 @@ func (c *CLI) cmdServe(args []string) int {
 		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 		Store:                st,
 		Bus:                  bus,
-		Hooks:                parseHooksFromConfig(cfg.Hooks),
+		ShellHooks:           parseHooksFromConfig(cfg.Hooks),
 		Perm:                 perm,
 		Registry:             registry,
 		AutoCompact:          cfg.AutoCompact,
-		ResolveProvider:      resolver,
-		MemoryLoader:         memLoader,
-		SubtreeLoader:        afercontext.LoadSubtree,
 		DataDir:              c.effectiveDataDir(cfg),
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,
-		CompactSummarizer:    makeAgentSummarizer(summarizerModel, resolver),
-		Diagnostics:          lspDiagnosticsFn(lspMgr),
-		OnBeforeFileWrite: func(sessionID, p string) {
-			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-		},
-		OnFileWrite: func(sessionID, p string) {
-			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
-			lspOnWriteFn(lspMgr)(p)
-		},
-		Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		Telemetry:       tel,
-		SessionKind:     "serve",
-		AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
-			return permissions.TierDeny, server.ErrPermissionRequired
+		Telemetry:            tel,
+		SessionKind:          "serve",
+		Hooks: agent.Hooks{
+			HarnessLoader:     func() *harness.Spec { return harness.LoadForProject(root) },
+			ResolveProvider:   resolver,
+			MemoryLoader:      memLoader,
+			SubtreeLoader:     afercontext.LoadSubtree,
+			CompactSummarizer: makeAgentSummarizer(summarizerModel, resolver),
+			Diagnostics:       lspDiagnosticsFn(lspMgr),
+			OnBeforeFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+			},
+			OnFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+				lspOnWriteFn(lspMgr)(p)
+			},
+			Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
+			TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
+			TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
+			AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+				return permissions.TierDeny, server.ErrPermissionRequired
+			},
 		},
 	})
 

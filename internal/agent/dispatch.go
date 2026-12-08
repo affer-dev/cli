@@ -1,0 +1,405 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/telemetry"
+	"github.com/affer-dev/affer/internal/tools"
+)
+
+// maxHookContextBytes bounds the hook output one dispatch adds to the
+// conversation.
+const maxHookContextBytes = 8000
+
+type execResult struct {
+	attachments      []schema.AttachmentData
+	hookNotes        []string
+	callID           string
+	tool             string
+	output           string
+	isError          bool
+	denied           bool
+	finishPermDenied bool
+	failClass        string
+	failSig          string
+}
+
+var parallelReadTools = map[string]bool{"read": true, "glob": true, "grep": true, "ls": true, "repomap": true}
+
+func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []schema.ToolCallData, msgs []schema.Message) bool {
+	opts := st.opts
+	store := opts.Store
+	ev := st.ev
+	sessionID := st.sessionID
+
+	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseTool})
+
+	allInvalid := true
+	for _, c := range calls {
+		if c.InvalidArgs == "" {
+			allInvalid = false
+			break
+		}
+	}
+
+	results := a.executeCalls(ctx, st.ch, sessionID, calls, st.tctx)
+
+	// Feed results back as a user message. Attachments (e.g. images
+	// returned by read) go after every tool_result: Anthropic rejects a
+	// user turn whose tool_result blocks are not all at the start.
+	var rparts, attachParts []schema.Part
+	var hookNotes []string
+	allDenied := len(results) > 0
+	for _, r := range results {
+		st.turnToolCalls++
+		if r.isError {
+			st.turnToolErrors++
+			if r.failClass != "" {
+				opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+					FailureClass:   r.failClass,
+					ModelRef:       opts.Model,
+					Tool:           r.tool,
+					HarnessVersion: st.harnessVersion,
+					PermissionMode: st.permModeStr,
+					Signature:      r.failSig,
+				})
+				if r.failClass == "tool_error" && r.tool != "" {
+					if r.tool == st.lastErrTool {
+						st.errToolStreak++
+					} else {
+						st.lastErrTool = r.tool
+						st.errToolStreak = 1
+					}
+					if st.errToolStreak == 3 {
+						opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+							FailureClass:   "tool_loop",
+							ModelRef:       opts.Model,
+							Tool:           r.tool,
+							HarnessVersion: st.harnessVersion,
+							PermissionMode: st.permModeStr,
+							Signature:      "consecutive_tool_errors:" + strings.ToLower(r.tool),
+						})
+					}
+				}
+			}
+		} else if r.tool != "" && r.tool == st.lastErrTool {
+			st.lastErrTool = ""
+			st.errToolStreak = 0
+		}
+		rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartToolResult, CallID: r.callID, Tool: r.tool, Output: r.output, IsError: r.isError})
+		for _, image := range r.attachments {
+			attachParts = append(attachParts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: image.Path, Mime: image.Mime, Text: image.Text})
+		}
+		hookNotes = append(hookNotes, r.hookNotes...)
+		if !r.denied {
+			allDenied = false
+		}
+	}
+	// Host context follows the results in the same stored message, in a
+	// fixed position: hook output in call order, then subtree memory
+	// first seen this round. Nothing is added to earlier messages or to
+	// the system prompt, so the cached prefix stays valid.
+	rparts = append(rparts, attachParts...)
+	rparts = append(rparts, a.contextParts(sessionID, hookNotes)...)
+	if sub := a.subtreeContext(sessionID, msgs, st.rootMemory, st.memBudget); sub != "" {
+		rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartContext, Text: sub})
+	}
+	if len(results) == 0 {
+		allDenied = false
+	}
+	resMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: rparts}
+	if err := store.AppendMessage(resMsg); err != nil {
+		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
+		return false
+	}
+	st.histMsgs = append(st.histMsgs, *resMsg)
+	st.histCount++
+
+	if allInvalid {
+		st.invalidRounds++
+		if st.invalidRounds >= 3 {
+			msg := "aborting: 3 consecutive rounds contained only invalid tool arguments"
+			ev(schema.AgentEvent{Type: "error", Message: msg})
+			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
+			return false
+		}
+	} else {
+		st.invalidRounds = 0
+	}
+
+	if allDenied {
+		st.turnStatus = "aborted"
+		st.finalReason = string(schema.CompletePermissionDenied)
+		store.SetSessionFinishedAt(sessionID, time.Now().UnixMilli())
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompletePermissionDenied, Message: "all tool calls in the round were denied"})
+		return false
+	}
+	return true
+}
+
+// hookDispatch runs the hooks configured for ev. Output a hook provides for
+// the model is in the returned decision; callers store it with the message
+// they are building (see hookNote) rather than as a message of its own.
+func hookDispatch(ctx context.Context, a *Agent, ev hooks.Event, payload hooks.Payload) *hooks.Decision {
+	if len(a.opts.ShellHooks) == 0 {
+		return nil
+	}
+	return hooks.Dispatch(ctx, a.opts.ShellHooks, ev, payload, a.opts.ProjectDir)
+}
+
+// hookNote formats hook output for the model, bounded to
+// maxHookContextBytes. kind is "output" or "feedback"; tool may be empty.
+func hookNote(ev hooks.Event, tool, kind, text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if n := len(text); n > maxHookContextBytes {
+		cut := maxHookContextBytes
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + fmt.Sprintf("\n[hook %s truncated: first %d of %d bytes shown]", kind, cut, n)
+	}
+	label := string(ev)
+	if tool != "" {
+		label += " " + tool
+	}
+	return "[Hook " + kind + ": " + label + "]\n" + text
+}
+
+func (a *Agent) isToolAllowed(name string) bool {
+	if len(a.opts.SessionAllowedTools) == 0 {
+		return true
+	}
+	for _, t := range a.opts.SessionAllowedTools {
+		if t == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) isPlanMode() bool {
+	return a.opts.Perm != nil && a.opts.Perm.IsPlanMode()
+}
+
+func (a *Agent) toolDefs() []ai.ToolDef {
+	planMode := a.isPlanMode()
+	hasDeferred := len(a.opts.Registry.DeferredDefs()) > 0
+	var out []ai.ToolDef
+	for _, d := range a.opts.Registry.Defs() {
+		if d.Name == "tool_search" && !hasDeferred {
+			continue
+		}
+		if !a.isToolAllowed(d.Name) {
+			continue
+		}
+		if planMode && !permissions.IsReadOnly(d.Name) {
+			continue
+		}
+		out = append(out, ai.ToolDef{Name: d.Name, Description: d.Description, Parameters: d.Params})
+	}
+	return out
+}
+
+func deferredToolIndex(deferred []tools.Def) string {
+	if len(deferred) == 0 {
+		return ""
+	}
+	byServer := make(map[string][]string)
+	var servers []string
+	for _, d := range deferred {
+		srv := d.Server
+		if srv == "" {
+			srv = "mcp"
+		}
+		if _, ok := byServer[srv]; !ok {
+			servers = append(servers, srv)
+		}
+		byServer[srv] = append(byServer[srv], d.Name)
+	}
+	sort.Strings(servers)
+	parts := make([]string, 0, len(servers))
+	for _, srv := range servers {
+		names := byServer[srv]
+		sort.Strings(names)
+		parts = append(parts, srv+": "+strings.Join(names, ", "))
+	}
+	return "Deferred tools (call tool_search to load full schemas before use): " + strings.Join(parts, "; ")
+}
+
+// executeCalls runs one round of tool calls, parallelizing read-only
+// batches (cap 4) and task batches (cap 3), running everything else
+// sequentially.
+func (a *Agent) executeCalls(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, calls []schema.ToolCallData, tctx *tools.Context) []execResult {
+	ev := func(e schema.AgentEvent) { e.SessionID = sessionID; a.emit(ch, e) }
+	if a.opts.Perm != nil {
+		tctx.SetAdditionalDirs(a.opts.Perm.AdditionalDirsList())
+	}
+
+	allRead := len(calls) > 0
+	allTask := len(calls) > 0
+	for _, c := range calls {
+		if !parallelReadTools[c.Tool] {
+			allRead = false
+		}
+		if c.Tool != "task" {
+			allTask = false
+		}
+	}
+
+	results := make([]execResult, len(calls))
+	if allRead && len(calls) > 1 {
+		a.executeBatch(ctx, ch, sessionID, calls, tctx, ev, results, 4)
+	} else if allTask && len(calls) > 1 {
+		a.executeBatch(ctx, ch, sessionID, calls, tctx, ev, results, 3)
+	} else {
+		for i := range calls {
+			results[i] = a.executeOne(ctx, ch, sessionID, calls[i], tctx, ev)
+		}
+	}
+	return results
+}
+
+func (a *Agent) executeBatch(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, calls []schema.ToolCallData, tctx *tools.Context, ev func(schema.AgentEvent), results []execResult, capN int) {
+	sem := make(chan struct{}, capN)
+	var wg sync.WaitGroup
+	for i := range calls {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[i] = a.executeOne(ctx, ch, sessionID, calls[i], tctx, ev)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, call schema.ToolCallData, tctx *tools.Context, ev func(schema.AgentEvent)) execResult {
+	argsMap, _ := call.Args.(map[string]any)
+	ev(schema.AgentEvent{Type: "tool_start", Tool: call.Tool, CallID: call.CallID, Args: call.Args})
+
+	if !a.isToolAllowed(call.Tool) {
+		out := fmt.Sprintf("[permission denied]: tool %q not in session allowed tools", call.Tool)
+		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
+		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: "permission_denial", failSig: out}
+	}
+
+	// PreToolUse hook may block.
+	pre := hookDispatch(ctx, a, hooks.PreToolUse, hooks.Payload{Event: string(hooks.PreToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap})
+	if pre != nil && pre.Blocked {
+		out := "[PreToolUse Hook Blocked]: " + pre.Reason
+		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
+		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, failClass: "hook_block", failSig: out}
+	}
+	var notes []string
+	if pre != nil {
+		notes = appendNote(notes, hookNote(hooks.PreToolUse, call.Tool, "output", pre.Context))
+	}
+
+	// Permission evaluation (AskFn inside the engine is serialized via
+	// the wrapped AskFn; an interactive denial cancels the rest of the round,
+	// whereas plan mode blocks mutating tools without canceling allowed read-only calls).
+	var allowedPaths []string
+	if a.opts.Perm != nil {
+		if a.roundDeniedLocked() {
+			out := "[permission denied]: another call in this round was denied"
+			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
+		}
+		d := a.opts.Perm.Evaluate(permissions.ToolCall{Tool: call.Tool, Args: argsMap}, previewFor(call))
+		if d.Tier == permissions.TierDeny || d.Tier == permissions.TierAsk {
+			cls := "permission_denial"
+			if a.isPlanMode() {
+				cls = "plan_mode_denial"
+			} else {
+				a.setRoundDenied()
+			}
+			out := "[permission denied]: " + d.Reason
+			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out, hookNotes: notes}
+		}
+		allowedPaths = d.AllowedPaths
+	}
+
+	res := a.runTool(ctx, tctx, call, allowedPaths)
+
+	// PostToolUse hook cannot undo the call. Its output, or a blocking hook's
+	// reason (exit 2 / "decision":"block"), is passed to the model with the
+	// result, as Claude Code does.
+	if post := hookDispatch(ctx, a, hooks.PostToolUse, hooks.Payload{Event: string(hooks.PostToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap,
+		Output: map[string]any{"output": res.Output, "is_error": res.IsErr}}); post != nil {
+		if post.Blocked {
+			notes = appendNote(notes, hookNote(hooks.PostToolUse, call.Tool, "feedback", post.Reason))
+		} else {
+			notes = appendNote(notes, hookNote(hooks.PostToolUse, call.Tool, "output", post.Context))
+		}
+	}
+
+	ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: res.Output, IsError: res.IsErr})
+	var failClass, failSig string
+	if res.IsErr {
+		if call.InvalidArgs != "" {
+			failClass = "invalid_tool_args"
+			failSig = "invalid_json_args:" + strings.ToLower(call.Tool)
+		} else {
+			failClass = "tool_error"
+			failSig = res.Output
+		}
+	}
+	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes}
+}
+
+func appendNote(notes []string, note string) []string {
+	if note == "" {
+		return notes
+	}
+	return append(notes, note)
+}
+
+func previewFor(call schema.ToolCallData) string {
+	if m, ok := call.Args.(map[string]any); ok {
+		return tools.Preview(call.Tool, m)
+	}
+	return ""
+}
+
+func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.ToolCallData, allowedPaths []string) tools.Result {
+	raw := ""
+	if call.InvalidArgs != "" {
+		raw = call.InvalidArgs
+	} else if call.Args != nil {
+		if b, err := json.Marshal(call.Args); err == nil {
+			raw = string(b)
+		}
+	}
+
+	if call.InvalidArgs != "" {
+		return tools.Result{
+			IsErr:  true,
+			Output: "invalid JSON arguments for " + call.Tool + " (emit one valid JSON object per tool call): " + call.InvalidArgs,
+		}
+	}
+
+	// Lazy-load subtree memory for path-like args.
+	if m, ok := call.Args.(map[string]any); ok {
+		if p, ok := m["path"].(string); ok && p != "" {
+			a.touchFile(tctx.SessionID, p)
+		}
+	}
+	return a.opts.Registry.RunWithAllowedPaths(tctx, call.Tool, raw, allowedPaths)
+}

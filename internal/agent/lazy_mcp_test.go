@@ -61,11 +61,11 @@ func TestAgentOmitsToolSearchWithoutDeferredTools(t *testing.T) {
 
 	cp := &capturingProvider{scripts: [][]schema.AiEvent{textScript("ok")}}
 	ag := New(Options{
-		Model:           "test/model-1",
-		ProjectDir:      dir,
-		Store:           st,
-		Registry:        tools.NewRegistry(),
-		ResolveProvider: resolver(cp),
+		Model:      "test/model-1",
+		ProjectDir: dir,
+		Store:      st,
+		Registry:   tools.NewRegistry(),
+		Hooks:      Hooks{ResolveProvider: resolver(cp)},
 	})
 
 	ch, err := ag.RunSession(context.Background(), "s-eager", "hi", nil)
@@ -137,11 +137,11 @@ func TestAgentLazyMCPMultiTurn(t *testing.T) {
 	}
 
 	ag := New(Options{
-		Model:           "test/model-1",
-		ProjectDir:      dir,
-		Store:           st,
-		Registry:        reg,
-		ResolveProvider: resolver(cp),
+		Model:      "test/model-1",
+		ProjectDir: dir,
+		Store:      st,
+		Registry:   reg,
+		Hooks:      Hooks{ResolveProvider: resolver(cp)},
 	})
 
 	ch, err := ag.RunSession(context.Background(), "s-lazy", "file a bug", nil)

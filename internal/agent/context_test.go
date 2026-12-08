@@ -19,9 +19,9 @@ func TestSystemStaysStableAndBudgetOnlyTouchesNewestRequestMessage(t *testing.T)
 		{{Type: "tool_call", CallID: "ls", Tool: "ls", Args: map[string]any{"path": "."}}, {Type: "end", StopReason: schema.StopToolUse}},
 		textScript("done"), textScript("second turn"),
 	}}}
-	env.ag.opts.ResolveProvider = resolver(p)
+	env.ag.opts.Hooks.ResolveProvider = resolver(p)
 	env.ag.opts.MaxRounds = 3
-	env.ag.opts.MemoryLoader = func(string) ([]afercontext.MemoryFile, error) {
+	env.ag.opts.Hooks.MemoryLoader = func(string) ([]afercontext.MemoryFile, error) {
 		return []afercontext.MemoryFile{{Path: filepath.Join(dir, "AFFER.md"), Content: "Stable project instructions."}}, nil
 	}
 	for _, prompt := range []string{"first", "second"} {
@@ -66,13 +66,13 @@ func TestSystemStaysStableAndBudgetOnlyTouchesNewestRequestMessage(t *testing.T)
 func TestSubtreeMemoryOrderingDedupAndRedeliveryAfterCompaction(t *testing.T) {
 	root := t.TempDir()
 	paths := []string{filepath.Join(root, "b", "child", "AFFER.md"), filepath.Join(root, "a", "AFFER.md"), filepath.Join(root, "b", "AFFER.md")}
-	a := New(Options{ProjectDir: root, SubtreeLoader: func(string, string) []afercontext.MemoryFile {
+	a := New(Options{ProjectDir: root, Hooks: Hooks{SubtreeLoader: func(string, string) []afercontext.MemoryFile {
 		var files []afercontext.MemoryFile
 		for _, path := range paths {
 			files = append(files, afercontext.MemoryFile{Path: path, Content: "Instructions for " + path})
 		}
 		return files
-	}})
+	}}})
 	a.touchFile("s", "file")
 	text := a.subtreeContext("s", nil, nil, 10000)
 	if !(strings.Index(text, paths[1]) < strings.Index(text, paths[2]) && strings.Index(text, paths[2]) < strings.Index(text, paths[0])) {
@@ -99,7 +99,7 @@ func TestEmptyReasoningReplayMetadataPersistsAcrossToolRound(t *testing.T) {
 		{{Type: "reasoning_delta", ExtraContent: metadata}, {Type: "tool_call", CallID: "call-1", Tool: "ls", Args: map[string]any{"path": "."}}, {Type: "end", StopReason: schema.StopToolUse}},
 		textScript("done"),
 	}}}
-	env.ag.opts.ResolveProvider = resolver(p)
+	env.ag.opts.Hooks.ResolveProvider = resolver(p)
 	ch, err := env.ag.RunSession(context.Background(), "s1", "inspect", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -145,7 +145,7 @@ func TestSignedEmptyTextAndReasoningSurviveAgentStoreHistoryRoundtrip(t *testing
 	}
 	script = append(script, schema.AiEvent{Type: "tool_call", CallID: "call", Tool: "ls", Args: map[string]any{"path": "."}, ExtraContent: sig("call")}, schema.AiEvent{Type: "end", StopReason: schema.StopToolUse})
 	p := &auditCaptureProvider{fakeProvider: fakeProvider{scripts: [][]schema.AiEvent{script, textScript("done")}}}
-	env.ag.opts.ResolveProvider = resolver(p)
+	env.ag.opts.Hooks.ResolveProvider = resolver(p)
 	ch, err := env.ag.RunSession(context.Background(), "s1", "inspect", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestAgentPreservesSeparateThinkingBlocksAndSignatureDeltas(t *testing.T) {
 			{Type: "tool_call", CallID: "call", Tool: "ls", Args: map[string]any{"path": "."}}, {Type: "end", StopReason: schema.StopToolUse}},
 		textScript("done"),
 	}}}
-	env.ag.opts.ResolveProvider = resolver(p)
+	env.ag.opts.Hooks.ResolveProvider = resolver(p)
 	ch, err := env.ag.RunSession(context.Background(), "s1", "inspect", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestAgentPutsAllToolResultsBeforeToolAttachments(t *testing.T) {
 		{{Type: "tool_call", CallID: "one", Tool: "picture", Args: map[string]any{}}, {Type: "tool_call", CallID: "two", Tool: "picture", Args: map[string]any{}}, {Type: "end", StopReason: schema.StopToolUse}},
 		textScript("done"),
 	}}}
-	env.ag.opts.ResolveProvider = resolver(p)
+	env.ag.opts.Hooks.ResolveProvider = resolver(p)
 	ch, err := env.ag.RunSession(context.Background(), "s1", "show pictures", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -235,12 +235,12 @@ func TestCachedContextTriggersCompactionWithoutDoubleCountingMainUsage(t *testin
 	env, _ := newEnv(t)
 	compacted := false
 	env.ag.opts.AutoCompact = true
-	env.ag.opts.CompactSummarizer = func(context.Context, string) (string, error) { compacted = true; return "summary", nil }
+	env.ag.opts.Hooks.CompactSummarizer = func(context.Context, string) (string, error) { compacted = true; return "summary", nil }
 	env.fp.scripts = [][]schema.AiEvent{{
 		{Type: "text_delta", Text: "done"}, {Type: "usage", Usage: &schema.Usage{Input: 10, Output: 5, CacheRead: 800, CacheCreation: 20}},
 		{Type: "end", StopReason: schema.StopEndTurn},
 	}}
-	env.ag.opts.ResolveProvider = func(string) (ai.Provider, schema.ModelPrice, error) {
+	env.ag.opts.Hooks.ResolveProvider = func(string) (ai.Provider, schema.ModelPrice, error) {
 		return env.fp, schema.ModelPrice{ContextWindow: 1000, PricingUnknown: true}, nil
 	}
 	ch, err := env.ag.RunSession(context.Background(), "s1", "work", nil)

@@ -1,0 +1,536 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/compact"
+	afercontext "github.com/affer-dev/affer/internal/context"
+	repoindex "github.com/affer-dev/affer/internal/context/index"
+	"github.com/affer-dev/affer/internal/harness"
+	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/telemetry"
+)
+
+// runTurn executes one model round and returns true if the session loop should
+// proceed to the next round, or false when the session has terminated.
+func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) bool {
+	if ctx.Err() != nil {
+		st.turnStatus = "aborted"
+		a.finishAborted(ctx, st.ch, st.sessionID, st.ev)
+		return false
+	}
+	opts := st.opts
+	store := opts.Store
+	ev := st.ev
+	sessionID := st.sessionID
+
+	st.turnRounds++
+	roundStart := time.Now()
+	retries := 0
+	a.resetRoundDenied()
+	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
+
+	// Load memory once; budget from the price's context window.
+	if !st.memoryLoaded && opts.Hooks.MemoryLoader != nil {
+		st.memoryLoaded = true
+		files, merr := opts.Hooks.MemoryLoader(opts.ProjectDir)
+		if merr == nil {
+			st.memText = afercontext.Render(files, st.memBudget)
+			st.rootMemory = map[string]bool{}
+			for _, f := range files {
+				st.rootMemory[memoryKey(f.Path)] = true
+			}
+		}
+	}
+	if !st.repoMapLoaded && st.effMapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != "" {
+		st.repoMapLoaded = true
+		if rm, rerr := repoindex.Build(ctx, repoindex.Options{
+			Root:         opts.ProjectDir,
+			DataDir:      opts.DataDir,
+			BudgetTokens: st.effMapBudget,
+			RecentFiles:  a.recentFiles(sessionID),
+		}); rerr == nil {
+			st.repoMapText = rm.Rendered
+		}
+	}
+
+	// The system prompt depends only on configuration, harness files and
+	// root memory, so it stays byte-identical across rounds and turns.
+	// Memory discovered later (subtrees, hooks) goes into the stored
+	// message stream instead.
+	sysAppend := opts.SystemAppend
+	if st.localHint != "" {
+		if sysAppend != "" {
+			sysAppend += "\n\n" + st.localHint
+		} else {
+			sysAppend = st.localHint
+		}
+	}
+	composeOpts := harness.ComposeOptions{
+		Model:        opts.Model,
+		PlanMode:     a.isPlanMode(),
+		BaseOverride: opts.System,
+		Append:       sysAppend,
+		Memory:       st.memText,
+		RepoMap:      st.repoMapText,
+	}
+	var system string
+	if st.spec != nil {
+		composeOpts.IncludeDefault = true
+		system = st.spec.Compose(composeOpts)
+	} else {
+		system = harness.DefaultSpec().Compose(composeOpts)
+	}
+	if idx := deferredToolIndex(a.opts.Registry.DeferredDefs()); idx != "" {
+		if system != "" {
+			system += "\n\n" + idx
+		} else {
+			system = idx
+		}
+	}
+	if c, cerr := store.MessageCount(sessionID); cerr == nil && c != st.histCount {
+		st.reloadHistory()
+	}
+	msgs := ai.PruneToolHistory(st.histMsgs, st.price.ContextWindow)
+	// The round-budget warning rides on the newest message (request only,
+	// never stored) so the cached system prompt and history prefix stay
+	// byte-identical between rounds.
+	if remaining := opts.MaxRounds - round + 1; remaining <= 3 {
+		msgs = appendRequestContext(msgs, fmt.Sprintf("[Turn budget: %d model round(s) remain, including this one. Finish with a useful final answer; clearly identify any unfinished work.]", remaining))
+	}
+
+	req := ai.ChatRequest{
+		Model:           st.modelID,
+		Messages:        msgs,
+		System:          system,
+		Tools:           a.toolDefs(),
+		MaxTokens:       st.maxTokens,
+		ReasoningEffort: opts.ReasoningEffort,
+		ThinkingBudget:  ai.ThinkingBudget(opts.ReasoningEffort, st.maxTokens),
+		CacheKey:        "affer-" + sessionID,
+		OnRetry: func(info ai.RetryInfo) {
+			retries++
+			waitStr := info.Wait.Round(100 * time.Millisecond).String()
+			if info.Wait >= time.Second {
+				waitStr = info.Wait.Round(time.Second).String()
+			}
+			msg := fmt.Sprintf("retrying (%s) in %s · attempt %d/%d", info.Reason, waitStr, info.Attempt, info.MaxAttempts)
+			ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating, Message: msg})
+		},
+		OnStatus: func(msg string) {
+			ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating, Message: msg})
+		},
+	}
+
+	stream, err := st.provider.Chat(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			a.finishAborted(ctx, st.ch, sessionID, ev)
+			return false
+		}
+		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+			ModelRef:   opts.Model,
+			ErrorKind:  telemetry.ClassifyProviderErrorKind(0, err.Error()),
+			RetryCount: retries,
+			LatencyMs:  time.Since(roundStart).Milliseconds(),
+		})
+		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
+		return false
+	}
+
+	var text strings.Builder
+	var streamedParts []schema.Part
+	var calls []schema.ToolCallData
+	var usage *schema.Usage
+	stopReason := schema.StopEndTurn
+	var errMsg string
+	lastErrStatus := 0
+	status413 := false
+	curPhase := schema.PhaseGenerating
+
+	for ae := range stream {
+		switch ae.Type {
+		case "text_delta":
+			if curPhase != schema.PhaseGenerating {
+				curPhase = schema.PhaseGenerating
+				ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
+			}
+			text.WriteString(ae.Text)
+			if ae.Text != "" || ae.ExtraContent != nil {
+				streamedParts = append(streamedParts, schema.Part{Type: schema.PartText, Text: ae.Text, ExtraContent: ae.ExtraContent})
+			}
+			ev(schema.AgentEvent{Type: "text_delta", Text: ae.Text})
+		case "reasoning_delta":
+			if ae.Text != "" || ae.ExtraContent != nil {
+				streamedParts = append(streamedParts, schema.Part{Type: schema.PartReasoning, Text: ae.Text, ExtraContent: ae.ExtraContent})
+			}
+			if ae.Text != "" {
+				if curPhase != schema.PhaseThinking {
+					curPhase = schema.PhaseThinking
+					ev(schema.AgentEvent{Type: "status", Status: schema.PhaseThinking})
+				}
+				ev(schema.AgentEvent{Type: "reasoning_delta", Text: ae.Text})
+			}
+		case "tool_call":
+			calls = append(calls, schema.ToolCallData{CallID: ae.CallID, Tool: ae.Tool, Args: ae.Args, InvalidArgs: ae.InvalidArgs, ExtraContent: ae.ExtraContent})
+		case "usage":
+			usage = ae.Usage
+		case "end":
+			stopReason = ae.StopReason
+		case "error":
+			if ae.Status != 0 {
+				lastErrStatus = ae.Status
+			}
+			if ae.Status == 413 {
+				status413 = true
+			} else if errMsg == "" {
+				errMsg = ae.Message
+			}
+		}
+	}
+
+	// The provider reported the request does not fit. That is what
+	// auto-compact is for: condense autonomously instead of making the
+	// user find /compact after a failed turn.
+	if !status413 && errMsg != "" && ai.IsContextOverflow(errMsg) {
+		status413 = true
+	}
+
+	if status413 {
+		return a.recoverTurnContext(ctx, st, errMsg, retries, roundStart)
+	}
+	if errMsg != "" {
+		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+			ModelRef:   opts.Model,
+			HTTPStatus: lastErrStatus,
+			ErrorKind:  telemetry.ClassifyProviderErrorKind(lastErrStatus, errMsg),
+			RetryCount: retries,
+			LatencyMs:  time.Since(roundStart).Milliseconds(),
+		})
+		opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+			FailureClass:   "finish_error",
+			ModelRef:       opts.Model,
+			HarnessVersion: st.harnessVersion,
+			PermissionMode: st.permModeStr,
+			Signature:      "finish:error",
+		})
+		ev(schema.AgentEvent{Type: "error", Message: errMsg})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: errMsg})
+		return false
+	}
+
+	// Extract closed think tags outside fenced code blocks.
+	cleanText, _ := extractThinking(text.String())
+	text.Reset()
+	text.WriteString(cleanText)
+	hasReplayContent := false
+	for _, part := range streamedParts {
+		if part.ExtraContent != nil || (part.Type == schema.PartReasoning && part.Text != "") {
+			hasReplayContent = true
+			break
+		}
+	}
+
+	if len(calls) == 0 && strings.TrimSpace(cleanText) == "" && !hasReplayContent && stopReason == schema.StopTruncated {
+		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+			ModelRef:   opts.Model,
+			ErrorKind:  "stream_drop",
+			RetryCount: retries,
+			LatencyMs:  time.Since(roundStart).Milliseconds(),
+		})
+		opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+			FailureClass:   "finish_error",
+			ModelRef:       opts.Model,
+			HarnessVersion: st.harnessVersion,
+			PermissionMode: st.permModeStr,
+			Signature:      "finish:truncated",
+		})
+		msg := "response stream ended before producing output — try retrying or switch /model"
+		ev(schema.AgentEvent{Type: "error", Message: msg})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
+		return false
+	}
+
+	opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+		ModelRef:   opts.Model,
+		HTTPStatus: 200,
+		ErrorKind:  "ok",
+		RetryCount: retries,
+		LatencyMs:  time.Since(roundStart).Milliseconds(),
+	})
+
+	// Persist the assistant turn atomically.
+	aparts := coalesceStreamParts(streamedParts)
+	for _, c := range calls {
+		aparts = append(aparts, schema.Part{ID: newID("part"), Type: schema.PartToolCall, CallID: c.CallID, Tool: c.Tool, Args: c.Args, InvalidArgs: c.InvalidArgs, ExtraContent: c.ExtraContent})
+	}
+	finishReason := schema.FinishEndTurn
+	if len(calls) > 0 {
+		finishReason = schema.FinishToolUse
+	} else if stopReason == schema.StopMaxTokens {
+		finishReason = schema.FinishMaxTokens
+	}
+	aparts = append(aparts, schema.Part{ID: newID("part"), Type: schema.PartFinish, Reason: finishReason, Time: time.Now().UnixMilli()})
+	asstMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleAssistant, TimeCreated: time.Now().UnixMilli(), Parts: aparts}
+	if err := store.AppendMessage(asstMsg); err != nil {
+		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
+		return false
+	}
+	st.histMsgs = append(st.histMsgs, *asstMsg)
+	st.histCount++
+	if usage != nil {
+		u := *usage
+		u.PricingUnknown = u.PricingUnknown || st.price.PricingUnknown
+		u.Cost = u.ComputeCost(st.price)
+		usage = &u
+	}
+	ev(schema.AgentEvent{Type: "round_end", MessageID: asstMsg.ID, Usage: usage})
+
+	// Record usage for this round (updateLastInput=true).
+	if usage != nil {
+		roundCost := usage.ComputeCost(st.price)
+		store.AddUsageRecord(sessionID, *usage, true)
+		st.contextTokens = int64(usage.ContextTokens())
+		st.turnInTok += int64(usage.Input)
+		st.turnOutTok += int64(usage.Output)
+		st.turnCacheTok += int64(usage.CacheRead)
+		st.turnCostUSD += roundCost
+	}
+
+	if len(calls) == 0 {
+		return a.finishTextRound(ctx, st, cleanText, stopReason, usage)
+	}
+	return a.runToolRound(ctx, st, calls, msgs)
+}
+
+func (a *Agent) finishTextRound(ctx context.Context, st *sessionRunState, cleanText string, stopReason schema.StopReason, usage *schema.Usage) bool {
+	opts := st.opts
+	store := opts.Store
+	ev := st.ev
+	sessionID := st.sessionID
+
+	// Stop hook may continue the loop.
+	d := hookDispatch(ctx, a, hooks.Stop, hooks.Payload{Event: string(hooks.Stop), SessionID: sessionID, Prompt: cleanText, StopHookActive: st.stopHookActive})
+	if d != nil && d.Blocked {
+		st.stopHookActive = true
+		opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+			FailureClass:   "hook_block",
+			ModelRef:       opts.Model,
+			HarnessVersion: st.harnessVersion,
+			PermissionMode: st.permModeStr,
+			Signature:      "[Stop Hook Feedback]: " + d.Reason,
+		})
+		fb := &schema.Message{
+			ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser,
+			TimeCreated: time.Now().UnixMilli(),
+			Parts: append([]schema.Part{{ID: newID("part"), Type: schema.PartText, Text: "[Stop Hook Feedback]: " + d.Reason}},
+				a.contextParts(sessionID, nil)...),
+		}
+		if aerr := store.AppendMessage(fb); aerr == nil {
+			st.histMsgs = append(st.histMsgs, *fb)
+			st.histCount++
+		}
+		ev(schema.AgentEvent{Type: "notice", Message: "[Stop Hook Feedback]: " + d.Reason})
+		return true
+	} else if d != nil {
+		a.holdHookContext(sessionID, hookNote(hooks.Stop, "", "output", d.Context))
+	}
+
+	// Auto-compact check.
+	if usage != nil {
+		st.contextTokens = int64(usage.ContextTokens())
+	}
+	if sess, err := store.GetSession(sessionID); err == nil && sess.LastInputTokens > st.contextTokens {
+		st.contextTokens = sess.LastInputTokens
+	}
+	if opts.AutoCompact && !opts.IsSubagent && st.price.ContextWindow > 0 &&
+		float64(st.contextTokens) >= st.compactRatio*float64(st.price.ContextWindow) && opts.Hooks.CompactSummarizer != nil {
+		ev(schema.AgentEvent{Type: "status", Status: schema.PhaseThinking})
+		if _, cerr := compact.Compact(ctx, compact.Options{
+			Store: store, SessionID: sessionID, ContextWindow: st.price.ContextWindow,
+			Summarizer: opts.Hooks.CompactSummarizer, Price: st.price,
+		}); cerr != nil {
+			ev(schema.AgentEvent{Type: "error", Message: "auto-compact failed: " + cerr.Error()})
+		} else {
+			ev(schema.AgentEvent{Type: "compact", Message: "session compacted"})
+		}
+	}
+
+	if stopReason == schema.StopMaxTokens {
+		st.turnStatus = "completed"
+		st.finalReason = string(schema.CompleteMaxTokens)
+		opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+			FailureClass:   "finish_error",
+			ModelRef:       opts.Model,
+			HarnessVersion: st.harnessVersion,
+			PermissionMode: st.permModeStr,
+			Signature:      "finish:max_tokens",
+		})
+		msg := "generation truncated: max_tokens reached"
+		ev(schema.AgentEvent{Type: "error", Message: msg})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxTokens, Message: msg})
+		return false
+	}
+
+	// Mark session finished.
+	st.turnStatus = "completed"
+	st.finalReason = string(schema.CompleteDone)
+	store.SetSessionFinishedAt(sessionID, time.Now().UnixMilli())
+	if d := hookDispatch(ctx, a, hooks.SessionEnd, hooks.Payload{Event: string(hooks.SessionEnd), SessionID: sessionID}); d != nil {
+		a.holdHookContext(sessionID, hookNote(hooks.SessionEnd, "", "output", d.Context))
+	}
+	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseDone})
+	ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteDone})
+	return false
+}
+
+// appendRequestContext adds host context to the newest message of an
+// outgoing request without mutating the stored transcript. A trailing user
+// message gains a context part; otherwise a new user message is appended.
+func appendRequestContext(msgs []schema.Message, text string) []schema.Message {
+	part := schema.Part{ID: newID("part"), Type: schema.PartContext, Text: text}
+	out := append([]schema.Message(nil), msgs...)
+	if n := len(out); n > 0 && out[n-1].Role == schema.RoleUser {
+		out[n-1].Parts = append(append([]schema.Part(nil), out[n-1].Parts...), part)
+		return out
+	}
+	return append(out, schema.Message{ID: newID("msg"), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: []schema.Part{part}})
+}
+
+// --- think-tag extraction ---
+
+var thinkTagNames = []string{"think", "thinking", "thought"}
+
+// thinkTagRes are precompiled per tag name. Go RE2 has no backreferences,
+// so each pattern matches one literal tag name for both open and close.
+var thinkTagRes = func() []*regexp.Regexp {
+	res := make([]*regexp.Regexp, len(thinkTagNames))
+	for i, name := range thinkTagNames {
+		res[i] = regexp.MustCompile(`(?s)<` + name + `>(.*?)</` + name + `>`)
+	}
+	return res
+}()
+
+// extractThinking pulls closed <think>/<thinking>/<thought> blocks out
+// of text into reasoning parts, but only outside fenced code blocks.
+// Unclosed tags are left in the text.
+func extractThinking(text string) (string, []string) {
+	fences := fenceIntervals(text)
+	type span struct {
+		start, end int
+		body       string
+	}
+	var spans []span
+	for _, re := range thinkTagRes {
+		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+			if inAny(fences, m[0]) {
+				continue // inside a code fence: keep verbatim
+			}
+			spans = append(spans, span{m[0], m[1], strings.TrimSpace(text[m[2]:m[3]])})
+		}
+	}
+	if len(spans) == 0 {
+		return text, nil
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var reasoning []string
+	var b strings.Builder
+	last := 0
+	for _, s := range spans {
+		if s.start < last {
+			continue
+		}
+		reasoning = append(reasoning, s.body)
+		b.WriteString(text[last:s.start])
+		last = s.end
+	}
+	b.WriteString(text[last:])
+	return strings.TrimSpace(b.String()), reasoning
+}
+
+// fenceIntervals returns byte ranges of ``` fenced code blocks.
+func fenceIntervals(text string) [][2]int {
+	var out [][2]int
+	var start = -1
+	offset := 0
+	for _, line := range strings.SplitAfter(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			if start < 0 {
+				start = offset
+			} else {
+				out = append(out, [2]int{start, offset + len(line)})
+				start = -1
+			}
+		}
+		offset += len(line)
+	}
+	if start >= 0 {
+		out = append(out, [2]int{start, len(text)})
+	}
+	return out
+}
+
+func inAny(ranges [][2]int, pos int) bool {
+	for _, r := range ranges {
+		if pos >= r[0] && pos < r[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// GenerateTitle produces a short conversation title from the first user
+// prompt using the title model's own provider (resolved separately via
+// factory), with a 3-second deadline. Returns "" on any failure.
+func GenerateTitle(ctx context.Context, factory func(modelRef string) (ai.Provider, schema.ModelPrice, error), model, firstPrompt string) string {
+	if factory == nil || model == "" || strings.TrimSpace(firstPrompt) == "" {
+		return ""
+	}
+	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	provider, _, err := factory(model)
+	if err != nil {
+		return ""
+	}
+	defer provider.Close()
+	providerName, modelID := ai.ParseModelRef(model)
+	if modelID == "" {
+		return ""
+	}
+	_ = providerName
+	stream, err := provider.Chat(tctx, ai.ChatRequest{
+		Model:  modelID,
+		System: "You generate concise chat session titles. Reply with the title only: max 6 words, no quotes, no punctuation at the end.",
+		Messages: []schema.Message{{
+			ID: newID("msg"), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),
+			Parts: []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: firstPrompt}},
+		}},
+		MaxTokens: 32,
+	})
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for ae := range stream {
+		if ae.Type == "text_delta" {
+			b.WriteString(ae.Text)
+		}
+	}
+	title := strings.TrimSpace(b.String())
+	title = strings.Trim(title, "\"'` \t\n.")
+	title = strings.ReplaceAll(title, "\n", " ")
+	if len(title) > 80 {
+		title = title[:80]
+	}
+	return title
+}

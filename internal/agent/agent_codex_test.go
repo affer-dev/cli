@@ -12,7 +12,7 @@ func TestAgentTurnProjectionAndTaskLineage(t *testing.T) {
 	env, dir := newEnv(t)
 
 	var gotParentSess, gotParentTurn string
-	env.ag.opts.TaskWithParent = func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+	env.ag.opts.Hooks.TaskWithParent = func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
 		gotParentSess = parentSessionID
 		gotParentTurn = parentTurnID
 		childID := "child_" + description

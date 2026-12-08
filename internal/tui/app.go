@@ -313,7 +313,6 @@ func NewApp(opts Options) (*App, error) {
 		TitleModel:           titleModel,
 		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
 		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
-		HarnessLoader:        app.loadHarness,
 		ProjectDir:           root,
 		ShellPath:            cfg.Shell.Path,
 		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
@@ -327,30 +326,33 @@ func NewApp(opts Options) (*App, error) {
 		Bus:                  app.bus,
 		Perm:                 app.permEngine,
 		Registry:             registry,
-		ResolveProvider:      app.resolveProv,
-		Hooks:                parseConfigHooks(cfg.Hooks),
-		MemoryLoader:         app.memoryLoader(),
-		SubtreeLoader:        afercontext.LoadSubtree,
+		ShellHooks:           parseConfigHooks(cfg.Hooks),
 		DataDir:              dataDir,
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,
-		CompactSummarizer:    app.makeSummarizer(summarizerModel),
 		AutoCompact:          cfg.AutoCompact,
-		Ask:                  app.askFn(),
-		AskPermission:        app.askPermissionFn(),
-		Diagnostics:          diagFn,
-		OnBeforeFileWrite: func(sessionID, p string) {
-			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+		Telemetry:            app.telemetry,
+		SessionKind:          "tui",
+		Ephemeral:            app.ephemeral,
+		Hooks: agent.Hooks{
+			HarnessLoader:     app.loadHarness,
+			ResolveProvider:   app.resolveProv,
+			MemoryLoader:      app.memoryLoader(),
+			SubtreeLoader:     afercontext.LoadSubtree,
+			CompactSummarizer: app.makeSummarizer(summarizerModel),
+			Ask:               app.askFn(),
+			AskPermission:     app.askPermissionFn(),
+			Diagnostics:       diagFn,
+			OnBeforeFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+			},
+			OnFileWrite: func(_, p string) {
+				onWriteFn(p)
+			},
+			Task:            app.taskFn(registry),
+			TaskWithParent:  app.taskFnWithParent(registry),
+			TaskWithContext: app.taskFnWithContext(registry),
 		},
-		OnFileWrite: func(_, p string) {
-			onWriteFn(p)
-		},
-		Task:            app.taskFn(registry),
-		TaskWithParent:  app.taskFnWithParent(registry),
-		TaskWithContext: app.taskFnWithContext(registry),
-		Telemetry:       app.telemetry,
-		SessionKind:     "tui",
-		Ephemeral:       app.ephemeral,
 	}
 	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
@@ -809,7 +811,6 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			Model:                model,
 			System:               def.System,
 			SystemAppend:         harness.DefaultTaskPrompt,
-			HarnessLoader:        a.loadHarness,
 			ProjectDir:           a.Root,
 			ShellPath:            a.Cfg.Shell.Path,
 			ShellArgs:            append([]string(nil), a.Cfg.Shell.Args...),
@@ -823,7 +824,6 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			Bus:                  a.bus,
 			Perm:                 a.permEngine,
 			Registry:             registry,
-			ResolveProvider:      a.resolveProv,
 			MaxRounds:            def.MaxRounds,
 			MaxTokens:            a.Cfg.AgentTuning(agentName).MaxTokens,
 			ReasoningEffort:      a.Cfg.AgentTuning(agentName).ReasoningEffort,
@@ -832,11 +832,15 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			Telemetry:            a.telemetry,
 			SessionKind:          "subagent",
 			Ephemeral:            a.ephemeral,
-			OnBeforeFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotBefore(a.Store, sessionID, "", p)
-			},
-			OnFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotAfter(a.Store, sessionID, "", p)
+			Hooks: agent.Hooks{
+				HarnessLoader:   a.loadHarness,
+				ResolveProvider: a.resolveProv,
+				OnBeforeFileWrite: func(sessionID, p string) {
+					_, _ = checkpoint.SnapshotBefore(a.Store, sessionID, "", p)
+				},
+				OnFileWrite: func(sessionID, p string) {
+					_, _ = checkpoint.SnapshotAfter(a.Store, sessionID, "", p)
+				},
 			},
 		})
 		sessID := store.NewUUIDv7()

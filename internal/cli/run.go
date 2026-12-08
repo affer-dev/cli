@@ -414,7 +414,6 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		TitleModel:           titleModel,
 		System:               flags.SystemPrompt,
 		SystemAppend:         flags.AppendSystemPrompt,
-		HarnessLoader:        loadHarness,
 		MaxRounds:            flags.MaxTurns,
 		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
 		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
@@ -429,31 +428,34 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 		Store:                st,
 		Bus:                  bus,
-		Hooks:                parseHooksFromConfig(cfg.Hooks),
+		ShellHooks:           parseHooksFromConfig(cfg.Hooks),
 		Perm:                 perm,
 		Registry:             registry,
-		ResolveProvider:      resolver,
-		MemoryLoader:         memLoader,
-		SubtreeLoader:        afercontext.LoadSubtree,
 		DataDir:              c.effectiveDataDir(cfg),
 		MapBudget:            cfg.MapBudget,
 		Offline:              cfg.Offline,
-		CompactSummarizer:    summarizer,
 		AutoCompact:          cfg.AutoCompact,
-		Diagnostics:          lspDiagnosticsFn(lspMgr),
-		OnBeforeFileWrite: func(sessionID, p string) {
-			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+		Telemetry:            tel,
+		SessionKind:          "run",
+		Ephemeral:            flags.Ephemeral,
+		Hooks: agent.Hooks{
+			HarnessLoader:     loadHarness,
+			ResolveProvider:   resolver,
+			MemoryLoader:      memLoader,
+			SubtreeLoader:     afercontext.LoadSubtree,
+			CompactSummarizer: summarizer,
+			Diagnostics:       lspDiagnosticsFn(lspMgr),
+			OnBeforeFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+			},
+			OnFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+				lspOnWriteFn(lspMgr)(p)
+			},
+			Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
+			TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
+			TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
 		},
-		OnFileWrite: func(sessionID, p string) {
-			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
-			lspOnWriteFn(lspMgr)(p)
-		},
-		Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
-		Telemetry:       tel,
-		SessionKind:     "run",
-		Ephemeral:       flags.Ephemeral,
 	})
 
 	sessionID := flags.SessionID
@@ -966,7 +968,6 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			Model:                model,
 			System:               def.System,
 			SystemAppend:         harness.DefaultTaskPrompt,
-			HarnessLoader:        func() *harness.Spec { return harness.LoadForProject(root) },
 			ProjectDir:           root,
 			ShellPath:            cfg.Shell.Path,
 			ShellArgs:            append([]string(nil), cfg.Shell.Args...),
@@ -980,7 +981,6 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			Bus:                  bus,
 			Perm:                 perm,
 			Registry:             registry,
-			ResolveProvider:      resolver,
 			MaxRounds:            def.MaxRounds,
 			MaxTokens:            cfg.AgentTuning(agentName).MaxTokens,
 			ReasoningEffort:      cfg.AgentTuning(agentName).ReasoningEffort,
@@ -988,11 +988,15 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			SessionAllowedTools:  def.Tools,
 			Telemetry:            rec,
 			SessionKind:          "subagent",
-			OnBeforeFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
-			},
-			OnFileWrite: func(sessionID, p string) {
-				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+			Hooks: agent.Hooks{
+				HarnessLoader:   func() *harness.Spec { return harness.LoadForProject(root) },
+				ResolveProvider: resolver,
+				OnBeforeFileWrite: func(sessionID, p string) {
+					_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+				},
+				OnFileWrite: func(sessionID, p string) {
+					_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+				},
 			},
 		})
 		sessID := newSessionID()

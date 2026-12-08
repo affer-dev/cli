@@ -57,8 +57,10 @@ func TestTUISlashCodexCommandsAndQueueDraining(t *testing.T) {
 		Store:      st,
 		Registry:   tools.NewRegistry(),
 		Perm:       &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeBypass}},
-		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
-			return fp, schema.ModelPrice{ContextWindow: 100000, DefaultMaxTokens: 1024}, nil
+		Hooks: agent.Hooks{
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return fp, schema.ModelPrice{ContextWindow: 100000, DefaultMaxTokens: 1024}, nil
+			},
 		},
 	})
 
