@@ -296,14 +296,16 @@ Implement all 15 built-in tools with exact names and JSON Schemas:
 | `bash` | `command`, `timeout`/`timeout_ms`, `run_in_background`, `description` | Default 120s / max 600s timeout; 30,000-byte middle truncation; persists `cd` cwd across commands; banned commands (`curl`, `wget`, `nc`, etc.) scanned across wrappers (`sudo`/`env`/`xargs`/`timeout`), `bash -c`, subshells (`$(...)`, backticks, `<(...)`), and Windows `.exe`/backslash paths; **kills entire process group on timeout** and bounds reader drain so detached children cannot hang; background mode stores up to 256 KB ring buffer with 5m post-exit retention |
 | `bash_output` | `shell_id` | Returns incremental unread stdout/stderr + running/exited status |
 | `kill_shell` | `shell_id` | Terminates background process group and removes entry |
-| `glob` | `pattern`, `path` | Git-aware enumeration with a pruned-walk fallback (skips `.git`, `node_modules`, `dist`, `build`, dotfiles except `.github`), 100-result cap |
+| `glob` | `pattern`, `path` | Git-aware enumeration with a pruned-walk fallback, literal-prefix and depth pruning, 100-result cap |
 | `grep` | `pattern`, `path`, `include`, `literal`, `case_insensitive`, `output_mode` (`content`\|`files`\|`count`), `head_limit` | Respects Git ignore rules; counts all matching lines independently of `head_limit`; reports shown/total counts; supports `(?i)`, binary skip, 400-byte line cap, **handles single-file `path` directly** (not just directories) |
-| `ls` | `path`, `ignore` | Tree renderer (`├──` / `└──`), 1000-entry cap, max depth 8 |
+| `ls` | `path`, `ignore`, `depth` | Tree renderer (`├──` / `└──`), 1000-entry cap, traversal depth clamped to 1..3 |
 | `fetch` | `url`, `format` (`markdown`\|`text`\|`html`), `timeout_s` (1..120) | HTTP/HTTPS only, `User-Agent: affer/0.0.3-beta`, streaming 5 MB cap (cancels body early), HTML→Markdown converter, 15m 64-entry LRU cache |
 | `todo` | `todos: [{content, status, activeForm?}]` | Full replace, validates at most one `in_progress` item, persists to `sessions.todos_json` |
 | `task` | `description`, `prompt`, `agent?` | Spawns read-only (or custom) subagent child session; rejects nested calls |
 | `diagnostics` | `path?` | Normalizes `./` and absolute paths against `ctx.root`; returns `<file_diagnostics>`, `<project_diagnostics>`, `<diagnostic_summary>` |
 | `ask` | `questions: [{question, header?, options?}]` | Interactive TUI question dialog; returns clear error in headless/print mode |
+
+File searches honor turn cancellation and stop after 20 seconds or 250,000 visited entries, returning a partial-result note in every output mode. The fallback walk preserves dotfiles and skips `.git`, dependency folders, and Windows profile debris (`AppData`, `$RECYCLE.BIN`, `System Volume Information`); `include_ignored` permits dependency folders and profile debris. Directory reads run in batches, grep checks cancellation between file chunks and lines, and shallow globs/listings avoid deeper traversal.
 
 ---
 

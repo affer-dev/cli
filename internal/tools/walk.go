@@ -1,13 +1,18 @@
 package tools
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/bmatcuk/doublestar/v4"
@@ -43,35 +48,85 @@ func registerGlob(r *Registry) {
 		if _, err := doublestar.Match(pattern, ""); err != nil {
 			return Result{IsErr: true, Output: "invalid glob pattern: " + err.Error()}
 		}
+		all := argBool(args, "include_ignored")
+		searchRoot, searchPattern, depth := globSearchRoot(base, pattern, all)
+		if err := ctx.CheckWorkspace(searchRoot); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
+		if searchRoot != base {
+			if info, err := os.Stat(searchRoot); os.IsNotExist(err) || err == nil && !info.IsDir() {
+				return Result{}
+			}
+		}
 		var matches []string
-		err := pruneWalk(base, func(rel string, d os.DirEntry) error {
+		truncated := false
+		total := 0
+		err := pruneWalkOptions(ctx.GoContext(), searchRoot, paths.WalkOptions{IncludeIgnored: all, MaxDepth: depth}, func(rel string, d os.DirEntry) error {
 			if d.IsDir() {
 				return nil
 			}
-			if ctx.CheckWorkspace(filepath.Join(base, rel)) != nil {
+			if ctx.CheckWorkspace(filepath.Join(searchRoot, rel)) != nil {
 				return nil
 			}
-			if ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(base, rel)) {
+			if ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(searchRoot, rel)) {
 				return nil
 			}
 			slashRel := filepath.ToSlash(rel)
-			ok, _ := doublestar.Match(pattern, slashRel)
+			ok, _ := doublestar.Match(searchPattern, slashRel)
 			if ok {
-				matches = append(matches, filepath.ToSlash(filepath.Join(base, filepath.FromSlash(slashRel))))
+				total++
+				if len(matches) < maxGlobMatches {
+					matches = append(matches, filepath.ToSlash(filepath.Join(searchRoot, filepath.FromSlash(slashRel))))
+				} else {
+					truncated = true
+				}
 			}
 			return nil
-		}, argBool(args, "include_ignored"))
+		})
 		if err != nil {
-			return Result{IsErr: true, Output: strings.Join(matches, "\n") + "\nSearch incomplete: " + err.Error()}
+			// Budget, deadline, and cancel are partial results, not failures.
+			if !walkPartial(err) {
+				return Result{IsErr: true, Output: strings.Join(matches, "\n") + walkNote(err)}
+			}
+			truncated = true
 		}
 		sort.Strings(matches)
-		note := ""
-		if len(matches) > 100 {
-			note = fmt.Sprintf("\n[showing first 100 of %d matches; narrow pattern or path to see more]", len(matches))
-			matches = matches[:100]
+		note := walkNote(err)
+		if truncated || len(matches) > 100 {
+			shown := min(len(matches), 100)
+			note = fmt.Sprintf("\n[showing first %d of %d matches; narrow pattern or path to see more]", shown, max(total, len(matches))) + note
+			matches = matches[:shown]
 		}
 		return Result{Output: strings.Join(matches, "\n") + note}
 	})
+}
+
+// globSearchRoot avoids reading unrelated subtrees when a pattern starts with
+// literal directories. A pattern without ** can also bound the walk's depth.
+func globSearchRoot(base, pattern string, includeIgnored bool) (root, relative string, depth int) {
+	root, relative = base, pattern
+	cut := strings.IndexAny(pattern, "*?[{\\")
+	if cut < 0 {
+		cut = len(pattern)
+	}
+	if slash := strings.LastIndex(pattern[:cut], "/"); slash >= 0 {
+		prefix := pattern[:slash]
+		canNarrow := true
+		for _, part := range strings.Split(prefix, "/") {
+			if part == ".git" || !includeIgnored && skipDirs[part] {
+				canNarrow = false
+				break
+			}
+		}
+		if canNarrow {
+			root = filepath.Join(base, filepath.FromSlash(prefix))
+			relative = pattern[slash+1:]
+		}
+	}
+	if !strings.Contains(relative, "**") {
+		depth = strings.Count(relative, "/") + 1
+	}
+	return root, relative, depth
 }
 
 // SplitAbsoluteGlob extracts the search root from an absolute pattern. The
@@ -96,9 +151,50 @@ func SplitAbsoluteGlob(pattern string) (base, relative string) {
 
 // pruneWalk keeps dotfiles and applies Git ignores when available; its fallback
 // skips common generated/dependency directories.
-func pruneWalk(root string, fn func(p string, d os.DirEntry) error, includeIgnored ...bool) error {
+//
+// The walk is cancellable and time-bounded: an interrupted turn stops within a
+// few entries instead of walking a whole home directory, and a pathological
+// tree returns partial results with a note rather than hanging the tool.
+func pruneWalk(ctx context.Context, root string, fn func(p string, d os.DirEntry) error, includeIgnored ...bool) error {
 	all := len(includeIgnored) > 0 && includeIgnored[0]
-	return paths.WalkProjectFiles(root, paths.WalkOptions{IncludeIgnored: all}, fn)
+	return pruneWalkOptions(ctx, root, paths.WalkOptions{IncludeIgnored: all}, fn)
+}
+
+func pruneWalkOptions(ctx context.Context, root string, opts paths.WalkOptions, fn func(string, os.DirEntry) error) error {
+	wctx, cancel := context.WithTimeout(ctx, walkTimeBudget)
+	defer cancel()
+	opts.Context = wctx
+	opts.MaxEntries = maxWalkEntries
+	return paths.WalkProjectFiles(root, opts, fn)
+}
+
+const (
+	// walkTimeBudget bounds one tool-driven directory walk.
+	walkTimeBudget = 20 * time.Second
+	// maxWalkEntries bounds how many paths a single walk visits.
+	maxWalkEntries = 250_000
+	// maxGlobMatches bounds collected glob matches before the result is
+	// truncated to a counted list.
+	maxGlobMatches = 20_000
+)
+
+// walkNote renders the suffix a truncated walk appends to its partial results.
+func walkPartial(err error) bool {
+	return errors.Is(err, paths.ErrWalkBudget) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+func walkNote(err error) string {
+	switch {
+	case errors.Is(err, paths.ErrWalkBudget):
+		return fmt.Sprintf("\n[walk stopped after %d entries or %s; narrow the path or pattern to see the rest]", maxWalkEntries, walkTimeBudget)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Sprintf("\n[walk stopped after %s; narrow the path or pattern to see the rest]", walkTimeBudget)
+	case errors.Is(err, context.Canceled):
+		return "\n[walk canceled]"
+	case err != nil:
+		return "\nSearch incomplete: " + err.Error()
+	}
+	return ""
 }
 
 func registerGrep(r *Registry) {
@@ -122,6 +218,8 @@ func registerGrep(r *Registry) {
 			"include_ignored":  map[string]any{"type": "boolean", "description": "Include Git-ignored and dependency folders; .git remains excluded (default false)"},
 		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
+		searchCtx, cancel := context.WithTimeout(ctx.GoContext(), walkTimeBudget)
+		defer cancel()
 		pattern := argStr(args, "pattern")
 		if pattern == "" {
 			return Result{IsErr: true, Output: "empty pattern"}
@@ -173,6 +271,7 @@ func registerGrep(r *Registry) {
 		count, files, lines := 0, map[string]bool{}, 0
 		displayFull := false
 		var out strings.Builder
+		var searchErr error
 		if !info.IsDir() {
 			if err := ctx.CheckWorkspace(root); err != nil {
 				return Result{IsErr: true, Output: err.Error()}
@@ -180,11 +279,9 @@ func registerGrep(r *Registry) {
 			if ctx.CanReadPath != nil && !ctx.CanReadPath(root) {
 				return Result{IsErr: true, Output: "read access denied: " + root}
 			}
-			if err := scanFile(root, re, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after); err != nil {
-				return Result{IsErr: true, Output: "Search incomplete: " + err.Error()}
-			}
+			searchErr = scanFileContext(searchCtx, root, re, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
 		} else {
-			walkErr := pruneWalk(root, func(rel string, d os.DirEntry) error {
+			searchErr = pruneWalk(searchCtx, root, func(rel string, d os.DirEntry) error {
 				if d.IsDir() {
 					return nil
 				}
@@ -198,12 +295,13 @@ func registerGrep(r *Registry) {
 				if ctx.CanReadPath != nil && !ctx.CanReadPath(p) {
 					return nil
 				}
-				return scanFile(p, re, mode, &out, &count, &lines, headLimit, p, files, &displayFull, before, after)
+				return scanFileContext(searchCtx, p, re, mode, &out, &count, &lines, headLimit, p, files, &displayFull, before, after)
 			}, argBool(args, "include_ignored"))
-			if walkErr != nil {
-				return Result{IsErr: true, Output: out.String() + "\nSearch incomplete: " + walkErr.Error()}
-			}
 		}
+		if searchErr != nil && !walkPartial(searchErr) {
+			return Result{IsErr: true, Output: out.String() + walkNote(searchErr)}
+		}
+		note := walkNote(searchErr)
 		switch mode {
 		case "files":
 			var list []string
@@ -213,7 +311,7 @@ func registerGrep(r *Registry) {
 			sort.Strings(list)
 			total := len(list)
 			if total == 0 {
-				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern)}
+				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern) + note}
 			}
 			shown := 0
 			for _, path := range list {
@@ -226,17 +324,17 @@ func registerGrep(r *Registry) {
 			if shown < total {
 				fmt.Fprintf(&out, "[showing first %d of %d matching files; narrow path/include or increase head_limit]\n", shown, total)
 			}
-			return Result{Output: strings.TrimSuffix(out.String(), "\n")}
+			return Result{Output: strings.TrimSuffix(out.String(), "\n") + note}
 		case "count":
-			return Result{Output: fmt.Sprintf("%d matches", count)}
+			return Result{Output: fmt.Sprintf("%d matches", count) + note}
 		default:
 			if count == 0 {
-				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern)}
+				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern) + note}
 			}
 			if count > lines {
 				fmt.Fprintf(&out, "[showing first %d of %d matching lines across %d files; narrow path/include or increase head_limit]\n", lines, count, len(files))
 			}
-			return Result{Output: out.String()}
+			return Result{Output: out.String() + note}
 		}
 	})
 }
@@ -253,7 +351,11 @@ func matchInclude(include, rel string) bool {
 }
 
 func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
-	data, err := readFileBounded(path, maxToolFileBytes)
+	return scanFileContext(context.Background(), path, re, mode, out, count, lines, headLimit, display, files, displayFull, contextLines...)
+}
+
+func scanFileContext(ctx context.Context, path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
+	data, err := readSearchFile(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -272,6 +374,9 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 	}
 	lastPrinted := -1
 	for i, line := range sourceLines {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if re.MatchString(line) {
 			*count++
 			files[display] = true
@@ -313,6 +418,44 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 	return nil
 }
 
+// readSearchFile checks cancellation between bounded reads instead of letting a
+// large local file keep an interrupted search busy until os.ReadFile finishes.
+func readSearchFile(ctx context.Context, path string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxToolFileBytes {
+		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxToolFileBytes)
+	}
+	var data []byte
+	buf := make([]byte, 64*1024)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, readErr := f.Read(buf)
+		if len(data)+n > maxToolFileBytes {
+			return nil, fmt.Errorf("file exceeds the %d-byte safety limit; use shell commands to inspect a bounded portion", maxToolFileBytes)
+		}
+		data = append(data, buf[:n]...)
+		if readErr != nil {
+			if readErr == io.EOF {
+				return data, ctx.Err()
+			}
+			return nil, readErr
+		}
+	}
+}
+
 func registerLs(r *Registry) {
 	r.add(Def{
 		Name: "ls",
@@ -325,6 +468,8 @@ func registerLs(r *Registry) {
 			"ignore": strP("Comma-separated entry names to exclude (e.g. \"dist,build,tmp\")"),
 		}),
 	}, func(ctx *Context, args map[string]any) Result {
+		walkCtx, cancel := context.WithTimeout(ctx.GoContext(), walkTimeBudget)
+		defer cancel()
 		root := absPath(ctx, argStr(args, "path"))
 		if err := ctx.CheckWorkspace(root); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
@@ -348,13 +493,19 @@ func registerLs(r *Registry) {
 		}
 
 		tree := &lsNode{isDir: true, children: map[string]*lsNode{}}
-		walkErr := pruneWalk(root, func(rel string, d os.DirEntry) error {
+		walkErr := pruneWalkOptions(walkCtx, root, paths.WalkOptions{MaxDepth: maxDepth, ExtraSkipDirs: ignore}, func(rel string, d os.DirEntry) error {
 			slashRel := filepath.ToSlash(rel)
 			fullPath := filepath.Join(root, filepath.FromSlash(slashRel))
 			if ctx.CheckWorkspace(fullPath) != nil {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
 				return nil
 			}
 			if ctx.CanReadPath != nil && !ctx.CanReadPath(fullPath) {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
 				return nil
 			}
 			parts := strings.Split(slashRel, "/")
@@ -385,10 +536,12 @@ func registerLs(r *Registry) {
 			}
 			return nil
 		})
-		if walkErr != nil {
+		if walkErr != nil && !walkPartial(walkErr) {
 			return Result{IsErr: true, Output: walkErr.Error()}
 		}
-		addEmptyDirs(root, "", tree, 1, maxDepth, ctx, ignore)
+		if walkErr == nil {
+			walkErr = addEmptyDirs(walkCtx, root, "", tree, 1, maxDepth, ctx, ignore, new(int))
+		}
 
 		var b strings.Builder
 		entries := 0
@@ -433,8 +586,9 @@ func registerLs(r *Registry) {
 		}
 		render(tree, "", 1)
 		if b.Len() == 0 {
-			return Result{Output: "(empty)"}
+			return Result{Output: "(empty)" + walkNote(walkErr)}
 		}
+		b.WriteString(walkNote(walkErr))
 		return Result{Output: b.String()}
 	})
 }
@@ -446,46 +600,77 @@ type lsNode struct {
 	children map[string]*lsNode
 }
 
-func addEmptyDirs(root, rel string, node *lsNode, depth, maxDepth int, ctx *Context, ignore map[string]bool) {
+func addEmptyDirs(walkCtx context.Context, root, rel string, node *lsNode, depth, maxDepth int, ctx *Context, ignore map[string]bool, visited *int) error {
+	if err := walkCtx.Err(); err != nil {
+		return err
+	}
 	if depth > maxDepth {
-		return
+		return nil
 	}
 	dirPath := root
 	if rel != "" {
 		dirPath = filepath.Join(root, filepath.FromSlash(rel))
 	}
-	entries, err := os.ReadDir(dirPath)
+	f, err := os.Open(dirPath)
 	if err != nil {
-		return
+		return nil
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	defer f.Close()
+	for {
+		if err := walkCtx.Err(); err != nil {
+			return err
 		}
-		name := e.Name()
-		if name == ".git" || ignore[name] || skipDirs[name] {
-			continue
-		}
-		fullPath := filepath.Join(dirPath, name)
-		if ctx.CheckWorkspace(fullPath) != nil {
-			continue
-		}
-		if ctx.CanReadPath != nil && !ctx.CanReadPath(fullPath) {
-			continue
-		}
-		childRel := name
-		if rel != "" {
-			childRel = rel + "/" + name
-		}
-		child := node.children[name]
-		if child == nil {
-			if sub, err := os.ReadDir(fullPath); err == nil && len(sub) == 0 {
-				node.children[name] = &lsNode{name: name, isDir: true, children: map[string]*lsNode{}}
+		entries, readErr := f.ReadDir(128)
+		for _, e := range entries {
+			if err := walkCtx.Err(); err != nil {
+				return err
 			}
-			continue
+			*visited++
+			if *visited > maxWalkEntries {
+				return paths.ErrWalkBudget
+			}
+			if !e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if name == ".git" || ignore[name] || skipDirs[name] {
+				continue
+			}
+			fullPath := filepath.Join(dirPath, name)
+			if ctx.CheckWorkspace(fullPath) != nil {
+				continue
+			}
+			if ctx.CanReadPath != nil && !ctx.CanReadPath(fullPath) {
+				continue
+			}
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			child := node.children[name]
+			if child == nil {
+				sub, err := os.Open(fullPath)
+				if err != nil {
+					continue
+				}
+				_, readErr := sub.Readdirnames(1)
+				sub.Close()
+				if readErr == io.EOF {
+					node.children[name] = &lsNode{name: name, isDir: true, children: map[string]*lsNode{}}
+				}
+				continue
+			}
+			if depth < maxDepth {
+				if err := addEmptyDirs(walkCtx, root, childRel, child, depth+1, maxDepth, ctx, ignore, visited); err != nil {
+					return err
+				}
+			}
 		}
-		if depth < maxDepth {
-			addEmptyDirs(root, childRel, child, depth+1, maxDepth, ctx, ignore)
+		if readErr != nil {
+			if readErr == io.EOF {
+				return walkCtx.Err()
+			}
+			return readErr
 		}
 	}
 }
