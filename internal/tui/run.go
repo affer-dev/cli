@@ -64,7 +64,7 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 		}
 		result := cmd().(shellDoneMsg)
 		app.mu.Lock()
-		app.expanding, app.cancel = false, nil
+		app.expanding, app.cancel, app.runCtx = false, nil, nil
 		app.mu.Unlock()
 		fmt.Fprintln(stdout, result.result.Output)
 		if result.result.IsErr {

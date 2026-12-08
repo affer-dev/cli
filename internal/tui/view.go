@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/checkpoint"
+	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -135,6 +136,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.app.mu.Lock()
 		m.app.expanding = false
 		m.app.cancel = nil
+		m.app.runCtx = nil
 		m.app.mu.Unlock()
 		if msg.err != nil {
 			m.app.Print("command failed: " + msg.err.Error())
@@ -156,6 +158,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.app.mu.Lock()
 		m.app.expanding = false
 		m.app.cancel = nil
+		m.app.runCtx = nil
 		m.app.mu.Unlock()
 		m.customBusy = false
 		m.app.Print("!" + msg.command + "\n" + msg.result.Output)
@@ -242,10 +245,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case agentEventMsg:
 		m.app.VM.Apply(schema.AgentEvent(msg))
+		if msg.Type == "queued_sent" {
+			if m.renderCache != nil {
+				m.renderCache.entries = map[int]renderCacheEntry{}
+				m.renderCache.prefixes = map[int]renderCacheEntry{}
+			}
+			m.clampScroll()
+		}
 		return m, pumpEvents(m.evCh)
 	case agentDoneMsg:
 		m.evCh = nil
 		m.runStart = time.Time{}
+		m.req = nil // drop any prompt orphaned by an aborted run
 		m.clampScroll()
 		return m, nil
 	case btwMsg:
@@ -265,6 +276,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, loopTick()
 	case uiRequestMsg:
+		if !m.app.IsRunning() {
+			// The run already ended (e.g. interrupted while this request sat
+			// buffered in reqCh). Answer it so the sender never blocks, but
+			// don't surface a dead prompt.
+			if msg.req.kind == "permission" {
+				msg.req.reply <- uiReply{tier: permissions.TierDeny}
+			} else {
+				msg.req.reply <- uiReply{abort: true}
+			}
+			return m, waitRequest(m.app.reqCh)
+		}
 		m.askBuf = ""
 		m.req = &msg
 		return m, waitRequest(m.app.reqCh)

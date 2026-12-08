@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,19 +57,20 @@ type Options struct {
 
 // App is the live TUI application state; it implements Controller.
 type App struct {
-	compacting bool
-	expanding  bool
-	contextTok int
-	Cfg        *config.Config
-	Store      *store.Store
-	Agent      *agent.Agent
-	Theme      Theme
-	VM         *ViewModel
-	sessionID  string
-	Root       string
-	Custom     []commands.Command
-	Skills     []skills.Skill
-	Harness    *harness.Spec
+	compacting       bool
+	expanding        bool
+	contextTok       int
+	costUnknownNoted bool // "cost unavailable" already shown once in the footer
+	Cfg              *config.Config
+	Store            *store.Store
+	Agent            *agent.Agent
+	Theme            Theme
+	VM               *ViewModel
+	sessionID        string
+	Root             string
+	Custom           []commands.Command
+	Skills           []skills.Skill
+	Harness          *harness.Spec
 
 	permEngine *permissions.Engine
 	dataDir    string
@@ -84,6 +86,7 @@ type App struct {
 
 	mu              sync.Mutex
 	cancel          context.CancelFunc
+	runCtx          context.Context // ctx of the in-flight cancellable work; nil when idle
 	running         bool
 	exitReq         bool
 	ephemeral       bool
@@ -235,6 +238,7 @@ func NewApp(opts Options) (*App, error) {
 		app.sessionTitle = sess.Title
 		if msgs, herr := st.History(app.sessionID, false); herr == nil && len(msgs) > 0 {
 			app.VM = buildViewModelFromHistory(msgs)
+			app.VM.Root = app.Root
 			app.VM.InputTokens = sess.PromptTokens
 			app.VM.OutputTokens = sess.CompletionTokens
 			app.VM.CacheTokens = sess.CacheReadTokens
@@ -323,6 +327,7 @@ func NewApp(opts Options) (*App, error) {
 		SandboxMode:          cfg.Sandbox.Mode,
 		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
 		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
+		Stderr:               io.Discard,
 		Store:                st,
 		Bus:                  app.bus,
 		Perm:                 app.permEngine,
@@ -672,11 +677,27 @@ func (a *App) persistSessionPermissions() {
 	}
 }
 
+// activeContext returns the context of the in-flight cancellable work
+// (agent run, queued run, compaction, or interactive shell expansion), or
+// Background when idle. Permission/ask prompts select on it so Interrupt
+// unblocks a pending prompt instead of hanging the agent goroutine.
+func (a *App) activeContext() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.runCtx != nil {
+		return a.runCtx
+	}
+	return context.Background()
+}
+
 func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.Tier, error) {
 	return func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 		reply := make(chan uiReply, 1)
+		actx := a.activeContext()
 		select {
 		case a.reqCh <- uiRequest{kind: "permission", call: call, preview: preview, reply: reply}:
+		case <-actx.Done():
+			return permissions.TierDeny, actx.Err()
 		case <-a.closedCh:
 			return permissions.TierDeny, fmt.Errorf("app closed")
 		}
@@ -691,6 +712,8 @@ func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.
 				a.persistSessionPermissions()
 			}
 			return r.tier, nil
+		case <-actx.Done():
+			return permissions.TierDeny, actx.Err()
 		case <-a.closedCh:
 			return permissions.TierDeny, fmt.Errorf("app closed")
 		}
@@ -700,10 +723,13 @@ func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.
 func (a *App) askFn() func([]tools.AskQuestion) ([]tools.AskAnswer, error) {
 	return func(questions []tools.AskQuestion) ([]tools.AskAnswer, error) {
 		out := make([]tools.AskAnswer, 0, len(questions))
+		actx := a.activeContext()
 		for _, q := range questions {
 			reply := make(chan uiReply, 1)
 			select {
 			case a.reqCh <- uiRequest{kind: "ask", question: q, reply: reply}:
+			case <-actx.Done():
+				return out, actx.Err()
 			case <-a.closedCh:
 				return out, fmt.Errorf("app closed")
 			}
@@ -713,6 +739,8 @@ func (a *App) askFn() func([]tools.AskQuestion) ([]tools.AskAnswer, error) {
 					return out, nil
 				}
 				out = append(out, tools.AskAnswer{Answer: r.answer})
+			case <-actx.Done():
+				return out, actx.Err()
 			case <-a.closedCh:
 				return out, fmt.Errorf("app closed")
 			}
@@ -816,6 +844,7 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			SandboxMode:          a.Cfg.Sandbox.Mode,
 			SandboxAllowNet:      a.Cfg.Sandbox.AllowNetwork,
 			SandboxExtraDirs:     append([]string(nil), a.Cfg.Sandbox.ExtraWritable...),
+			Stderr:               io.Discard,
 			Store:                a.Store,
 			Bus:                  a.bus,
 			Perm:                 a.permEngine,
@@ -1014,6 +1043,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 	sid := a.sessionID
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	a.runCtx = ctx
 	a.mu.Unlock()
 
 	a.noteGoalContext(sid)
@@ -1021,6 +1051,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 	if err != nil {
 		a.mu.Lock()
 		a.running = false
+		a.runCtx = nil
 		a.mu.Unlock()
 		cancel()
 		a.Print("generation failed: " + err.Error())
@@ -1047,10 +1078,10 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 				break
 			}
 			a.refreshQueuedCount()
-			out <- schema.AgentEvent{Type: "notice", SessionID: sid, Message: "running queued prompt: " + previewLine(qi.Prompt, 80)}
 			curCtx, curCancel = context.WithCancel(context.Background())
 			a.mu.Lock()
 			a.cancel = curCancel
+			a.runCtx = curCtx
 			a.mu.Unlock()
 			prompt := qi.Prompt
 			attachmentPrompt := prompt
@@ -1078,6 +1109,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 			}
 			_ = a.Store.MarkQueuedDone(qi.ID)
 			a.refreshQueuedCount()
+			out <- schema.AgentEvent{Type: "queued_sent", SessionID: sid, MessageID: qi.ID, Text: qi.Prompt}
 			curCh = nextCh
 		}
 		if createdNow && a.Store != nil {
@@ -1093,6 +1125,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 		a.mu.Lock()
 		a.running = false
 		a.cancel = nil
+		a.runCtx = nil
 		a.mu.Unlock()
 		a.refreshQueuedCount()
 	}()
@@ -1140,6 +1173,10 @@ func (a *App) IsRunning() bool {
 // --- Controller impl ---
 
 func (a *App) Print(msg string) { a.VM.AddNotice(msg) }
+
+// PrintQueued records a temporary queued-prompt notice tagged with queuedID
+// so it is removed once the queued item is sent.
+func (a *App) PrintQueued(queuedID, msg string) { a.VM.AddQueuedNotice(queuedID, msg) }
 
 // RecordSlashCommand records anonymized slash-command telemetry when enabled.
 func (a *App) RecordSlashCommand(name string) {
@@ -1225,7 +1262,10 @@ func (a *App) Submit(text string) {
 	}
 }
 
-func (a *App) ClearMessages()          { a.VM = NewViewModel() }
+func (a *App) ClearMessages() {
+	a.VM = NewViewModel()
+	a.VM.Root = a.Root
+}
 func (a *App) Exit()                   { a.exitReq = true }
 func (a *App) OpenModal(kind string)   { a.pendingModal = kind }
 func (a *App) IsHeadless() bool        { return a.headless }
@@ -1457,6 +1497,7 @@ func (a *App) NewSession() {
 		a.Agent.SetModel(modelRef)
 	}
 	a.VM = NewViewModel()
+	a.VM.Root = a.Root
 	a.Print("new session " + sid)
 }
 
@@ -1534,9 +1575,17 @@ func (a *App) prepareCompact() (func() error, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	a.runCtx = ctx
 	a.mu.Unlock()
 	return func() error {
-		defer func() { cancel(); a.mu.Lock(); a.compacting = false; a.cancel = nil; a.mu.Unlock() }()
+		defer func() {
+			cancel()
+			a.mu.Lock()
+			a.compacting = false
+			a.cancel = nil
+			a.runCtx = nil
+			a.mu.Unlock()
+		}()
 		provider, price, err := a.resolveProv(ref)
 		if err != nil {
 			return err

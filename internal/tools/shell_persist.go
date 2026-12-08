@@ -1,0 +1,423 @@
+package tools
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// persistentShellIdle is how long a persistent shell may sit unused before it
+// is reaped and respawned on the next command.
+const persistentShellIdle = 10 * time.Minute
+
+// persistentShell is a long-lived bash process owned by one session. It keeps
+// environment, aliases and cwd across bash tool calls, avoiding a process
+// spawn per command and preserving state like a real terminal session.
+//
+// Protocol: each command is submitted as a brace group with stdin redirected
+// from /dev/null (so commands like `cat` cannot consume protocol bytes),
+// followed by a marker printf carrying the exit code and a pwd line carrying
+// the resulting directory. The reader scans the byte stream for the unique
+// per-command marker; everything before it is the command's output.
+type persistentShell struct {
+	bin  string
+	args []string
+
+	sem      chan struct{} // capacity 1: serializes commands on this shell
+	mu       sync.Mutex    // guards the fields below
+	cmd      *exec.Cmd
+	pg       *procGroup
+	stdin    io.WriteCloser
+	reader   *bufio.Reader
+	pr       *os.File
+	waitDone chan struct{} // closed when cmd.Wait returns
+	dead     bool
+	dir      string
+	nonce    uint64
+	lastAt   time.Time
+}
+
+func newPersistentShell(bin string, args []string) *persistentShell {
+	return &persistentShell{bin: bin, args: append([]string(nil), args...), sem: make(chan struct{}, 1)}
+}
+
+func (s *persistentShell) spawn(dir string) error {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		return err
+	}
+	cmd := exec.Command(s.bin, s.args...)
+	cmd.Dir = dir
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	cmd.Stderr = outW
+	cmd.SysProcAttr = procAttrGroup()
+	if err := cmd.Start(); err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return err
+	}
+	_ = inR.Close()
+	_ = outW.Close()
+	s.cmd = cmd
+	s.stdin = inW
+	s.pr = outR
+	s.reader = bufio.NewReaderSize(outR, 64*1024)
+	s.pg = assignProcessGroup(cmd)
+	s.dir = dir
+	s.dead = false
+	wd := make(chan struct{})
+	s.waitDone = wd
+	go func() {
+		_ = cmd.Wait()
+		close(wd)
+		s.mu.Lock()
+		if s.cmd == cmd {
+			s.dead = true
+		}
+		s.mu.Unlock()
+	}()
+	return nil
+}
+
+// killLocked terminates the shell and its whole process tree, then drops all
+// handles so the next run respawns fresh. Caller must hold s.mu.
+func (s *persistentShell) killLocked() {
+	if s.pg != nil && s.cmd != nil {
+		s.pg.kill(s.cmd)
+		s.pg.release()
+	}
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	if s.pr != nil {
+		_ = s.pr.Close()
+	}
+	if s.waitDone != nil {
+		select {
+		case <-s.waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	s.cmd = nil
+	s.pg = nil
+	s.stdin = nil
+	s.reader = nil
+	s.pr = nil
+	s.waitDone = nil
+	s.dead = true
+}
+
+// ensureAliveLocked respawns the shell when it is dead or idle too long.
+// Caller must hold s.mu.
+func (s *persistentShell) ensureAliveLocked() {
+	if s.cmd != nil {
+		if !s.dead && time.Since(s.lastAt) <= persistentShellIdle {
+			return
+		}
+		s.killLocked() // dead or idle-reaped: drop handles, then respawn
+	}
+	_ = s.spawn(s.dir)
+}
+
+type persistentRunResult struct {
+	output string
+	rc     int
+	pwd    string
+	killed bool // timed out or canceled; shell was killed and will respawn
+	err    error
+}
+
+// run executes one command in the persistent shell. Commands are serialized
+// per shell; ctx cancellation while waiting for the shell aborts the call.
+func (s *persistentShell) run(ctx context.Context, command string, timeout time.Duration) (persistentRunResult, bool) {
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-ctx.Done():
+		return persistentRunResult{}, false
+	}
+
+	s.mu.Lock()
+	s.ensureAliveLocked()
+	if s.cmd == nil || s.dead || s.stdin == nil || s.reader == nil {
+		s.mu.Unlock()
+		return persistentRunResult{}, false // spawn failed; caller falls back
+	}
+	stdin, reader := s.stdin, s.reader
+	s.mu.Unlock()
+
+	s.nonce++
+	nonce := fmt.Sprintf("%d-%d", time.Now().UnixNano(), s.nonce)
+	marker := "<<<AFFER_DONE_" + nonce + ":"
+	payload := "{\n" + command + "\n} < /dev/null\n__affer_ec=$?\n" +
+		"printf '\\n" + marker + "%d>>>\\n' \"$__affer_ec\"\n" +
+		"(pwd -W 2>/dev/null || pwd -P) 2>/dev/null\n"
+	if _, err := io.WriteString(stdin, payload); err != nil {
+		s.mu.Lock()
+		s.killLocked()
+		s.mu.Unlock()
+		return persistentRunResult{}, false
+	}
+
+	var out captureBuffer
+	type readRes struct {
+		rc  int
+		pwd string
+		err error
+	}
+	resCh := make(chan readRes, 1)
+	go func() {
+		rc, pwd, err := readUntilMarker(reader, &out, marker)
+		resCh <- readRes{rc: rc, pwd: pwd, err: err}
+	}()
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	if timeout > 0 {
+		timer = time.NewTimer(timeout)
+		defer timer.Stop()
+		timerC = timer.C
+	}
+
+	select {
+	case r := <-resCh:
+		s.mu.Lock()
+		s.lastAt = time.Now()
+		s.mu.Unlock()
+		return persistentRunResult{
+			output: decodeConsoleOutput(out.String()),
+			rc:     r.rc,
+			pwd:    r.pwd,
+			err:    r.err,
+		}, true
+	case <-timerC:
+	case <-ctx.Done():
+	}
+
+	// Timed out or canceled: the command cannot be interrupted inside the
+	// persistent shell, so kill the whole shell (it respawns next call).
+	s.mu.Lock()
+	s.killLocked()
+	s.mu.Unlock()
+	select {
+	case r := <-resCh:
+		return persistentRunResult{
+			output: decodeConsoleOutput(out.String()),
+			rc:     r.rc,
+			pwd:    r.pwd,
+			killed: true,
+			err:    r.err,
+		}, true
+	case <-time.After(2 * time.Second):
+		return persistentRunResult{killed: true, err: errors.New("shell kill did not drain")}, true
+	}
+}
+
+// readUntilMarker streams reader output into out until the marker line for
+// this command arrives, then reads the pwd line that follows it. Returns the
+// command's exit code and final directory.
+func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, string, error) {
+	var carry []byte
+	buf := make([]byte, 32*1024)
+	const maxScan = 8192
+	rc := -1
+	phase := 0 // 0 = command output, 1 = reading pwd line
+	var pwd strings.Builder
+
+	debug := os.Getenv("AFFERSHELL_DEBUG") != ""
+	for {
+		n, err := r.Read(buf)
+		if debug && n > 0 {
+			fmt.Fprintf(os.Stderr, "RSHELL chunk %q carry=%q phase=%d\n", string(buf[:n]), string(carry), phase)
+		}
+		if n > 0 {
+			data := make([]byte, 0, len(carry)+n)
+			data = append(data, carry...)
+			data = append(data, buf[:n]...)
+			carry = carry[:0]
+
+			if phase == 0 {
+				if i := bytes.Index(data, []byte(marker)); i >= 0 {
+					_, _ = out.Write(data[:i])
+					rest := data[i+len(marker):]
+					if j := bytes.Index(rest, []byte(">>>")); j >= 0 {
+						rc, _ = strconv.Atoi(string(rest[:j]))
+						carry = append(carry, rest[j+3:]...)
+						data = data[:0] // fully consumed; phase 1 scans carry
+						phase = 1
+					} else {
+						carry = append(carry, data[i:]...)
+						if len(carry) > maxScan {
+							return rc, "", errors.New("affer: command marker overflow")
+						}
+						continue
+					}
+				} else {
+					keep := markerOverlap(data, marker)
+					emit := len(data) - keep
+					_, _ = out.Write(data[:emit])
+					carry = append(carry, data[emit:]...)
+				}
+			}
+
+			if phase == 1 {
+				// Fold this chunk's unconsumed bytes into carry, then scan
+				// carry line by line for the pwd output.
+				carry = append(carry, data...)
+				for len(carry) > 0 {
+					nl := bytes.IndexByte(carry, '\n')
+					if nl < 0 {
+						if len(carry) > 65536 {
+							return rc, "", errors.New("affer: pwd line overflow")
+						}
+						break
+					}
+					line := carry[:nl]
+					carry = carry[nl+1:]
+					if t := strings.TrimSpace(string(line)); t != "" {
+						pwd.WriteString(t)
+						return rc, pwd.String(), nil
+					}
+				}
+			}
+		}
+		if err != nil {
+			return rc, pwd.String(), err
+		}
+	}
+}
+
+// markerOverlap returns the length of the longest suffix of data that is a
+// proper prefix of marker, so a marker split across reads is not emitted.
+func markerOverlap(data []byte, marker string) int {
+	max := len(data)
+	if max >= len(marker) {
+		max = len(marker) - 1
+	}
+	for l := max; l > 0; l-- {
+		if bytes.HasSuffix(data, []byte(marker[:l])) {
+			return l
+		}
+	}
+	return 0
+}
+
+// persistent returns the session's persistent shell, creating it on first use.
+func (t *ShellTable) persistent(sessionID, bin string, args []string) *persistentShell {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.persist == nil {
+		t.persist = map[string]*persistentShell{}
+	}
+	s := t.persist[sessionID]
+	if s == nil {
+		s = newPersistentShell(bin, args)
+		t.persist[sessionID] = s
+	}
+	return s
+}
+
+// reapIdlePersistent kills persistent shells idle beyond persistentShellIdle.
+// Non-blocking: shells busy running a command are skipped.
+func (t *ShellTable) reapIdlePersistent() {
+	t.mu.Lock()
+	shells := make([]*persistentShell, 0, len(t.persist))
+	for _, s := range t.persist {
+		shells = append(shells, s)
+	}
+	t.mu.Unlock()
+	for _, s := range shells {
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			continue
+		}
+		s.mu.Lock()
+		if s.cmd != nil && !s.dead && time.Since(s.lastAt) > persistentShellIdle {
+			s.killLocked()
+		}
+		s.mu.Unlock()
+		<-s.sem
+	}
+}
+
+// Close kills every persistent shell. Safe to call multiple times.
+func (t *ShellTable) Close() {
+	t.mu.Lock()
+	shells := make([]*persistentShell, 0, len(t.persist))
+	for _, s := range t.persist {
+		shells = append(shells, s)
+	}
+	t.mu.Unlock()
+	for _, s := range shells {
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			continue // busy running a command; its stdin EOF will end it
+		}
+		s.mu.Lock()
+		if s.cmd != nil {
+			s.killLocked()
+		}
+		s.mu.Unlock()
+		<-s.sem
+	}
+}
+
+// runPersistentShell attempts to run command in the session's persistent
+// shell. Returns ok=false when the persistent path does not apply (sandboxed
+// commands, missing session, spawn failure) so the caller can fall back to a
+// one-shot bash -c.
+func runPersistentShell(ctx *Context, command string, timeout time.Duration) (Result, bool) {
+	if ctx == nil || ctx.Shells == nil || ctx.SessionID == "" {
+		return Result{}, false
+	}
+	if strings.TrimSpace(ctx.SandboxMode) != "" {
+		return Result{}, false
+	}
+	ps := ctx.Shells.persistent(ctx.SessionID, shellFor(ctx), ctx.ShellArgs)
+	ps.mu.Lock()
+	if ps.dir == "" {
+		ps.dir = ctx.currentDir()
+	}
+	ps.mu.Unlock()
+	ctx.Shells.reapIdlePersistent()
+	oc, ok := ps.run(ctx.GoContext(), command, timeout)
+	if !ok {
+		return Result{}, false
+	}
+	if oc.pwd != "" && ctx.Cwd != nil {
+		*ctx.Cwd = normalizeMSYSDrive(oc.pwd)
+	}
+	isErr := oc.rc != 0
+	status := ""
+	if oc.killed {
+		isErr = true
+		status = "\n[command did not finish; persistent shell was restarted]"
+	} else if oc.err != nil && oc.rc < 0 {
+		isErr = true
+		status = "\n[persistent shell error: " + oc.err.Error() + "; shell restarted]"
+	}
+	return Result{
+		IsErr:  isErr,
+		Output: ctx.formatShellOutput(command, oc.output, isErr, status),
+	}, true
+}

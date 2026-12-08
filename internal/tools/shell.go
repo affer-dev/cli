@@ -3,6 +3,7 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +32,7 @@ type ShellEntry struct {
 	cmd       *exec.Cmd
 	pg        *procGroup
 	buf       *ringBuf
+	finish    func() // stops the output copier; call when the entry is dropped
 	running   bool
 	Exited    bool
 	ExitCode  int
@@ -119,9 +121,10 @@ func (c *captureBuffer) String() string {
 
 // ShellTable holds background shells for one Context.
 type ShellTable struct {
-	mu     sync.Mutex
-	shells map[string]*ShellEntry
-	seq    int
+	mu      sync.Mutex
+	shells  map[string]*ShellEntry
+	persist map[string]*persistentShell // sessionID -> long-lived foreground shell
+	seq     int
 }
 
 func newShellTable() *ShellTable { return &ShellTable{shells: map[string]*ShellEntry{}} }
@@ -135,6 +138,9 @@ func (t *ShellTable) pruneExpiredLocked(excludeID string) {
 			continue
 		}
 		if e.Exited && now.Sub(e.ExitedAt) > shellRetention {
+			if e.finish != nil {
+				e.finish()
+			}
 			delete(t.shells, id)
 		}
 	}
@@ -275,10 +281,12 @@ func (ctx *Context) warnSandboxOnce(msg string) {
 	ctx.sandboxWarnOnce.Do(func() {
 		ctx.emitSandboxEvent("warn", "sandbox", msg)
 		errOut := ctx.Stderr
-		if errOut == nil {
+		if errOut == nil && ctx.OnSandboxEvent == nil {
 			errOut = os.Stderr
 		}
-		fmt.Fprintln(errOut, msg)
+		if errOut != nil {
+			fmt.Fprintln(errOut, msg)
+		}
 	})
 }
 
@@ -353,7 +361,48 @@ func wrapCommandWithCwd(command, cwdFile string) string {
 	return fmt.Sprintf("__affer_cwd_file='%s'\ntrap '__affer_rc=$?; pwd -W 2>/dev/null >\"$__affer_cwd_file\" || pwd -P >\"$__affer_cwd_file\"; exit \"$__affer_rc\"' EXIT\n%s", esc, command)
 }
 
+// startWithPipe runs cmd with combined stdout+stderr on an os.Pipe and copies
+// it into w. Using a real file instead of a custom writer means cmd.Wait()
+// returns when the process exits — a command that leaves a grandchild holding
+// the pipe open can no longer stall Wait until the tool timeout (the "pipe
+// hang" fastsh-style runners fix). finish must be called once Wait has
+// resolved: it drains briefly, then closes the read end so the copier cannot
+// outlive orphaned pipe writers.
+func startWithPipe(cmd *exec.Cmd, w io.Writer) (func(), error) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return nil, err
+	}
+	_ = pw.Close() // only the child's (and its descendants') write ends remain
+	copyDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(w, pr)
+		close(copyDone)
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			select {
+			case <-copyDone:
+			case <-time.After(300 * time.Millisecond):
+			}
+			_ = pr.Close()
+			<-copyDone
+		})
+	}, nil
+}
+
 func runForeground(ctx *Context, command string, timeout time.Duration) Result {
+	if res, ok := runPersistentShell(ctx, command, timeout); ok {
+		return res
+	}
 	var cwdFile string
 	execCmd := command
 	if ctx != nil && ctx.Cwd != nil {
@@ -374,11 +423,11 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	var out captureBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
+	finish, err := startWithPipe(cmd, &out)
+	if err != nil {
 		return Result{IsErr: true, Output: err.Error()}
 	}
+	defer finish()
 	pg := assignProcessGroup(cmd)
 	defer pg.release()
 
@@ -450,13 +499,13 @@ func runBackground(ctx *Context, command string) Result {
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	entry := &ShellEntry{ID: id, cmd: cmd, buf: &ringBuf{}, running: true, StartedAt: time.Now()}
-	cmd.Stdout = entry.buf
-	cmd.Stderr = entry.buf
-	if err := cmd.Start(); err != nil {
+	finish, err := startWithPipe(cmd, entry.buf)
+	if err != nil {
 		ctx.Shells.mu.Unlock()
 		prep.cleanup()
 		return Result{IsErr: true, Output: err.Error()}
 	}
+	entry.finish = finish
 	entry.pg = assignProcessGroup(cmd)
 	ctx.Shells.shells[id] = entry
 	ctx.Shells.mu.Unlock()
@@ -542,6 +591,9 @@ func registerKillShell(r *Registry) {
 			return Result{IsErr: true, Output: "unknown shell " + id}
 		}
 		e.pg.kill(e.cmd)
+		if e.finish != nil {
+			e.finish()
+		}
 		delete(ctx.Shells.shells, id)
 		return Result{Output: "killed " + id}
 	})

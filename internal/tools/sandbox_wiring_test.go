@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -135,6 +137,50 @@ func TestShellCommandWiresSandboxSpecAndEvents(t *testing.T) {
 		}
 		if len(events) != 1 || strings.Count(errBuf.String(), "unavailable on Windows") != 1 {
 			t.Fatalf("expected 1 warning event & 1 stderr line, got events=%v stderr=%q", events, errBuf.String())
+		}
+	})
+
+	t.Run("warning suppresses os.Stderr when OnSandboxEvent is wired and Stderr is nil", func(t *testing.T) {
+		fs := &fakeSandbox{
+			fn: func(_ context.Context, spec sandbox.Spec) (sandbox.ExecSpec, func(), error) {
+				return sandbox.ExecSpec{
+					Program: spec.Command,
+					Args:    spec.Args,
+					Backend: "none",
+					Warning: "sandbox: OS command sandbox unavailable on Windows; running unsandboxed",
+				}, func() {}, nil
+			},
+		}
+		origStderr := os.Stderr
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = pw
+		t.Cleanup(func() { os.Stderr = origStderr })
+
+		var events []string
+		ctx := &Context{
+			Root:        root,
+			SandboxMode: "workspace-write",
+			Sandbox:     fs,
+			OnSandboxEvent: func(level, source, msg string) {
+				events = append(events, level+":"+source+":"+msg)
+			},
+		}
+		res := NewRegistry().Run(ctx, "bash", `{"command":"echo ok"}`)
+		_ = pw.Close()
+		os.Stderr = origStderr
+		leaked, _ := io.ReadAll(pr)
+		_ = pr.Close()
+		if res.IsErr {
+			t.Fatalf("call failed: %+v", res)
+		}
+		if len(events) != 1 {
+			t.Fatalf("expected 1 warning event, got %v", events)
+		}
+		if len(leaked) != 0 {
+			t.Fatalf("warning leaked to os.Stderr: %q", string(leaked))
 		}
 	})
 

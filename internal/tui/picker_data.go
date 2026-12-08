@@ -580,6 +580,7 @@ func (a *App) ResumeSession(id string) error {
 	}
 	a.restoreSessionPermissions(sess)
 	a.VM = vm
+	a.VM.Root = a.Root
 	a.refreshQueuedCount()
 	title := sess.Title
 	if title == "" {

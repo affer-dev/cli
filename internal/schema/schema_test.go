@@ -96,6 +96,36 @@ func TestUnknownPricingPreservesTokenAccounting(t *testing.T) {
 	}
 }
 
+func TestCacheHitRateAndSavings(t *testing.T) {
+	u := Usage{Input: 300, CacheRead: 700}
+	if got := u.CacheHitRate(); math.Abs(got-0.7) > 1e-9 {
+		t.Errorf("hit rate = %v want 0.7", got)
+	}
+	if got := u.CacheHitPercent(); got != 70 {
+		t.Errorf("hit percent = %d want 70", got)
+	}
+	if got := (Usage{}).CacheHitRate(); got != 0 {
+		t.Errorf("empty usage hit rate = %v want 0", got)
+	}
+
+	price := ModelPrice{Input: 3, CacheOut: 0.3}
+	big := Usage{CacheRead: 700_000}
+	want := 700_000 * (3.0 - 0.3) / 1e6
+	if got := big.CacheSavings(price); math.Abs(got-want) > 1e-9 {
+		t.Errorf("savings = %v want %v", got, want)
+	}
+	// A missing cache-read price falls back to a tenth of the input rate.
+	if got := big.CacheSavings(ModelPrice{Input: 3}); math.Abs(got-want) > 1e-9 {
+		t.Errorf("fallback savings = %v want %v", got, want)
+	}
+	if got := big.CacheSavings(ModelPrice{Input: 3, PricingUnknown: true}); got != 0 {
+		t.Errorf("unknown pricing claimed %v in savings", got)
+	}
+	if got := (Usage{}).CacheSavings(price); got != 0 {
+		t.Errorf("no cache reads claimed %v in savings", got)
+	}
+}
+
 func TestForbiddenKeys(t *testing.T) {
 	for _, k := range []string{"__proto__", "prototype", "constructor"} {
 		if !IsForbiddenKey(k) {

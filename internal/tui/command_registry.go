@@ -467,11 +467,23 @@ func formatUsage(cmd, hint string) string {
 	return cmd + " " + strings.TrimSpace(hint)
 }
 
+type queuedPrintController interface {
+	PrintQueued(queuedID, msg string)
+}
+
+func printQueuedNotice(c Controller, queuedID, msg string) {
+	if qp, ok := c.(queuedPrintController); ok {
+		qp.PrintQueued(queuedID, msg)
+		return
+	}
+	c.Print(msg)
+}
+
 func submitOrQueue(c Controller, text string) {
 	if bc, ok := c.(busyController); ok && bc.IsRunning() {
 		if pq, ok := c.(planQueueController); ok {
 			if qi, err := pq.EnqueuePrompt(text); err == nil && qi != nil {
-				c.Print(fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
+				printQueuedNotice(c, qi.ID, fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
 				return
 			}
 		}

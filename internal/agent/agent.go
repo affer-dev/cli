@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
@@ -99,6 +100,7 @@ type Options struct {
 	SandboxAllowNet      bool
 	SandboxExtraDirs     []string
 	Sandbox              sandbox.Sandbox
+	Stderr               io.Writer
 
 	Store      *storepkg.Store
 	Bus        *eventbus.Bus

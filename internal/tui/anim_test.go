@@ -125,10 +125,10 @@ func TestUserMessageFullWidthBar(t *testing.T) {
 func TestRunningToolRowUsesSpinnerOnlyWhenAnimated(t *testing.T) {
 	th := colorTheme()
 	row := &ToolRow{Tool: "bash", State: ToolRunning}
-	if !strings.Contains(ansi.Strip(renderToolRow(row, th, "⠙")), "⠙ bash") {
+	if !strings.Contains(ansi.Strip(renderToolRow(row, th, "⠙", 80)), "⠙ bash") {
 		t.Fatal("animated running row should show the spinner")
 	}
-	if !strings.Contains(ansi.Strip(renderToolRow(row, th, "")), "● bash") {
-		t.Fatal("static running row should keep the dot")
+	if !strings.Contains(ansi.Strip(renderToolRow(row, th, "", 80)), "◌ bash") {
+		t.Fatal("static running row should keep the running glyph")
 	}
 }

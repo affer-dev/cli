@@ -19,7 +19,7 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 	defer lipgloss.SetColorProfile(prevProfile)
 
 	th := NewTheme(builtinPalettes["affer"], false)
-	wantWarning := th.Warning.Render("▸▸ bypass permissions on")
+	wantWarning := th.Warning.Render("⚠ bypass permissions on")
 	wantAccentTop := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Accent)).Render("╭"), "\x1b[0m")
 	wantBlue := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Tool)).Render("Tips"), "Tips\x1b[0m")
 
@@ -94,7 +94,7 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 
 			// Bottom footer is one scannable line with bypass permissions warning + key hints.
 			footerPlain := ansi.Strip(lines[footerIdx])
-			for _, want := range []string{"▸▸ bypass permissions on", "shift+tab", "/help", "/model", "/session", "ctrl+p"} {
+			for _, want := range []string{"⚠ bypass permissions on", "shift+tab", "/help", "ctrl+p"} {
 				if !strings.Contains(footerPlain, want) {
 					t.Errorf("footer missing %q in %q", want, footerPlain)
 				}

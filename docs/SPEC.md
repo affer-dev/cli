@@ -96,6 +96,8 @@ cacheReadRate  = price.CacheOut (fallback: price.Input * 0.10)
 cost = (input*price.Input + output*price.Output + cacheCreation*cacheWriteRate + cacheRead*cacheReadRate) / 1e6
 ```
 
+Prompt-cache health comes from the same accounting: `Usage.CacheHitRate()` is `cacheRead / (input + cacheCreation + cacheRead)`, and `Usage.CacheSavings(price)` is the USD avoided by billing those reads at `cacheReadRate` instead of `Input`. `/cost`, `/tokens`, `/status`, `/recap` and `affer run --usage` report the session hit rate and, when the model is priced, the dollars saved.
+
 ---
 
 ## 4. Configuration, JSONC & Auth (`internal/schema`, `internal/config`, `internal/paths`)

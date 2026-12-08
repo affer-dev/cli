@@ -163,6 +163,7 @@ func (c *CLI) cmdServe(args []string) int {
 		SandboxMode:          cfg.Sandbox.Mode,
 		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
 		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
+		Stderr:               c.err(),
 		Store:                st,
 		Bus:                  bus,
 		ShellHooks:           parseHooksFromConfig(cfg.Hooks),

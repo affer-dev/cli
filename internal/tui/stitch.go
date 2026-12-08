@@ -25,6 +25,9 @@ type ToolRow struct {
 	CallID     string
 	Tool       string
 	Args       string
+	Summary    string   // compact header summary, e.g. "src/main.go" or "npm test"
+	DiffPath   string   // shortened diff target for the folded inline diff header
+	Preview    []string // write tool: capped content lines for the inline +N view
 	State      ToolRowState
 	Result     string
 	FullResult string
@@ -47,6 +50,7 @@ type MessageView struct {
 	ID        string
 	Role      schema.Role // "user", "assistant" or "" for status/notice rows
 	Text      string      // final/stitched text (assistant accumulates deltas)
+	QueuedID  string      // non-empty for temporary queued-prompt notice rows
 	Usage     *schema.Usage
 	ToolRows  []*ToolRow
 	Thinking  *ThinkingBlock
@@ -75,11 +79,23 @@ type ViewModel struct {
 	openAssistant  int
 	noticeEmbedded bool
 	rows           map[string]*ToolRow
+	// shellRows maps a background shell id ("shell_3") to the bash row that
+	// started it; pollRows maps a bash_output call id to the row it polls so
+	// polls fold into the original bash row instead of adding new rows.
+	shellRows map[string]*ToolRow
+	pollRows  map[string]*ToolRow
+	// Root shortens absolute tool paths in row summaries.
+	Root string
 }
 
 // NewViewModel returns an empty view model.
 func NewViewModel() *ViewModel {
-	return &ViewModel{openAssistant: -1, rows: map[string]*ToolRow{}}
+	return &ViewModel{
+		openAssistant: -1,
+		rows:          map[string]*ToolRow{},
+		shellRows:     map[string]*ToolRow{},
+		pollRows:      map[string]*ToolRow{},
+	}
 }
 
 // AddNotice records a notice chronologically in Messages so subsequent
@@ -93,6 +109,54 @@ func (vm *ViewModel) AddNotice(msg string) {
 	vm.closeAssistant()
 	vm.Messages = append(vm.Messages, &MessageView{Role: "", Text: msg})
 	vm.noticeEmbedded = true
+}
+
+// AddQueuedNotice records a temporary queued-prompt notice tagged with queuedID
+// so it can be removed from Messages once that queued item is sent.
+func (vm *ViewModel) AddQueuedNotice(queuedID, msg string) {
+	vm.Notice = msg
+	if strings.TrimSpace(msg) == "" {
+		vm.noticeEmbedded = false
+		return
+	}
+	vm.closeAssistant()
+	vm.Messages = append(vm.Messages, &MessageView{Role: "", Text: msg, QueuedID: queuedID})
+	vm.noticeEmbedded = true
+}
+
+func (vm *ViewModel) removeQueuedNotice(queuedID, prompt string) {
+	removeAt := func(i int) {
+		removed := vm.Messages[i]
+		vm.Messages = append(vm.Messages[:i], vm.Messages[i+1:]...)
+		if vm.openAssistant == i {
+			vm.openAssistant = -1
+		} else if vm.openAssistant > i {
+			vm.openAssistant--
+		}
+		if vm.Notice == removed.Text {
+			vm.Notice = ""
+			vm.noticeEmbedded = false
+		}
+	}
+	if queuedID != "" {
+		for i, m := range vm.Messages {
+			if m.Role == "" && m.QueuedID == queuedID {
+				removeAt(i)
+				return
+			}
+		}
+	}
+	preview := previewLine(prompt, 48)
+	for i, m := range vm.Messages {
+		if m.Role != "" || m.QueuedID != "" || !strings.HasPrefix(m.Text, "queued prompt ") {
+			continue
+		}
+		if (queuedID != "" && strings.Contains(m.Text, queuedID)) ||
+			(preview != "" && strings.HasPrefix(m.Text, "queued prompt "+preview+" (")) {
+			removeAt(i)
+			return
+		}
+	}
 }
 
 // Stitch converts a slice of agent events into a view model (pure).
@@ -156,7 +220,28 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 				vm.closeAssistant()
 			}
 		}
-		row := &ToolRow{CallID: ev.CallID, Tool: ev.Tool, Args: shortArgs(ev.Args), State: ToolRunning}
+		argsMap, _ := ev.Args.(map[string]any)
+		if ev.Tool == "bash_output" {
+			// Fold background-shell polls into the bash row that spawned the
+			// shell; unknown ids still get their own row via the fallback.
+			if target, ok := vm.shellRows[argStrAny(argsMap, "shell_id")]; ok {
+				vm.pollRows[ev.CallID] = target
+				return
+			}
+		}
+		row := &ToolRow{
+			CallID:  ev.CallID,
+			Tool:    ev.Tool,
+			Args:    shortArgs(ev.Args),
+			Summary: toolSummary(ev.Tool, argsMap, ev.Args, vm.Root),
+			State:   ToolRunning,
+		}
+		if ev.Tool == "write" {
+			row.Preview = previewLines(argStrAny(argsMap, "content"), 400)
+		}
+		if ev.Tool == "bash" && argBoolAny(argsMap, "run_in_background") {
+			row.Summary += " · background"
+		}
 		vm.rows[ev.CallID] = row
 		m := vm.openOrNewAssistant()
 		if ev.MessageID != "" && m.ID == "" {
@@ -165,6 +250,11 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		row.owner = m
 		m.ToolRows = append(m.ToolRows, row)
 	case "tool_result":
+		if target, ok := vm.pollRows[ev.CallID]; ok {
+			delete(vm.pollRows, ev.CallID)
+			vm.applyPollResult(target, ev)
+			return
+		}
 		row, ok := vm.rows[ev.CallID]
 		if !ok {
 			// Result without a start (e.g. replayed history): synthesize.
@@ -181,6 +271,14 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 			row.State = ToolFailed
 		} else {
 			row.State = ToolDone
+		}
+		if !ev.IsError {
+			if id := bgShellID(ev.Output); id != "" {
+				vm.shellRows[id] = row
+			}
+			if p := diffTargetPath(ev.Output); p != "" {
+				row.DiffPath = shortenPath(p, vm.Root)
+			}
 		}
 	case "round_end":
 		if ev.Usage != nil {
@@ -204,6 +302,8 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		}
 	case "notice":
 		vm.AddNotice(ev.Message)
+	case "queued_sent":
+		vm.removeQueuedNotice(ev.MessageID, ev.Text)
 	case "error":
 		vm.StatusDetail = ""
 		vm.Error = ev.Message
@@ -344,13 +444,250 @@ func truncate(s string, n int) string {
 	return string(r[:n-1]) + "…"
 }
 
+// applyPollResult folds a bash_output result into the bash row that owns the
+// shell: the preview line shows the latest "shell_N: status" header and the
+// new output accumulates (capped) in FullResult for the expanded view.
+func (vm *ViewModel) applyPollResult(row *ToolRow, ev schema.AgentEvent) {
+	row.Result = previewLine(ev.Output, 120)
+	if ev.IsError {
+		return
+	}
+	const maxPollBytes = 256 * 1024
+	add := ev.Output
+	if len(row.FullResult)+len(add) > maxPollBytes {
+		// Keep the tail: recent output matters most.
+		keep := maxPollBytes - len(row.FullResult)
+		if keep < 0 {
+			keep = 0
+		}
+		if keep > len(add) {
+			keep = len(add)
+		}
+		add = add[len(add)-keep:]
+		row.FullResult = ""
+	}
+	if row.FullResult != "" {
+		row.FullResult += "\n── poll ──\n"
+	}
+	row.FullResult += add
+	if len(row.FullResult) > maxPollBytes {
+		row.FullResult = row.FullResult[len(row.FullResult)-maxPollBytes:]
+	}
+	// Reflect the shell's liveness on the row glyph: "shell_N: running" keeps
+	// the spinner alive, "exited" settles it back to done.
+	if first := strings.TrimSpace(firstLine(ev.Output)); strings.HasSuffix(first, ": running") {
+		row.State = ToolRunning
+	} else if strings.Contains(first, ": exited") {
+		row.State = ToolDone
+	}
+}
+
+// bgShellID extracts the shell id from a successful background bash result
+// ("started in background as shell_3 (use bash_output to poll)").
+func bgShellID(output string) string {
+	const marker = "started in background as "
+	i := strings.Index(output, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := output[i+len(marker):]
+	if j := strings.IndexAny(rest, " \t\n("); j >= 0 {
+		rest = rest[:j]
+	}
+	return strings.TrimSpace(rest)
+}
+
+// diffTargetPath extracts the "+++ b/<path>" target from a unified diff so
+// the folded inline view can name the file without parsing ANSI output.
+func diffTargetPath(output string) string {
+	for _, ln := range strings.Split(output, "\n") {
+		if strings.HasPrefix(ln, "+++ ") {
+			p := strings.TrimSpace(strings.TrimPrefix(ln, "+++ "))
+			p = strings.TrimPrefix(p, "b/")
+			p = strings.Trim(p, `"`)
+			if p != "" && p != "/dev/null" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// argStrAny reads a string arg tolerating the common alias spellings.
+func argStrAny(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func argBoolAny(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		if b, ok := m[k].(bool); ok {
+			return b
+		}
+	}
+	return false
+}
+
+func argNumAny(m map[string]any, keys ...string) (float64, bool) {
+	for _, k := range keys {
+		switch v := m[k].(type) {
+		case float64:
+			return v, true
+		case int:
+			return float64(v), true
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// toolSummary builds the compact one-line arg summary shown next to the tool
+// name: a path for file tools, the command for bash, the pattern for search
+// tools. Falls back to the raw key=value summary for unknown tools.
+func toolSummary(tool string, args map[string]any, raw any, root string) string {
+	if args == nil {
+		return shortArgs(raw)
+	}
+	str := func(keys ...string) string { return argStrAny(args, keys...) }
+	oneLine := func(s string, max int) string {
+		s = strings.Join(strings.Fields(s), " ")
+		return truncate(s, max)
+	}
+	switch tool {
+	case "read":
+		p := shortenPath(str("path"), root)
+		off, hasOff := argNumAny(args, "offset")
+		lim, hasLim := argNumAny(args, "limit")
+		if p == "" {
+			return ""
+		}
+		start := int(off)
+		if !hasOff || start < 1 {
+			start = 1
+		}
+		end := start - 1 + 2000
+		if hasLim && lim >= 1 && lim <= 2000 {
+			end = start - 1 + int(lim)
+		}
+		if hasOff && off > 1 || hasLim && lim < 2000 {
+			return p + " " + itoa(start) + "-" + itoa(end)
+		}
+		return p
+	case "write", "edit":
+		return shortenPath(str("path"), root)
+	case "patch":
+		var paths []string
+		for _, ln := range strings.Split(str("patch_text", "patch"), "\n") {
+			ln = strings.TrimSpace(ln)
+			for _, pre := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: "} {
+				if strings.HasPrefix(ln, pre) {
+					paths = append(paths, shortenPath(strings.TrimSpace(strings.TrimPrefix(ln, pre)), root))
+				}
+			}
+			if strings.HasPrefix(ln, "*** Move to: ") {
+				paths = append(paths, shortenPath(strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to: ")), root))
+			}
+		}
+		if len(paths) == 0 {
+			return ""
+		}
+		return truncate(strings.Join(paths, ", "), 80)
+	case "bash":
+		cmd := oneLine(str("command"), 80)
+		if cmd == "" {
+			cmd = oneLine(str("description"), 60)
+		}
+		return cmd
+	case "bash_output", "kill_shell":
+		return str("shell_id")
+	case "glob":
+		pat := str("pattern")
+		if p := shortenPath(str("path"), root); p != "" {
+			return truncate(pat+" in "+p, 80)
+		}
+		return pat
+	case "grep":
+		pat := str("pattern")
+		if p := shortenPath(str("path"), root); p != "" {
+			return truncate(pat+" in "+p, 80)
+		}
+		return pat
+	case "ls":
+		return shortenPath(str("path"), root)
+	case "fetch":
+		return str("url")
+	case "web_search":
+		return str("query")
+	case "task":
+		return oneLine(str("description", "prompt", "task"), 60)
+	case "skill":
+		return str("name", "skill")
+	}
+	return shortArgs(raw)
+}
+
+// shortenPath makes an absolute tool path relative to the project root when
+// possible, strips quotes, and truncates overlong results.
+func shortenPath(p, root string) string {
+	p = strings.Trim(strings.TrimSpace(p), `"`)
+	if p == "" {
+		return ""
+	}
+	if root != "" {
+		r := strings.TrimRight(root, `/\`)
+		for _, sep := range []string{`\`, "/"} {
+			if strings.HasPrefix(p, r+sep) {
+				p = p[len(r)+1:]
+				break
+			}
+		}
+		if p == r {
+			p = "."
+		}
+	}
+	p = strings.ReplaceAll(p, `\`, "/")
+	return truncate(p, 80)
+}
+
+// previewLines splits s into at most max lines for the folded write view.
+func previewLines(s string, max int) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	if len(lines) > max {
+		lines = lines[:max]
+	}
+	return lines
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// humanTokens renders a token count compactly: 0-999 verbatim, then 1k, 1.2k,
+// 12.5k, and 1.1M with at most one decimal so meter widths stay stable.
 func humanTokens(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fM", float64(n)/1e6)
-	case n >= 1_000:
-		return fmt.Sprintf("%.1fk", float64(n)/1e3)
-	default:
+	if n < 1_000 {
 		return fmt.Sprintf("%d", n)
 	}
+	val, suffix := float64(n)/1e3, "k"
+	if n >= 1_000_000 {
+		val, suffix = float64(n)/1e6, "M"
+	}
+	s := fmt.Sprintf("%.1f", val)
+	if strings.HasSuffix(s, ".0") {
+		s = strings.TrimSuffix(s, ".0")
+	}
+	return s + suffix
 }

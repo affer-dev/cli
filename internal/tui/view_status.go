@@ -18,7 +18,7 @@ func (m model) renderFooter(maxScrollOff int) string {
 	footParts := []string{""}
 	animate := m.app.AnimationsEnabled()
 	if s := RenderStatusAnimated(m.app.VM, t, m.elapsed(), m.animFrame, animate); s != "" {
-		footParts = append(footParts, s)
+		footParts = append(footParts, ansi.Truncate(s, max(20, m.width), "…"))
 	}
 	if m.req != nil {
 		footParts = append(footParts, m.renderRequestPrompt())
@@ -26,12 +26,13 @@ func (m model) renderFooter(maxScrollOff int) string {
 	if m.confirm && !running {
 		footParts = append(footParts, t.Error.Render("press Ctrl+C again to quit"))
 	}
+	scrollInfo := ""
 	if m.scrollOffset > 0 && maxScrollOff > 0 {
 		clamped := min(m.scrollOffset, maxScrollOff)
 		if m.scrollPinned {
 			clamped = max(0, maxScrollOff-m.scrollTop)
 		}
-		footParts = append(footParts, t.Dim.Render(fmt.Sprintf("↑ scrolled %d / %d lines (pgdn/esc to return)", clamped, maxScrollOff)))
+		scrollInfo = fmt.Sprintf("↑ scrolled %d/%d", clamped, maxScrollOff)
 	}
 	if matches := m.completionMatches(); len(matches) > 0 {
 		m.clampSlashIdx(matches)
@@ -59,19 +60,28 @@ func (m model) renderFooter(maxScrollOff int) string {
 	}
 
 	used, limit, cost := m.app.ContextUsage()
-	meter := fmt.Sprintf("context %s · $%.4f", humanTokens(int64(used)), cost)
+	var meter string
 	if limit > 0 {
-		meter = fmt.Sprintf("context %s/%s (%.0f%%) · $%.4f", humanTokens(int64(used)), humanTokens(int64(limit)), float64(used)*100/float64(limit), cost)
+		meter = fmt.Sprintf("context %s/%s (%.0f%%)", humanTokens(int64(used)), humanTokens(int64(limit)), float64(used)*100/float64(limit))
+	} else {
+		meter = fmt.Sprintf("context %s", humanTokens(int64(used)))
 	}
-	if m.app.PricingUnknown() {
-		meter = strings.ReplaceAll(meter, fmt.Sprintf("$%.4f", cost), fmt.Sprintf("known $%.4f (partial; rates unknown)", cost))
+	switch {
+	case m.app.PricingUnknown():
+		// Rates unknown: say so once per session, then omit the field.
+		if !m.app.costUnknownNoted {
+			m.app.costUnknownNoted = true
+			meter += " · cost unavailable"
+		}
+	default:
+		meter += fmt.Sprintf(" · $%.4f", cost)
 	}
 
 	pulse := -1.0
 	if animate && running {
 		pulse = breathe(m.animFrame, 16)
 	}
-	footParts = append(footParts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, pulse))
+	footParts = append(footParts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, scrollInfo, pulse))
 	return strings.Join(footParts, "\n")
 }
 

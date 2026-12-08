@@ -371,6 +371,9 @@ func (a *App) RecapSummary() string {
 	}
 	fmt.Fprintf(&b, " · %d turn(s) · in %s out %s cache %s", turns,
 		humanTokens(in), humanTokens(out), humanTokens(cache))
+	if cache > 0 {
+		fmt.Fprintf(&b, " (%d%% hit)", schema.CacheHitPercent(cache, in+cache))
+	}
 	if unknown {
 		fmt.Fprintf(&b, " · cost ≥$%.4f (partial rates)", cost)
 	} else {

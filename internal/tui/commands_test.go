@@ -136,7 +136,7 @@ func TestDispatchRouting(t *testing.T) {
 		{"/theme bogus", func(f *fakeController) bool { return strings.Contains(f.prints[len(f.prints)-1], "unknown theme") }, "theme bogus"},
 		{"/model gpt/gpt-4", func(f *fakeController) bool { return f.model == "gpt/gpt-4" }, "model set"},
 		{"/cost", func(f *fakeController) bool { return strings.Contains(f.prints[len(f.prints)-1], "$0.1234") }, "cost"},
-		{"/tokens", func(f *fakeController) bool { return strings.Contains(f.prints[len(f.prints)-1], "in 1.0k") }, "tokens"},
+		{"/tokens", func(f *fakeController) bool { return strings.Contains(f.prints[len(f.prints)-1], "in 1k") }, "tokens"},
 		{"/fork", func(f *fakeController) bool { return f.forked }, "fork"},
 		{"/compact", func(f *fakeController) bool { return f.compacted }, "compact"},
 		{"/export /tmp/x.md", func(f *fakeController) bool { return f.exportPath == "/tmp/x.md" }, "export"},
@@ -253,7 +253,16 @@ func TestModelExitScrollShiftTabAndAsk(t *testing.T) {
 	}
 	app.Input = ""
 
-	// Multi-char ask input waits for Enter before sending reply.
+	// Multi-char ask input waits for Enter before sending reply. The prompt
+	// only surfaces while a run is active, so fake one for this injection.
+	app.mu.Lock()
+	app.running = true
+	app.mu.Unlock()
+	defer func() {
+		app.mu.Lock()
+		app.running = false
+		app.mu.Unlock()
+	}()
 	replyCh := make(chan uiReply, 1)
 	nextModel, _ = m.Update(uiRequestMsg{req: uiRequest{
 		kind:     "ask",
@@ -413,20 +422,24 @@ func TestRunningBlocksSendingAndShowsInterruptHint(t *testing.T) {
 		t.Fatalf("expected Esc and Ctrl+C interrupt hint above composer while running:\n%s", view)
 	}
 
-	// Typing a message and pressing Enter must be blocked without clearing draft or appending a user message.
+	// Typing a message and pressing Enter while running queues it (like Tab)
+	// instead of silently dropping the draft or starting a second run.
 	nextModel, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("second message")})
 	m = nextModel.(model)
 	beforeMsgs := len(app.VM.Messages)
 	nextModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	_ = nextModel.(model)
+	m = nextModel.(model)
 	if cmd != nil {
-		t.Fatalf("expected nil cmd when sending while running")
+		t.Fatalf("expected nil cmd when queueing while running")
 	}
-	if app.Input != "second message" {
-		t.Fatalf("expected draft input to be preserved when blocked, got %q", app.Input)
+	if app.Input != "" {
+		t.Fatalf("expected draft consumed by queue, got %q", app.Input)
 	}
-	if len(app.VM.Messages) != beforeMsgs {
-		t.Fatalf("expected no user_message appended while running, got %d -> %d", beforeMsgs, len(app.VM.Messages))
+	if len(app.VM.Messages) != beforeMsgs+1 {
+		t.Fatalf("expected only the queue notice appended while running, got %d -> %d", beforeMsgs, len(app.VM.Messages))
+	}
+	if !strings.Contains(app.VM.Notice, "queued prompt") {
+		t.Fatalf("expected queued prompt notice, got %q", app.VM.Notice)
 	}
 }
 

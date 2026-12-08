@@ -277,7 +277,7 @@ func TestUnknownSuggestionModelValidationPlanDiffAndBugFixes(t *testing.T) {
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = next.(model)
 
-	// Vim NORMAL enter while running stays in NORMAL when blocked.
+	// Vim NORMAL enter while running queues the draft and stays in NORMAL.
 	app.ToggleVimMode()
 	m.vimNormal = true
 	app.mu.Lock()
@@ -286,8 +286,8 @@ func TestUnknownSuggestionModelValidationPlanDiffAndBugFixes(t *testing.T) {
 	m.setInput("draft prompt", 3)
 	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = next.(model)
-	if !m.vimNormal || app.Input != "draft prompt" {
-		t.Fatalf("expected Vim NORMAL & draft preserved while blocked, normal=%v input=%q", m.vimNormal, app.Input)
+	if !m.vimNormal || app.Input != "" {
+		t.Fatalf("expected Vim NORMAL kept & draft queued while running, normal=%v input=%q", m.vimNormal, app.Input)
 	}
 	app.mu.Lock()
 	app.running = false

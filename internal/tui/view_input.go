@@ -59,6 +59,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		m.app.mu.Lock()
 		m.app.expanding = true
 		m.app.cancel = cancel
+		m.app.runCtx = ctx
 		m.app.mu.Unlock()
 		return m, func() tea.Msg {
 			defer cancel()
@@ -171,7 +172,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 	if queued != "" {
 		if m.app.IsRunning() {
 			if qi, err := m.app.EnqueuePrompt(queued); err == nil && qi != nil {
-				m.app.Print(fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
+				m.app.PrintQueued(qi.ID, fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
 			} else {
 				m.app.Print("response still running — press Esc or Ctrl+C to interrupt")
 			}
@@ -201,8 +202,7 @@ func (m *model) queueCurrentInput() {
 		}
 		m.setInput("", 0)
 		m.histIdx = -1
-		m.app.Print(fmt.Sprintf("queued prompt %s (%d pending)", previewLine(p.Text, 48), max(1, m.app.QueuedCount())))
-		_ = qi
+		m.app.PrintQueued(qi.ID, fmt.Sprintf("queued prompt %s (%d pending)", previewLine(p.Text, 48), max(1, m.app.QueuedCount())))
 		return
 	}
 	spec, ok := FindCommandSpec(m.app, p.Name)
@@ -526,9 +526,15 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.histIdx = -1
 			return m, nil
 		}
-		// Block sending another chat message while a response is still running,
-		// preserving any draft text typed in the composer.
-		if p := ParseInput(text); p.Kind != InputSlash && (m.app.IsRunning() || m.compacting || m.customBusy) {
+		// While a response runs, Enter queues the draft like Tab does instead
+		// of silently dropping it; compact/custom expansion still swallows.
+		if p := ParseInput(text); p.Kind != InputSlash && m.app.IsRunning() {
+			m.addHistory(text)
+			m.scrollOffset = 0
+			m.queueCurrentInput()
+			return m, nil
+		}
+		if p := ParseInput(text); p.Kind != InputSlash && (m.compacting || m.customBusy) {
 			return m, nil
 		}
 		m.setInput("", 0)

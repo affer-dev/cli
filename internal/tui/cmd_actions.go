@@ -440,6 +440,13 @@ func (a *App) InspectorItems(kind string) (title string, items []pickerItem) {
 			{Label: "Output Tokens", Badge: humanTokens(out), Prefix: "  "},
 			{Label: "Cache Tokens", Badge: humanTokens(cache), Prefix: "  "},
 		}
+		if cache > 0 {
+			_, saved := a.CacheStats()
+			items = append(items, pickerItem{Label: "Cache Hit Rate", Badge: fmt.Sprintf("%d%%", schema.CacheHitPercent(cache, in+cache)), Prefix: "  "})
+			if saved > 0 {
+				items = append(items, pickerItem{Label: "Cache Savings", Badge: fmt.Sprintf("$%.4f", saved), Prefix: "  "})
+			}
+		}
 	case "tools":
 		title = "Available Tools"
 		names := a.ToolNames()

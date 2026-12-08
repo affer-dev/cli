@@ -367,12 +367,13 @@ func init() {
 			Desc: "show accumulated token usage and cost", Usage: "/cost", Busy: BusyAllow,
 			Execute: func(_ ParsedInput, c Controller) {
 				cost, in, out, cache := c.CostAndTokens()
+				hit := cacheHitSuffix(c, cache)
 				if pc, ok := c.(interface{ PricingUnknown() bool }); ok && pc.PricingUnknown() {
-					c.Print(fmt.Sprintf("known cost $%.4f (partial; some rates unknown)  in %s  out %s  cache %s", cost, humanTokens(in), humanTokens(out), humanTokens(cache)))
+					c.Print(fmt.Sprintf("known cost $%.4f (partial; some rates unknown)  in %s  out %s  cache %s%s", cost, humanTokens(in), humanTokens(out), humanTokens(cache), hit))
 					return
 				}
-				c.Print(fmt.Sprintf("cost $%.4f  in %s  out %s  cache %s",
-					cost, humanTokens(in), humanTokens(out), humanTokens(cache)))
+				c.Print(fmt.Sprintf("cost $%.4f  in %s  out %s  cache %s%s",
+					cost, humanTokens(in), humanTokens(out), humanTokens(cache), hit))
 			},
 		},
 		{
@@ -380,7 +381,7 @@ func init() {
 			Usage: "/tokens", Busy: BusyAllow,
 			Execute: func(_ ParsedInput, c Controller) {
 				_, in, out, cache := c.CostAndTokens()
-				c.Print(fmt.Sprintf("tokens  in %s  out %s  cache %s", humanTokens(in), humanTokens(out), humanTokens(cache)))
+				c.Print(fmt.Sprintf("tokens  in %s  out %s  cache %s%s", humanTokens(in), humanTokens(out), humanTokens(cache), cacheHitSuffix(c, cache)))
 			},
 		},
 		{
@@ -791,7 +792,7 @@ func init() {
 						if err != nil {
 							c.Print("queue failed: " + err.Error())
 						} else {
-							c.Print(fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
+							printQueuedNotice(c, qi.ID, fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
 						}
 					}
 					return
@@ -1187,6 +1188,28 @@ type RichController interface {
 // ModalController lets live Bubble Tea controllers open interactive pickers.
 type ModalController interface {
 	OpenModal(kind string)
+}
+
+// CacheController exposes prompt-cache accounting so /cost and /tokens can
+// report the hit rate and the dollars cached reads saved.
+type CacheController interface {
+	CacheStats() (hitRate, savedUSD float64)
+}
+
+// cacheHitSuffix renders " (NN% hit, saved $X)" for usage lines. It stays
+// empty for controllers and sessions that have no cache reads, keeping the
+// historical output intact.
+func cacheHitSuffix(c Controller, cache int64) string {
+	cc, ok := c.(CacheController)
+	if !ok || cache <= 0 {
+		return ""
+	}
+	hit, saved := cc.CacheStats()
+	s := fmt.Sprintf("  (%d%% hit", int(hit*100+0.5))
+	if saved > 0 {
+		s += fmt.Sprintf(", saved $%.4f", saved)
+	}
+	return s + ")"
 }
 
 // TelemetryController lets /telemetry inspect and change the live policy.

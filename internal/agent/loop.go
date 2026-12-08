@@ -378,6 +378,7 @@ func (a *Agent) buildToolContext(ctx context.Context, st *sessionRunState) *tool
 		SandboxAllowNet:      a.opts.SandboxAllowNet,
 		SandboxExtraDirs:     append([]string(nil), a.opts.SandboxExtraDirs...),
 		Sandbox:              a.opts.Sandbox,
+		Stderr:               a.opts.Stderr,
 		OnSandboxEvent: func(level, source, message string) {
 			if a.opts.Bus == nil {
 				return

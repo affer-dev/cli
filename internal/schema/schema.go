@@ -161,6 +161,55 @@ func (u Usage) ContextTokens() int {
 	return u.Input + u.CacheRead + u.CacheCreation
 }
 
+// CacheReadRate is the per-million-token rate billed for prompt-cache reads.
+// Providers that publish no cache-read price fall back to a tenth of the
+// input rate.
+func (p ModelPrice) CacheReadRate() float64 {
+	if p.CacheOut > 0 {
+		return p.CacheOut
+	}
+	return p.Input * 0.10
+}
+
+// CacheHitRate is the share of input tokens the provider served from its
+// prompt cache (0-1). A request without input tokens has no hit rate.
+func (u Usage) CacheHitRate() float64 {
+	return CacheHitRate(int64(u.CacheRead), int64(u.ContextTokens()))
+}
+
+// CacheHitRate is the share of input tokens served from a prompt cache
+// (0-1), where total counts cache reads plus uncached input.
+func CacheHitRate(cacheRead, total int64) float64 {
+	if total <= 0 || cacheRead <= 0 {
+		return 0
+	}
+	return float64(cacheRead) / float64(total)
+}
+
+// CacheHitPercent rounds a cache hit rate to a whole percent for display.
+func CacheHitPercent(cacheRead, total int64) int {
+	return int(CacheHitRate(cacheRead, total)*100 + 0.5)
+}
+
+// CacheHitPercent rounds the request's cache hit rate to a whole percent.
+func (u Usage) CacheHitPercent() int {
+	return CacheHitPercent(int64(u.CacheRead), int64(u.ContextTokens()))
+}
+
+// CacheSavings is the USD this request avoided by billing cache reads at the
+// cache-read rate instead of the full input rate. Unknown pricing yields 0
+// because no saving can be claimed.
+func (u Usage) CacheSavings(p ModelPrice) float64 {
+	if p.PricingUnknown || u.CacheRead <= 0 {
+		return 0
+	}
+	rate := p.CacheReadRate()
+	if rate >= p.Input {
+		return 0
+	}
+	return float64(u.CacheRead) * (p.Input - rate) / 1e6
+}
+
 // ComputeCost computes USD using the spec formula with rate fallbacks.
 func (u Usage) ComputeCost(p ModelPrice) float64 {
 	if p.PricingUnknown {
@@ -174,12 +223,8 @@ func (u Usage) ComputeCost(p ModelPrice) float64 {
 	if cacheWriteRate == 0 {
 		cacheWriteRate = p.Input * 1.25
 	}
-	cacheReadRate := p.CacheOut
-	if cacheReadRate == 0 {
-		cacheReadRate = p.Input * 0.10
-	}
 	return (float64(in)*p.Input + float64(out)*p.Output +
-		float64(cacheW)*cacheWriteRate + float64(cacheR)*cacheReadRate) / 1e6
+		float64(cacheW)*cacheWriteRate + float64(cacheR)*p.CacheReadRate()) / 1e6
 }
 
 // AiEvent is one streaming event from a provider.

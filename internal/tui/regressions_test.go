@@ -589,7 +589,7 @@ func TestResumeSessionRestoresToolsArgsResultsAndStartupHydration(t *testing.T) 
 	}
 
 	renderedCollapsed := RenderConversation(app.VM, app.Theme, 100, "⠋")
-	if !strings.Contains(renderedCollapsed, "bash (command=du -sh /tmp)") || !strings.Contains(renderedCollapsed, "1.1G /tmp") {
+	if !strings.Contains(renderedCollapsed, "bash du -sh /tmp") || !strings.Contains(renderedCollapsed, "1.1G /tmp") {
 		t.Fatalf("expected tool args and preview in collapsed resumed view:\n%s", renderedCollapsed)
 	}
 	if strings.Contains(renderedCollapsed, "second output line") {
@@ -1099,11 +1099,11 @@ func TestConversationAndMarkdownVerticalSpacing(t *testing.T) {
 
 	rendered := RenderConversation(vm, th, 80, "")
 	for _, want := range []string{
-		"\n\n✻ Thought",
+		"\n\n▸ thinking",
 		"Intro line\n\nNext Heading\n",
 		"└─────┴─────┘\n\nAfter table.",
 		"After table.\n\n● bash",
-		"└ ok\n\nFinal summary.",
+		"│ ok\n\nFinal summary.",
 		"Final summary.\n\n second question",
 		"\n\nerror: boom",
 	} {

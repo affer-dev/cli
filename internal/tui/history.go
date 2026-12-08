@@ -3,14 +3,16 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/tools"
 	tea "github.com/charmbracelet/bubbletea"
-	"os"
-	"path/filepath"
-	"strings"
 )
 
 func promptHistory(app *App) []string {
@@ -114,6 +116,7 @@ func (m *model) startShell(command string) tea.Cmd {
 	m.app.mu.Lock()
 	m.app.expanding = true
 	m.app.cancel = cancel
+	m.app.runCtx = ctx
 	m.app.mu.Unlock()
 	m.customBusy = true
 	return func() tea.Msg {
@@ -131,7 +134,7 @@ func (m *model) startShell(command string) tea.Cmd {
 			}
 		}
 		args, _ := json.Marshal(call.Args)
-		toolCtx := &tools.Context{Root: m.app.Root, ExecutionContext: ctx, SessionID: m.app.SessionID()}
+		toolCtx := &tools.Context{Root: m.app.Root, ExecutionContext: ctx, SessionID: m.app.SessionID(), Stderr: io.Discard}
 		if m.app.Cfg != nil {
 			toolCtx.Banned = m.app.Cfg.Bash.Banned
 			toolCtx.SandboxMode = m.app.Cfg.Sandbox.Mode

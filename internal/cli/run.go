@@ -426,6 +426,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		SandboxMode:          sandboxMode,
 		SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
 		SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
+		Stderr:               c.err(),
 		Store:                st,
 		Bus:                  bus,
 		ShellHooks:           parseHooksFromConfig(cfg.Hooks),

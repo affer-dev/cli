@@ -1,11 +1,14 @@
 package tui
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func TestStitchTextDeltas(t *testing.T) {
@@ -116,12 +119,12 @@ func TestToolRowRendering(t *testing.T) {
 	vm.Apply(schema.AgentEvent{Type: "user_message", Text: "go"})
 	vm.Apply(schema.AgentEvent{Type: "tool_start", Tool: "bash", CallID: "c1", Args: map[string]any{"command": "ls"}})
 	frame := RenderConversation(vm, theme, 80, "◐")
-	if !strings.Contains(frame, "● bash (command=ls)") {
+	if !strings.Contains(frame, "bash ls") {
 		t.Errorf("running row not rendered: %q", frame)
 	}
 	vm.Apply(schema.AgentEvent{Type: "tool_result", Tool: "bash", CallID: "c1", Output: "ok"})
 	frame = RenderConversation(vm, theme, 80, "◐")
-	if !strings.Contains(frame, "● bash") || !strings.Contains(frame, "└ ok") {
+	if !strings.Contains(frame, "● bash") || !strings.Contains(frame, "│ ok") {
 		t.Errorf("done row not rendered: %q", frame)
 	}
 }
@@ -138,7 +141,7 @@ func TestRenderThinkingCollapsed(t *testing.T) {
 	theme := NewTheme(builtinPalettes["affer"], true)
 	tb := &ThinkingBlock{Text: "line1\nline2"}
 	out := renderThinking(tb, theme)
-	if !strings.Contains(out, "✻") || !strings.Contains(out, "2 lines") {
+	if !strings.Contains(out, "▸") || !strings.Contains(out, "2 lines") {
 		t.Errorf("collapsed thinking wrong: %q", out)
 	}
 	tb.Expanded = true
@@ -232,5 +235,91 @@ func TestStatusDetailAndAssistantLineWrap(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "omicron") || !strings.Contains(rendered, "pi") {
 		t.Fatalf("expected wrapped output to preserve trailing words:\n%s", rendered)
+	}
+}
+
+func TestRemoveQueuedNoticeKeepsOpenAssistantIndexValid(t *testing.T) {
+	vm := NewViewModel()
+	vm.Apply(schema.AgentEvent{Type: "user_message", Text: "first"})
+	vm.AddQueuedNotice("q1", "queued prompt follow up (1 pending)")
+	vm.Apply(schema.AgentEvent{Type: "text_delta", Text: "part 1 "})
+	if vm.openAssistant != 2 {
+		t.Fatalf("expected openAssistant=2, got %d", vm.openAssistant)
+	}
+	vm.Apply(schema.AgentEvent{Type: "queued_sent", MessageID: "q1", Text: "follow up"})
+	if vm.openAssistant != 1 {
+		t.Fatalf("expected openAssistant decremented to 1, got %d", vm.openAssistant)
+	}
+	vm.Apply(schema.AgentEvent{Type: "text_delta", Text: "part 2"})
+	if len(vm.Messages) != 2 || vm.Messages[1].Text != "part 1 part 2" {
+		t.Fatalf("expected assistant stream to stay intact after notice removal, got %+v", vm.Messages)
+	}
+	if vm.Notice != "" {
+		t.Fatalf("expected Notice cleared, got %q", vm.Notice)
+	}
+
+	// Fallback path without QueuedID matches preview notice prefix.
+	vm.AddNotice("queued prompt fallback msg (1 pending)")
+	vm.Apply(schema.AgentEvent{Type: "queued_sent", Text: "fallback msg"})
+	for _, m := range vm.Messages {
+		if strings.Contains(m.Text, "queued prompt") {
+			t.Fatalf("expected fallback queued notice removed, got %+v", m)
+		}
+	}
+}
+
+func TestRenderWidthClampingAndBlankThinkingGuard(t *testing.T) {
+	th := NewTheme(builtinPalettes["affer"], true)
+	vm := NewViewModel()
+	vm.Apply(schema.AgentEvent{Type: "reasoning_delta", Text: "   \n\t  "})
+	vm.Messages[0].Thinking.Expanded = true
+	vm.Apply(schema.AgentEvent{
+		Type:   "tool_start",
+		CallID: "c1",
+		Tool:   "read",
+		Args:   map[string]any{"path": "/a/b/c.png"},
+	})
+	vm.Apply(schema.AgentEvent{
+		Type:    "tool_result",
+		CallID:  "c1",
+		Tool:    "read",
+		IsError: true,
+		Output:  strings.Repeat("very_long_error_token_", 10),
+	})
+	vm.Apply(schema.AgentEvent{
+		Type:    "status",
+		Status:  schema.PhaseGenerating,
+		Message: strings.Repeat("status_detail_", 10),
+	})
+
+	const width = 50
+	conv := RenderConversation(vm, th, width, "")
+	if strings.Contains(conv, "thinking") {
+		t.Fatalf("expected whitespace-only thinking omitted:\n%s", conv)
+	}
+	for _, line := range strings.Split(conv, "\n") {
+		if w := ansi.StringWidth(line); w > width {
+			t.Fatalf("conversation line exceeds width %d (got %d): %q", width, w, line)
+		}
+	}
+
+	tmp := t.TempDir()
+	app, err := NewApp(Options{Config: config.NewDefault(), DataDir: filepath.Join(tmp, "data")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	if app.Agent == nil {
+		t.Fatal("expected NewApp to construct Agent")
+	}
+	app.VM = vm
+	m := newModel(app)
+	m.width = width
+	m.height = 30
+	foot := m.renderFooter(0)
+	for _, line := range strings.Split(foot, "\n") {
+		if w := ansi.StringWidth(line); w > width {
+			t.Fatalf("footer line exceeds width %d (got %d): %q", width, w, line)
+		}
 	}
 }

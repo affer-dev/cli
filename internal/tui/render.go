@@ -10,9 +10,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// Status dot for tool row states.
-const statusDot = "●"
-
 // msgFingerprint captures every field that can affect a message's rendered
 // output. Comparing fingerprints with == is O(1) to build and uses fast
 // runtime string equality, so the cache stays correct even when view-model
@@ -148,11 +145,11 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 				mb.WriteString("\n")
 			}
 		case schema.RoleAssistant:
-			if m.Thinking != nil && m.Thinking.Text != "" && !hideThinking {
+			if m.Thinking != nil && strings.TrimSpace(m.Thinking.Text) != "" && !hideThinking {
 				if rawMode {
 					mb.WriteString("Thinking: " + m.Thinking.Text + "\n")
 				} else {
-					mb.WriteString(renderThinking(m.Thinking, t))
+					mb.WriteString(renderThinkingWidth(m.Thinking, t, width))
 					mb.WriteString("\n")
 				}
 			}
@@ -163,7 +160,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 				if rawMode {
 					mb.WriteString(fmt.Sprintf("[%s] %s (%s) -> %s\n", row.State, row.Tool, row.Args, row.Result))
 				} else {
-					mb.WriteString(renderToolRow(row, t, spinnerFrame))
+					mb.WriteString(renderToolRow(row, t, spinnerFrame, width))
 					mb.WriteString("\n")
 				}
 			}
@@ -263,7 +260,7 @@ func messageVisible(m *MessageView, rawMode, hideThinking bool) bool {
 		if len(m.ToolRows) > 0 || m.Interrupt || strings.TrimSpace(m.Text) != "" {
 			return true
 		}
-		return !hideThinking && m.Thinking != nil && m.Thinking.Text != ""
+		return !hideThinking && m.Thinking != nil && strings.TrimSpace(m.Thinking.Text) != ""
 	default:
 		return false
 	}
@@ -280,40 +277,200 @@ func needsMessageGap(prev, cur *MessageView) bool {
 	return true
 }
 
-// renderToolRow renders one tool line in the Claude Code style: a
-// status dot (green on success, red on error, dim while pending,
-// accent while running), the tool name in the tool color, and the
-// argument summary in dim parentheses. The result summary sits on the
-// next line indented under a dim tree connector.
-func renderToolRow(row *ToolRow, t Theme, spinnerFrame string) string {
-	dot := t.Dim.Render(statusDot)
+// renderToolRow renders one tool call as a single header line — state glyph,
+// tool name, compact arg summary — with a dim `│`-hung detail block below.
+// Edit diffs and write previews fold inline (context collapsed, +/- tinted);
+// everything else shows a one-line result preview. ctrl+o expands to the
+// full result body.
+func renderToolRow(row *ToolRow, t Theme, spinnerFrame string, width int) string {
+	glyph := t.Dim.Render("○")
 	switch row.State {
 	case ToolRunning:
-		dot = t.Accent.Render(statusDot)
+		glyph = t.Accent.Render("◌")
 		if spinnerFrame != "" && !t.NoColor {
-			// Animated: the running row's dot becomes the spinner glyph.
-			dot = t.Accent.Render(spinnerFrame)
+			// Animated: the running row's glyph becomes the spinner.
+			glyph = t.Accent.Render(spinnerFrame)
 		}
 	case ToolDone:
-		dot = t.Success.Render(statusDot)
+		glyph = t.Success.Render("●")
 	case ToolFailed:
-		dot = t.Error.Render(statusDot)
+		glyph = t.Error.Render("✗")
 	}
-	line := dot + " " + t.ToolName.Render(row.Tool)
-	if args := fmtToolArgs(row.Args); args != "" {
-		line += " " + t.Dim.Render("("+args+")")
+	summary := row.Summary
+	if summary == "" {
+		summary = fmtToolArgs(row.Args)
 	}
-	if row.Result == "" {
-		return line
+	header := glyph + " " + t.ToolName.Render(row.Tool)
+	if summary != "" {
+		header += " " + t.Dim.Render(summary)
 	}
+	header = ansi.Truncate(header, max(20, width), "…")
+
 	if row.Expanded {
-		return line + "\n" + renderResultBody(row, t)
+		return header + "\n" + renderResultBody(row, t)
 	}
-	connector := "  " + t.Dim.Render("└ ")
-	if row.IsError {
-		return line + "\n" + connector + t.Error.Render(row.Result)
+	var detail string
+	switch {
+	case row.IsError:
+		if row.Result == "" {
+			return header
+		}
+		detail = ansi.Truncate("  "+t.Dim.Render("│ ")+t.Error.Render(firstUsefulLine(row.Result)), max(20, width), "…")
+	case row.DiffPath != "" || hasDiffBody(row.FullResult):
+		detail = renderFoldedDiff(row, t, width)
+	case row.Tool == "write" && len(row.Preview) > 0:
+		detail = renderFoldedWrite(row, t, width)
+	case row.Tool == "patch" && row.State == ToolDone:
+		detail = renderPatchSummary(row, t)
+	default:
+		// read results are raw line-numbered file content — the header path is
+		// enough; ctrl+o shows the body.
+		if row.Result == "" || row.Tool == "read" {
+			return header
+		}
+		detail = ansi.Truncate("  "+t.Dim.Render("│ ")+t.Dim.Render(row.Result), max(20, width), "…")
 	}
-	return line + "\n" + connector + t.Dim.Render(row.Result)
+	if detail == "" {
+		return header
+	}
+	return header + "\n" + detail
+}
+
+// hasDiffBody reports whether a tool result contains a unified diff body
+// (an "@@" hunk header), used to pick the folded-diff detail view.
+func hasDiffBody(output string) bool {
+	for _, ln := range strings.Split(output, "\n") {
+		if strings.HasPrefix(ln, "@@ ") || strings.HasPrefix(ln, "diff --git ") {
+			return true
+		}
+	}
+	return false
+}
+
+// renderFoldedDiff renders a unified diff folded for the transcript: a `┌`
+// file header, `│ `-hung lines with red/green +/- tinting, long context runs
+// collapsed to a `⋯ n unchanged lines` marker, capped at ~28 lines with a
+// ctrl+o hint when truncated.
+func renderFoldedDiff(row *ToolRow, t Theme, width int) string {
+	lines := strings.Split(strings.TrimSuffix(row.FullResult, "\n"), "\n")
+	// Drop everything before the first hunk header ("edited …", "--- a/…",
+	// "+++ b/…", "diff --git …") — the ┌ header names the file already.
+	start := 0
+	for start < len(lines) && !strings.HasPrefix(lines[start], "@@ ") {
+		start++
+	}
+	body := lines[start:]
+
+	path := row.DiffPath
+	if path == "" {
+		path = row.Summary
+	}
+	var b strings.Builder
+	b.WriteString("  " + t.Dim.Render("┌ ") + t.Dim.Render(path) + "\n")
+	indent := "  " + t.Dim.Render("│ ")
+	const maxLines = 28
+	emitted := 0
+	i := 0
+	for i < len(body) && emitted < maxLines {
+		l := body[i]
+		if strings.HasPrefix(l, " ") || l == "" || strings.HasPrefix(l, "\\") {
+			// Context run: collapse middle when longer than 4 lines.
+			j := i
+			for j < len(body) {
+				c := body[j]
+				if !(strings.HasPrefix(c, " ") || c == "" || strings.HasPrefix(c, "\\")) {
+					break
+				}
+				j++
+			}
+			run := j - i
+			if run > 4 {
+				writeFoldedDiffLine(&b, t, indent, body[i])
+				b.WriteString(indent + t.Dim.Render("⋯ "+itoa(run-2)+" unchanged lines") + "\n")
+				writeFoldedDiffLine(&b, t, indent, body[j-1])
+				emitted += 3
+			} else {
+				for k := i; k < j; k++ {
+					writeFoldedDiffLine(&b, t, indent, body[k])
+					emitted++
+				}
+			}
+			i = j
+			continue
+		}
+		writeFoldedDiffLine(&b, t, indent, l)
+		emitted++
+		i++
+	}
+	if i < len(body) {
+		b.WriteString(indent + t.Dim.Render("⋯ ctrl+o for full diff") + "\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func writeFoldedDiffLine(b *strings.Builder, t Theme, indent, l string) {
+	switch {
+	case strings.HasPrefix(l, "@@"):
+		b.WriteString(indent + t.Dim.Render(l) + "\n")
+	case strings.HasPrefix(l, "+"):
+		b.WriteString(indent + t.DiffAdd.Render(l) + "\n")
+	case strings.HasPrefix(l, "-"):
+		b.WriteString(indent + t.DiffDel.Render(l) + "\n")
+	default:
+		b.WriteString(indent + t.Dim.Render(l) + "\n")
+	}
+}
+
+// renderFoldedWrite renders a write tool's new content as an all-additions
+// preview: `┌ path` header, green `+` lines, folded past ~24 lines.
+func renderFoldedWrite(row *ToolRow, t Theme, width int) string {
+	const maxLines = 24
+	path := row.Summary
+	if path == "" {
+		path = row.DiffPath
+	}
+	var b strings.Builder
+	b.WriteString("  " + t.Dim.Render("┌ ") + t.Dim.Render(path) + "\n")
+	indent := "  " + t.Dim.Render("│ ")
+	shown := min(len(row.Preview), maxLines)
+	for i := 0; i < shown; i++ {
+		b.WriteString(indent + t.DiffAdd.Render("+"+row.Preview[i]) + "\n")
+	}
+	if len(row.Preview) > shown {
+		b.WriteString(indent + t.Dim.Render("⋯ "+itoa(len(row.Preview)-shown)+" more lines · ctrl+o for full content") + "\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// renderPatchSummary renders a patch result's per-file summary lines
+// ("updated x", "created y", …) dimmed under the row, capped at 10 lines.
+func renderPatchSummary(row *ToolRow, t Theme) string {
+	lines := strings.Split(strings.TrimSuffix(row.FullResult, "\n"), "\n")
+	const maxLines = 10
+	if len(lines) > maxLines {
+		lines = append(lines[:maxLines], "⋯ "+itoa(len(lines)-maxLines)+" more files")
+	}
+	indent := "  " + t.Dim.Render("│ ")
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(indent + t.Dim.Render(l) + "\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// firstUsefulLine strips boilerplate prefixes and returns the first
+// non-empty line of an error result for the collapsed detail view.
+func firstUsefulLine(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.TrimSpace(ln)
+		for _, pre := range []string{"error: ", "Error: ", "failed: ", "FAIL: "} {
+			ln = strings.TrimPrefix(ln, pre)
+		}
+		if ln != "" {
+			return truncate(ln, 160)
+		}
+	}
+	return previewLine(s, 120)
 }
 
 // renderResultBody renders an expanded tool result. When the content
@@ -387,18 +544,26 @@ func fmtToolArgs(args string) string {
 	return args
 }
 
-// renderThinking renders the collapsible reasoning block with a
-// ✻-prefixed header; the body is dim italic when expanded.
+// renderThinking renders the collapsible reasoning block: a one-line
+// `▸ thinking · n lines` header collapsed, the dim body when expanded.
 func renderThinking(tb *ThinkingBlock, t Theme) string {
+	return renderThinkingWidth(tb, t, 0)
+}
+
+func renderThinkingWidth(tb *ThinkingBlock, t Theme, width int) string {
 	if !tb.Expanded {
 		n := itoa(lineCount(tb.Text))
 		word := "lines"
 		if n == "1" {
 			word = "line"
 		}
-		return t.Dim.Render("✻ Thought (" + n + " " + word + " · ctrl+o to expand)")
+		return t.Dim.Render("▸ thinking · " + n + " " + word + " · ctrl+o")
 	}
-	return t.Dim.Render("✻ Thinking…") + "\n" + t.Thinking.Render(indent(tb.Text, "  "))
+	body := indent(tb.Text, "  ")
+	if width > 0 {
+		body = ansi.Wrap(body, max(20, width), " \t-")
+	}
+	return t.Dim.Render("▾ thinking") + "\n" + t.Thinking.Render(body)
 }
 
 // renderAssistantText styles final assistant text using the rich theme-matched
@@ -408,7 +573,12 @@ func renderAssistantText(text string, t Theme, width int) string {
 	return renderMarkdown(text, t, width)
 }
 
+// renderAssistantTextCached styles assistant text with the markdown renderer,
+// capping the measure at ~100 columns so prose stays readable on wide terms.
 func renderAssistantTextCached(index int, text string, t Theme, width int, cache *RenderCache) string {
+	if width > 100 {
+		width = 100
+	}
 	cut := strings.LastIndex(text, "\n\n")
 	if cache == nil || cut < 0 {
 		return renderAssistantText(text, t, width)
@@ -610,10 +780,12 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, fra
 		parts = append(parts, fmtElapsed(elapsed))
 	}
 	if vm != nil && vm.turnOutputTokens > 0 {
-		parts = append(parts, "↑ "+itoa(int(vm.turnOutputTokens))+" tokens")
+		parts = append(parts, "↑ "+humanTokens(vm.turnOutputTokens)+" tokens")
 	}
-	parts = append(parts, "esc / ctrl+c to interrupt")
-	tail := t.Dim.Render(" (" + strings.Join(parts, " · ") + ")")
+	tail := ""
+	if len(parts) > 0 {
+		tail = t.Dim.Render(" (" + strings.Join(parts, " · ") + ")")
+	}
 	if animate {
 		star := mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 10)).Bold(true).
 			Render(statusStarFrames[frame%len(statusStarFrames)])
@@ -623,13 +795,14 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, fra
 }
 
 func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {
-	return renderComposerAnimated(input, cursor, t, width, modelRef, mode, hasAuth, running, focused, vimTag, meter, -1)
+	return renderComposerAnimated(input, cursor, t, width, modelRef, mode, hasAuth, running, focused, vimTag, meter, "", -1)
 }
 
 // renderComposerAnimated renders the composer; pulse in 0..1 makes the input
 // card's border breathe between the palette's Accent and Border colors while
-// a response is running (pulse < 0 renders the static border).
-func renderComposerAnimated(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string, pulse float64) string {
+// a response is running (pulse < 0 renders the static border). scroll, when
+// non-empty, is a compact "↑ scrolled n/m" indicator appended to the meter.
+func renderComposerAnimated(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter, scroll string, pulse float64) string {
 	if width < 24 {
 		width = 24
 	}
@@ -650,6 +823,12 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 	}
 
 	leftText := meter
+	if scroll != "" {
+		if leftText != "" {
+			leftText += "   "
+		}
+		leftText += scroll
+	}
 	minGap := 2
 	if leftText != "" {
 		leftW := ansi.StringWidth(leftText)
@@ -723,13 +902,15 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 	var cardLines []string
 	if input == "" {
 		placeholder := `Ask anything...  try "fix the failing tests"`
+		showCursor := true
 		if running {
-			placeholder = "Waiting for response… press Esc or Ctrl+C to interrupt"
+			placeholder = "Agent is working · type + Enter to queue · Esc to interrupt"
+			showCursor = false
 		}
 		avail := max(4, innerW-3) // "> " + "▏"
 		phClipped := ansi.Truncate(placeholder, avail, "…")
 		pad := max(0, avail-ansi.StringWidth(phClipped))
-		if t.NoColor {
+		if t.NoColor || !showCursor {
 			cardLines = append(cardLines, "> "+phClipped+strings.Repeat(" ", pad))
 		} else {
 			pSt := lipgloss.NewStyle().Foreground(promptColor).Bold(true)
@@ -768,17 +949,15 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 	}
 
 	coreHints := t.Dim.Render(" (") +
-		t.Secondary.Render("shift+tab") + t.Dim.Render(") · ") +
+		t.Secondary.Render("shift+tab") + t.Dim.Render(" · ") +
 		t.Secondary.Render("/help") + t.Dim.Render(" · ") +
-		t.Secondary.Render("/model") + t.Dim.Render(" · ") +
-		t.Secondary.Render("/session") + t.Dim.Render(" · ") +
 		t.Secondary.Render("ctrl+p")
-	scrollHint := t.Dim.Render(" · ") + t.Secondary.Render("pgup/wheel") + t.Dim.Render(" scroll")
 
-	footer := modeStyle.Render("▸▸ "+modeLabel) + vimBadge + coreHints
-	if lipgloss.Width(footer+scrollHint) <= width {
-		footer += scrollHint
+	modePrefix := "▸▸ "
+	if modeLabel == "bypass permissions on" {
+		modePrefix = "⚠ "
 	}
+	footer := modeStyle.Render(modePrefix+modeLabel) + vimBadge + coreHints
 	b.WriteString(ansi.Truncate(footer, width, "…"))
 	return b.String()
 }
