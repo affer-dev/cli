@@ -332,6 +332,11 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		if !a.runTurn(ctx, st, round) {
 			return
 		}
+		// Recovery retries the rejected round and has its own bounded budget.
+		// Keep that retry available even when rejection hit the final round.
+		if st.recoveryLevel > 0 || st.turnLimitStreak > 0 {
+			round--
+		}
 	}
 
 	// Max rounds exhausted.

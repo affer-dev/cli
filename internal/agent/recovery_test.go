@@ -136,6 +136,30 @@ func TestContextOverflowEscalatesThenStops(t *testing.T) {
 	}
 }
 
+func TestRecoveryRetriesAtFinalRound(t *testing.T) {
+	for _, message := range []string{"prompt is too long", "session_turn_limit_exceeded"} {
+		t.Run(message, func(t *testing.T) {
+			env, _ := newEnv(t)
+			env.ag.opts.MaxRounds = 1
+			env.fp.scripts = [][]schema.AiEvent{
+				{{Type: "error", Status: 400, Message: message}},
+				textScript("recovered"),
+			}
+			ch, err := env.ag.RunSession(context.Background(), "s1", "finish", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := drain(t, ch)
+			if done := findEvent(events, "complete"); done == nil || done.Reason != schema.CompleteDone {
+				t.Fatalf("recovery consumed the final round: %+v", events)
+			}
+			if env.fp.call != 2 {
+				t.Fatalf("provider calls=%d, want 2", env.fp.call)
+			}
+		})
+	}
+}
+
 func TestInterruptStopsUnresponsiveProviderStream(t *testing.T) {
 	env, _ := newEnv(t)
 	started := make(chan struct{})
