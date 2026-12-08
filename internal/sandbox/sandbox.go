@@ -101,9 +101,12 @@ type OS struct {
 	bwrapProbeErr error
 }
 
-// Default returns the standard host OS sandbox implementation.
+var defaultSandbox Sandbox = &OS{}
+
+// Default returns the shared host OS sandbox implementation so bwrap probing
+// is cached across calls instead of re-probed on every command.
 func Default() Sandbox {
-	return &OS{}
+	return defaultSandbox
 }
 
 // IsLandlockHelper reports whether argv requests the internal Landlock helper.
@@ -166,14 +169,15 @@ func (s *OS) lookPathFn() func(string) (string, error) {
 }
 
 func (s *OS) probeBwrapFn(ctx context.Context, bwrapPath string) error {
-	if s.ProbeBwrap != nil {
-		return s.ProbeBwrap(ctx, bwrapPath)
-	}
 	s.bwrapProbeMu.Lock()
 	defer s.bwrapProbeMu.Unlock()
 	if !s.bwrapProbed {
 		s.bwrapProbed = true
-		s.bwrapProbeErr = runBwrapProbe(ctx, bwrapPath)
+		if s.ProbeBwrap != nil {
+			s.bwrapProbeErr = s.ProbeBwrap(ctx, bwrapPath)
+		} else {
+			s.bwrapProbeErr = runBwrapProbe(ctx, bwrapPath)
+		}
 	}
 	return s.bwrapProbeErr
 }

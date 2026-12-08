@@ -122,8 +122,9 @@ func applyLandlockAndExec(cfg landlockConfig) error {
 	if err := addLandlockRule(rulesetFD, "/", llFSReadRights); err != nil {
 		return fmt.Errorf("landlock read rule on /: %w", err)
 	}
-	// Permit shell redirections to /dev/null even in read-only mode.
-	_ = addLandlockRule(rulesetFD, "/dev/null", uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE|unix.LANDLOCK_ACCESS_FS_WRITE_FILE))
+	// Permit shell redirections to /dev/null even in read-only mode (write-only;
+	// read access is already inherited from "/", and truncate is not requested).
+	_ = addLandlockRule(rulesetFD, "/dev/null", landlockDevNullRights())
 
 	if cfg.Mode == ModeWorkspaceWrite {
 		writable := make([]string, 0, 2+len(cfg.ExtraWritable))
@@ -201,4 +202,10 @@ func addLandlockRule(rulesetFD int, path string, allowed uint64) error {
 		return errno
 	}
 	return nil
+}
+
+// landlockDevNullRights returns the Landlock access mask permitted on /dev/null:
+// write-only access (LANDLOCK_ACCESS_FS_WRITE_FILE), without truncate.
+func landlockDevNullRights() uint64 {
+	return uint64(unix.LANDLOCK_ACCESS_FS_WRITE_FILE)
 }

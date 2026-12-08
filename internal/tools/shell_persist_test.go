@@ -1,6 +1,9 @@
 package tools
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,5 +99,100 @@ func TestPersistentShellMultilineAndSubstitution(t *testing.T) {
 		if !strings.Contains(res.Output, want) {
 			t.Fatalf("missing %q in %q", want, res.Output)
 		}
+	}
+}
+
+func TestBashAndPersistentShellScrubCredentials(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-leak-test")
+	t.Setenv("GITHUB_TOKEN", "ghp-leak-test")
+	t.Setenv("AFFER_SAFE_TEST_VAR", "visible-ok")
+
+	// One-shot bash path (no SessionID).
+	oneShotCtx, _ := newTestCtx(t)
+	res := run(t, oneShotCtx, "bash", `{"command":"echo K=$OPENAI_API_KEY T=$GITHUB_TOKEN S=$AFFER_SAFE_TEST_VAR"}`)
+	if res.IsErr {
+		t.Fatalf("one-shot bash failed: %s", res.Output)
+	}
+	if strings.Contains(res.Output, "sk-leak-test") || strings.Contains(res.Output, "ghp-leak-test") {
+		t.Fatalf("one-shot bash leaked credentials: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "S=visible-ok") {
+		t.Fatalf("one-shot bash dropped safe env var: %q", res.Output)
+	}
+
+	// Persistent shell path.
+	pctx, _ := persistentCtx(t)
+	res = run(t, pctx, "bash", `{"command":"echo K=$OPENAI_API_KEY T=$GITHUB_TOKEN S=$AFFER_SAFE_TEST_VAR"}`)
+	if res.IsErr {
+		t.Fatalf("persistent bash failed: %s", res.Output)
+	}
+	if strings.Contains(res.Output, "sk-leak-test") || strings.Contains(res.Output, "ghp-leak-test") {
+		t.Fatalf("persistent shell leaked credentials: %q", res.Output)
+	}
+	if !strings.Contains(res.Output, "S=visible-ok") {
+		t.Fatalf("persistent shell dropped safe env var: %q", res.Output)
+	}
+}
+
+func TestPersistentShellSetEDoesNotLeakAndDirSurvivesRespawn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, dir := persistentCtx(t)
+	sub := filepath.Join(dir, "deep", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Move into deep/sub and enable set -e.
+	res := run(t, ctx, "bash", `{"command":"cd deep/sub && set -e && echo moved"}`)
+	if res.IsErr || !strings.Contains(res.Output, "moved") {
+		t.Fatalf("cd + set -e failed: %q", res.Output)
+	}
+
+	// 2. A subsequent failing command must NOT kill the shell due to leaked set -e.
+	res = run(t, ctx, "bash", `{"command":"false; echo survived-after-false"}`)
+	if res.IsErr || !strings.Contains(res.Output, "survived-after-false") {
+		t.Fatalf("set -e leaked into subsequent command: %+v", res)
+	}
+
+	// 3. Force a timeout respawn and verify the respawned shell keeps deep/sub.
+	res = run(t, ctx, "bash", `{"command":"sleep 30","timeout":500}`)
+	if !strings.Contains(res.Output, "persistent shell was restarted") {
+		t.Fatalf("expected restart after timeout: %q", res.Output)
+	}
+	res = run(t, ctx, "bash", `{"command":"pwd"}`)
+	if res.IsErr || !strings.Contains(filepath.ToSlash(res.Output), "deep/sub") {
+		t.Fatalf("respawned persistent shell reverted cwd: %q", res.Output)
+	}
+}
+
+func TestPersistentShellCloseKillsBusyShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, _ := persistentCtx(t)
+	// Warm up the shell so it exists in ctx.Shells.persist.
+	if res := run(t, ctx, "bash", `{"command":"echo ready"}`); res.IsErr {
+		t.Fatalf("warmup failed: %q", res.Output)
+	}
+
+	done := make(chan Result, 1)
+	go func() {
+		done <- NewRegistry().Run(ctx, "bash", `{"command":"sleep 30","timeout":30000}`)
+	}()
+
+	// Give the busy command a moment to start sleeping, then Close().
+	time.Sleep(150 * time.Millisecond)
+	start := time.Now()
+	ctx.Shells.Close()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("Close took too long to terminate busy shell: %v", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close skipped busy persistent shell and leaked sleep 30")
 	}
 }

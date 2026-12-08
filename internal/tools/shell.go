@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/affer-dev/affer/internal/procenv"
 	"github.com/affer-dev/affer/internal/sandbox"
 )
 
@@ -30,7 +31,7 @@ const (
 type ShellEntry struct {
 	ID        string
 	cmd       *exec.Cmd
-	pg        *procGroup
+	pg        *procenv.ProcessGroup
 	buf       *ringBuf
 	finish    func() // stops the output copier; call when the entry is dropped
 	running   bool
@@ -196,7 +197,7 @@ func shellFor(ctx *Context) string {
 	if ctx != nil && ctx.ShellPath != "" {
 		return ctx.ShellPath
 	}
-	return findBash()
+	return procenv.FindBash()
 }
 
 type preparedShellCmd struct {
@@ -207,51 +208,33 @@ type preparedShellCmd struct {
 }
 
 func shellCommand(ctx *Context, command string) (*preparedShellCmd, error) {
-	args := []string{"-c", command}
-	if ctx != nil && len(ctx.ShellArgs) > 0 {
-		args = append(append([]string(nil), ctx.ShellArgs...), args...)
+	spec := procenv.Spec{
+		ShellPath: shellFor(ctx),
+		Command:   command,
 	}
-	bin := shellFor(ctx)
-	if ctx == nil || strings.TrimSpace(ctx.SandboxMode) == "" {
-		return &preparedShellCmd{cmd: exec.Command(bin, args...), cleanup: func() {}, backend: "none"}, nil
+	if ctx != nil {
+		spec.ShellArgs = ctx.ShellArgs
+		spec.Sandbox = ctx.Sandbox
+		spec.SandboxMode = ctx.SandboxMode
+		spec.SandboxAllowNet = ctx.SandboxAllowNet
+		spec.SandboxRoot = ctx.Root
+		spec.SandboxExtraDirs = ctx.sandboxWritableDirs()
 	}
-	mode, err := sandbox.ParseMode(ctx.SandboxMode)
+	prep, err := procenv.DefaultRunner().Prepare(ctx.GoContext(), spec)
 	if err != nil {
-		ctx.emitSandboxEvent("error", "sandbox", err.Error())
+		if ctx != nil && strings.TrimSpace(ctx.SandboxMode) != "" {
+			ctx.emitSandboxEvent("error", "sandbox", err.Error())
+		}
 		return nil, err
 	}
-	sb := ctx.Sandbox
-	if sb == nil {
-		sb = sandbox.Default()
-	}
-	execSpec, cleanup, err := sb.Prepare(ctx.GoContext(), sandbox.Spec{
-		WorkspaceRoot: ctx.Root,
-		Mode:          mode,
-		AllowNetwork:  ctx.SandboxAllowNet,
-		ExtraWritable: ctx.sandboxWritableDirs(),
-		Command:       bin,
-		Args:          args,
-	})
-	if cleanup == nil {
-		cleanup = func() {}
-	}
-	if err != nil {
-		cleanup()
-		ctx.emitSandboxEvent("error", "sandbox", err.Error())
-		return nil, err
-	}
-	if execSpec.Warning != "" {
-		ctx.warnSandboxOnce(execSpec.Warning)
-	}
-	cmd := exec.Command(execSpec.Program, execSpec.Args...)
-	if len(execSpec.Env) > 0 {
-		cmd.Env = mergeProcessEnv(os.Environ(), execSpec.Env)
+	if prep.Warning != "" && ctx != nil {
+		ctx.warnSandboxOnce(prep.Warning)
 	}
 	return &preparedShellCmd{
-		cmd:     cmd,
-		cleanup: cleanup,
-		backend: execSpec.Backend,
-		mode:    mode,
+		cmd:     prep.Cmd,
+		cleanup: prep.Cleanup,
+		backend: prep.Backend,
+		mode:    prep.Mode,
 	}, nil
 }
 
@@ -288,26 +271,6 @@ func (ctx *Context) warnSandboxOnce(msg string) {
 			fmt.Fprintln(errOut, msg)
 		}
 	})
-}
-
-func mergeProcessEnv(base, overrides []string) []string {
-	idx := make(map[string]int, len(base))
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
-		idx[k] = len(out)
-		out = append(out, kv)
-	}
-	for _, kv := range overrides {
-		k, _, _ := strings.Cut(kv, "=")
-		if pos, ok := idx[k]; ok {
-			out[pos] = kv
-		} else {
-			idx[k] = len(out)
-			out = append(out, kv)
-		}
-	}
-	return out
 }
 
 func looksLikeSandboxDenial(output string) bool {
@@ -421,15 +384,15 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	defer prep.cleanup()
 	cmd := prep.cmd
 	cmd.Dir = ctx.currentDir()
-	cmd.SysProcAttr = procAttrGroup()
+	procenv.PrepareTree(cmd)
 	var out captureBuffer
 	finish, err := startWithPipe(cmd, &out)
 	if err != nil {
 		return Result{IsErr: true, Output: err.Error()}
 	}
 	defer finish()
-	pg := assignProcessGroup(cmd)
-	defer pg.release()
+	pg := procenv.AssignProcessGroup(cmd)
+	defer pg.Release()
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -459,7 +422,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		}
 	case <-timer.C:
 		timedOut = true
-		pg.kill(cmd)
+		pg.Kill(cmd)
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -467,7 +430,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		status = fmt.Sprintf("[timed out after %s; process group killed]", timeout)
 	case <-ctx.GoContext().Done():
 		canceled = true
-		pg.kill(cmd)
+		pg.Kill(cmd)
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -497,7 +460,7 @@ func runBackground(ctx *Context, command string) Result {
 	ctx.Shells.seq++
 	id := fmt.Sprintf("shell_%d", ctx.Shells.seq)
 	cmd.Dir = ctx.currentDir()
-	cmd.SysProcAttr = procAttrGroup()
+	procenv.PrepareTree(cmd)
 	entry := &ShellEntry{ID: id, cmd: cmd, buf: &ringBuf{}, running: true, StartedAt: time.Now()}
 	finish, err := startWithPipe(cmd, entry.buf)
 	if err != nil {
@@ -506,12 +469,12 @@ func runBackground(ctx *Context, command string) Result {
 		return Result{IsErr: true, Output: err.Error()}
 	}
 	entry.finish = finish
-	entry.pg = assignProcessGroup(cmd)
+	entry.pg = procenv.AssignProcessGroup(cmd)
 	ctx.Shells.shells[id] = entry
 	ctx.Shells.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
-		entry.pg.release()
+		entry.pg.Release()
 		ctx.Shells.mu.Lock()
 		entry.running = false
 		entry.Exited = true
@@ -590,7 +553,7 @@ func registerKillShell(r *Registry) {
 		if !ok {
 			return Result{IsErr: true, Output: "unknown shell " + id}
 		}
-		e.pg.kill(e.cmd)
+		e.pg.Kill(e.cmd)
 		if e.finish != nil {
 			e.finish()
 		}

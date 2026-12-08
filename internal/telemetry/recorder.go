@@ -403,16 +403,21 @@ func (r *Recorder) Flush(ctx context.Context) error {
 	client := r.client
 	r.mu.Unlock()
 
-	if err := sendBatch(ctx, client, endpoint, cliVer, batch); err != nil {
-		// Restore events up to queue cap on transient delivery failure.
-		r.mu.Lock()
-		merged := append(batch, r.queue...)
-		if len(merged) > maxRemoteQueue {
-			merged = merged[len(merged)-maxRemoteQueue:]
+	const maxRemoteBatch = 100
+	for i := 0; i < len(batch); i += maxRemoteBatch {
+		end := min(len(batch), i+maxRemoteBatch)
+		if err := sendBatch(ctx, client, endpoint, cliVer, batch[i:end]); err != nil {
+			// Restore only the unsent tail up to queue cap on transient delivery failure.
+			remaining := batch[i:]
+			r.mu.Lock()
+			merged := append(remaining, r.queue...)
+			if len(merged) > maxRemoteQueue {
+				merged = merged[len(merged)-maxRemoteQueue:]
+			}
+			r.queue = merged
+			r.mu.Unlock()
+			return err
 		}
-		r.queue = merged
-		r.mu.Unlock()
-		return err
 	}
 	return nil
 }

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/procenv"
 )
 
 // persistentShellIdle is how long a persistent shell may sit unused before it
@@ -35,7 +37,7 @@ type persistentShell struct {
 	sem      chan struct{} // capacity 1: serializes commands on this shell
 	mu       sync.Mutex    // guards the fields below
 	cmd      *exec.Cmd
-	pg       *procGroup
+	pg       *procenv.ProcessGroup
 	stdin    io.WriteCloser
 	reader   *bufio.Reader
 	pr       *os.File
@@ -61,12 +63,22 @@ func (s *persistentShell) spawn(dir string) error {
 		_ = inW.Close()
 		return err
 	}
-	cmd := exec.Command(s.bin, s.args...)
-	cmd.Dir = dir
+	prep, err := procenv.DefaultRunner().Prepare(context.Background(), procenv.Spec{
+		ShellPath: s.bin,
+		ShellArgs: s.args,
+		Dir:       dir,
+	})
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		return err
+	}
+	cmd := prep.Cmd
 	cmd.Stdin = inR
 	cmd.Stdout = outW
 	cmd.Stderr = outW
-	cmd.SysProcAttr = procAttrGroup()
 	if err := cmd.Start(); err != nil {
 		_ = inR.Close()
 		_ = inW.Close()
@@ -80,7 +92,7 @@ func (s *persistentShell) spawn(dir string) error {
 	s.stdin = inW
 	s.pr = outR
 	s.reader = bufio.NewReaderSize(outR, 64*1024)
-	s.pg = assignProcessGroup(cmd)
+	s.pg = procenv.AssignProcessGroup(cmd)
 	s.dir = dir
 	s.dead = false
 	wd := make(chan struct{})
@@ -101,8 +113,8 @@ func (s *persistentShell) spawn(dir string) error {
 // handles so the next run respawns fresh. Caller must hold s.mu.
 func (s *persistentShell) killLocked() {
 	if s.pg != nil && s.cmd != nil {
-		s.pg.kill(s.cmd)
-		s.pg.release()
+		s.pg.Kill(s.cmd)
+		s.pg.Release()
 	}
 	if s.stdin != nil {
 		_ = s.stdin.Close()
@@ -152,7 +164,7 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
-		return persistentRunResult{}, false
+		return persistentRunResult{killed: true, err: ctx.Err()}, true
 	}
 
 	s.mu.Lock()
@@ -167,7 +179,7 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 	s.nonce++
 	nonce := fmt.Sprintf("%d-%d", time.Now().UnixNano(), s.nonce)
 	marker := "<<<AFFER_DONE_" + nonce + ":"
-	payload := "{\n" + command + "\n} < /dev/null\n__affer_ec=$?\n" +
+	payload := "{\n" + command + "\n} < /dev/null\n__affer_ec=$?\nset +e\n" +
 		"printf '\\n" + marker + "%d>>>\\n' \"$__affer_ec\"\n" +
 		"(pwd -W 2>/dev/null || pwd -P) 2>/dev/null\n"
 	if _, err := io.WriteString(stdin, payload); err != nil {
@@ -201,6 +213,9 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 	case r := <-resCh:
 		s.mu.Lock()
 		s.lastAt = time.Now()
+		if r.pwd != "" {
+			s.dir = normalizeMSYSDrive(r.pwd)
+		}
 		s.mu.Unlock()
 		return persistentRunResult{
 			output: decodeConsoleOutput(out.String()),
@@ -359,7 +374,8 @@ func (t *ShellTable) reapIdlePersistent() {
 	}
 }
 
-// Close kills every persistent shell. Safe to call multiple times.
+// Close deterministically terminates every persistent shell, including shells
+// currently busy running a command. Safe to call multiple times.
 func (t *ShellTable) Close() {
 	t.mu.Lock()
 	shells := make([]*persistentShell, 0, len(t.persist))
@@ -368,17 +384,11 @@ func (t *ShellTable) Close() {
 	}
 	t.mu.Unlock()
 	for _, s := range shells {
-		select {
-		case s.sem <- struct{}{}:
-		default:
-			continue // busy running a command; its stdin EOF will end it
-		}
 		s.mu.Lock()
 		if s.cmd != nil {
 			s.killLocked()
 		}
 		s.mu.Unlock()
-		<-s.sem
 	}
 }
 
