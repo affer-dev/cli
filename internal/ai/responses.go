@@ -24,57 +24,15 @@ func newResponsesProvider(cfg ProviderConfig) *responsesProvider {
 }
 
 func (p *responsesProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price, priced := p.cfg.Models[req.Model]
-	if !priced {
-		price.PricingUnknown = true
-	}
-	maxTokens, precheckErr := p.precheck(req, price)
-	ch := make(chan schema.AiEvent, maxStreamEventSize)
-	if precheckErr != nil {
-		ch <- *precheckErr
-		close(ch)
-		return ch, nil
-	}
-	msgs := normalizeMessages(req.Messages)
-	go func() {
-		defer close(ch)
-		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
-			body, err := p.buildBody(req, msgs, maxTokens)
-			if err != nil {
-				emitError(ctx, ch, 0, "ai: responses: build request: "+err.Error())
-				return
-			}
-			endpoint := strings.TrimRight(p.cfg.BaseURL, "/") + "/responses"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
-			if err != nil {
-				emitError(ctx, ch, 0, "ai: responses: "+err.Error())
-				return
-			}
-			if resp.StatusCode != http.StatusOK {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				status := resp.StatusCode
-				if (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity || status == http.StatusRequestEntityTooLarge) && isOverflowBody(text) {
-					reported, _ := parseOverflowTokens(text)
-					if adapt < maxOverflowAdapt {
-						if next, ok := p.adaptMaxTokens(maxTokens, reported, price); ok {
-							maxTokens = next
-							continue
-						}
-					}
-					// The agent recovers context on 413 after output-budget
-					// adaptation has failed to make the request fit.
-					status = http.StatusRequestEntityTooLarge
-				}
-				emitError(ctx, ch, status, "ai: responses: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			p.streamResponses(ctx, resp.Body, price, req.OnStatus, ch)
-			resp.Body.Close()
-			return
-		}
-	}()
-	return ch, nil
+	return p.runChat(ctx, req, chatTransport{
+		Name:     "responses",
+		Endpoint: strings.TrimRight(p.cfg.BaseURL, "/") + "/responses",
+		Headers:  p.headers(),
+		BuildBody: func(msgs []schema.Message, maxTokens int) ([]byte, error) {
+			return p.buildBody(req, msgs, maxTokens)
+		},
+		NewDecoder: newResponsesStream,
+	})
 }
 
 const responsesReplayKey = "openai_responses"

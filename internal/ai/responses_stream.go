@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -63,15 +62,26 @@ type responsesStream struct {
 	terminal bool
 }
 
-func (p *responsesProvider) streamResponses(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
-	st := &responsesStream{ctx: ctx, ch: ch, price: price,
-		items: map[int]json.RawMessage{}, calls: map[int]*responsesItem{}, byID: map[string]int{}, text: map[string]string{}}
-	err := readSSEStream(ctx, body, onStatus, st.handle)
-	if err != nil {
-		emitError(ctx, ch, 0, "ai: responses: "+err.Error())
-	} else if !st.terminal {
+func newResponsesStream(ctx context.Context, price schema.ModelPrice, ch chan schema.AiEvent) streamDecoder {
+	return &responsesStream{
+		ctx:   ctx,
+		ch:    ch,
+		price: price,
+		items: map[int]json.RawMessage{},
+		calls: map[int]*responsesItem{},
+		byID:  map[string]int{},
+		text:  map[string]string{},
+	}
+}
+
+func (st *responsesStream) HandlePayload(payload string) bool {
+	return st.handle(payload)
+}
+
+func (st *responsesStream) Finish() {
+	if !st.terminal {
 		// Never execute accumulated tool calls after a disconnected stream.
-		emitEnd(ctx, ch, schema.StopTruncated)
+		emitEnd(st.ctx, st.ch, schema.StopTruncated)
 	}
 }
 

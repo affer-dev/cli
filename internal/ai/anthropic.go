@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -28,77 +27,28 @@ func newAnthropicProvider(cfg ProviderConfig) *anthropicProvider {
 
 // Chat streams one anthropic /v1/messages completion.
 func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price, priced := p.cfg.Models[req.Model]
-	if !priced {
-		price.PricingUnknown = true
-	}
-
-	maxTok, errEv := p.precheck(req, price)
-	ch := make(chan schema.AiEvent, maxStreamEventSize)
-	if errEv != nil {
-		ch <- *errEv
-		close(ch)
-		return ch, nil
-	}
-
-	msgs := normalizeMessages(req.Messages)
-
-	go func() {
-		defer close(ch)
-		max := maxTok
-		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
-			body, err := p.buildBody(req, msgs, max, req.ThinkingBudget > 0 || req.ReasoningEffort != "")
-			if err != nil {
-				emitError(ctx, ch, http.StatusInternalServerError, "ai: anthropic: build request: "+err.Error())
-				return
-			}
-			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/v1/messages"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
-			if err != nil {
-				emitError(ctx, ch, 0, "ai: anthropic: "+err.Error())
-				return
-			}
-			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				if adapt < maxOverflowAdapt && isOverflowBody(text) {
-					reported, _ := parseOverflowTokens(text)
-					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
-						max = nextMax
-						continue
-					}
-				}
-				emitError(ctx, ch, resp.StatusCode, "ai: anthropic: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			if resp.StatusCode != http.StatusOK {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				emitError(ctx, ch, resp.StatusCode, "ai: anthropic: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
-			resp.Body.Close()
-			return
-		}
-		emitError(ctx, ch, http.StatusBadRequest, "ai: anthropic: context overflow retries exhausted")
-	}()
-	return ch, nil
+	return p.runChat(ctx, req, chatTransport{
+		Name:     "anthropic",
+		Endpoint: strings.TrimSuffix(p.cfg.BaseURL, "/") + "/v1/messages",
+		Headers:  p.headers(),
+		BuildBody: func(msgs []schema.Message, maxTokens int) ([]byte, error) {
+			return p.buildBody(req, msgs, maxTokens, req.ThinkingBudget > 0 || req.ReasoningEffort != "")
+		},
+		NewDecoder: func(ctx context.Context, price schema.ModelPrice, ch chan schema.AiEvent) streamDecoder {
+			return &anthropicStream{price: price, ctx: ctx, ch: ch, blocks: map[int]*anthropicToolAcc{}}
+		},
+	})
 }
 
 func (p *anthropicProvider) headers() map[string]string {
-	h := map[string]string{
+	defaults := map[string]string{
 		"anthropic-version": anthropicVersionHeader,
 		"anthropic-beta":    anthropicBetaCaching,
-		"accept":            "text/event-stream",
 	}
 	if p.cfg.APIKey != "" {
-		h["x-api-key"] = p.cfg.APIKey
+		defaults["x-api-key"] = p.cfg.APIKey
 	}
-	for k, v := range p.cfg.Headers {
-		h[k] = v
-	}
-	return h
+	return p.mergeHeaders(defaults)
 }
 
 type anthropicToolAcc struct {
@@ -116,28 +66,19 @@ type anthropicStream struct {
 	usage   schema.Usage
 	stop    schema.StopReason
 	stopSet bool
+	aborted bool
 }
 
-func (p *anthropicProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
-	st := &anthropicStream{
-		price:  price,
-		ctx:    ctx,
-		ch:     ch,
-		blocks: map[int]*anthropicToolAcc{},
+func (st *anthropicStream) HandlePayload(payload string) bool {
+	if !st.handle(payload) {
+		st.aborted = true
+		return false
 	}
-	aborted := false
-	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
-		if !st.handle(payload) {
-			aborted = true
-			return false
-		}
-		return true
-	})
-	if err != nil {
-		emitError(ctx, ch, 0, "ai: anthropic: "+err.Error())
-		return
-	}
-	if aborted {
+	return true
+}
+
+func (st *anthropicStream) Finish() {
+	if st.aborted {
 		return
 	}
 	// Finalize any unterminated tool blocks in index order.
@@ -147,10 +88,10 @@ func (p *anthropicProvider) stream(ctx context.Context, body io.ReadCloser, pric
 		}
 	}
 	if !st.stopSet {
-		emitEnd(ctx, ch, schema.StopTruncated)
+		emitEnd(st.ctx, st.ch, schema.StopTruncated)
 		return
 	}
-	emitEnd(ctx, ch, st.stop)
+	emitEnd(st.ctx, st.ch, st.stop)
 }
 
 func strFromAny(v any) string {

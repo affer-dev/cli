@@ -23,80 +23,31 @@ func newOpenAIProvider(cfg ProviderConfig) *openaiProvider {
 
 // Chat streams one openai-compatible /chat/completions completion.
 func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price, priced := p.cfg.Models[req.Model]
-	if !priced {
-		price.PricingUnknown = true
-	}
-
-	maxTok, errEv := p.precheck(req, price)
-	ch := make(chan schema.AiEvent, maxStreamEventSize)
-	if errEv != nil {
-		ch <- *errEv
-		close(ch)
-		return ch, nil
-	}
-
-	msgs := normalizeMessages(req.Messages)
-
-	go func() {
-		defer close(ch)
-		max := maxTok
-		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
-			body, err := p.buildBody(req, msgs, max)
-			if err != nil {
-				emitError(ctx, ch, http.StatusInternalServerError, "ai: openai: build request: "+err.Error())
-				return
+	return p.runChat(ctx, req, chatTransport{
+		Name:     "openai",
+		Endpoint: strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions",
+		Headers:  p.headers(),
+		BuildBody: func(msgs []schema.Message, maxTokens int) ([]byte, error) {
+			return p.buildBody(req, msgs, maxTokens)
+		},
+		NewDecoder: func(ctx context.Context, price schema.ModelPrice, ch chan schema.AiEvent) streamDecoder {
+			return &openaiStream{
+				price:   price,
+				ctx:     ctx,
+				ch:      ch,
+				byID:    map[string]*openaiToolAcc{},
+				byIndex: map[int]*openaiToolAcc{},
 			}
-			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
-			if err != nil {
-				emitError(ctx, ch, 0, "ai: openai: "+err.Error())
-				return
-			}
-			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				if isOverflowBody(text) {
-					reported, _ := parseOverflowTokens(text)
-					if adapt < maxOverflowAdapt {
-						if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
-							max = nextMax
-							continue
-						}
-					}
-					// The prompt itself no longer fits, so shrinking the
-					// output budget cannot help. Report the same status the
-					// other adapters use so the agent compacts and retries.
-					emitError(ctx, ch, http.StatusRequestEntityTooLarge, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
-					return
-				}
-				emitError(ctx, ch, resp.StatusCode, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			if resp.StatusCode != http.StatusOK {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				emitError(ctx, ch, resp.StatusCode, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
-			resp.Body.Close()
-			return
-		}
-		emitError(ctx, ch, http.StatusBadRequest, "ai: openai: context overflow retries exhausted")
-	}()
-	return ch, nil
+		},
+	})
 }
 
 func (p *openaiProvider) headers() map[string]string {
-	h := map[string]string{"accept": "text/event-stream"}
+	var defaults map[string]string
 	if p.cfg.APIKey != "" {
-		h["Authorization"] = "Bearer " + p.cfg.APIKey
+		defaults = map[string]string{"Authorization": "Bearer " + p.cfg.APIKey}
 	}
-	for k, v := range p.cfg.Headers {
-		h[k] = v
-	}
-	return h
+	return p.mergeHeaders(defaults)
 }
 
 // openaiToolAcc accumulates one streamed tool_call. Chunks are stitched
@@ -117,40 +68,28 @@ type openaiStream struct {
 	usage   schema.Usage
 	stop    schema.StopReason
 	stopSet bool
+	aborted bool
 }
 
-func (p *openaiProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
-	st := &openaiStream{
-		price: price, ctx: ctx, ch: ch,
-		byID:    map[string]*openaiToolAcc{},
-		byIndex: map[int]*openaiToolAcc{},
-	}
-	aborted := false
-	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			return true
-		}
-		if payload == "[DONE]" {
-			return false
-		}
-		if !st.handle(payload) {
-			aborted = true
-			return false
-		}
+func (st *openaiStream) HandlePayload(payload string) bool {
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
 		return true
-	})
-	if err != nil {
-		emitError(ctx, ch, 0, "ai: openai: "+err.Error())
-		return
 	}
-	if aborted {
-		return
+	if payload == "[DONE]" {
+		return false
 	}
-	st.finish()
+	if !st.handle(payload) {
+		st.aborted = true
+		return false
+	}
+	return true
 }
 
-func (st *openaiStream) finish() {
+func (st *openaiStream) Finish() {
+	if st.aborted {
+		return
+	}
 	for _, acc := range st.order {
 		raw := strings.TrimSpace(acc.args)
 		if raw == "" {

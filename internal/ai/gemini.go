@@ -24,229 +24,191 @@ func newGeminiProvider(cfg ProviderConfig) *geminiProvider {
 
 // Chat streams one gemini :streamGenerateContent completion.
 func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price, priced := p.cfg.Models[req.Model]
-	if !priced {
-		price.PricingUnknown = true
-	}
-
-	maxTok, errEv := p.precheck(req, price)
-	ch := make(chan schema.AiEvent, maxStreamEventSize)
-	if errEv != nil {
-		ch <- *errEv
-		close(ch)
-		return ch, nil
-	}
-
-	msgs := normalizeMessages(req.Messages)
-
-	go func() {
-		defer close(ch)
-		max := maxTok
-		useThinking := req.ThinkingBudget > 0 || req.ReasoningEffort != ""
-		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
-			body, err := p.buildBody(req, msgs, max, useThinking)
-			if err != nil {
-				emitError(ctx, ch, http.StatusInternalServerError, "ai: gemini: build request: "+err.Error())
-				return
-			}
-			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + req.Model + ":streamGenerateContent?alt=sse"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
-			if err != nil {
-				emitError(ctx, ch, 0, "ai: gemini: "+err.Error())
-				return
-			}
-			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				// Legacy budget-only callers retain the compatibility retry. An
-				// explicit effort must never be silently discarded on an API error.
-				if useThinking && req.ReasoningEffort == "" && strings.Contains(strings.ToLower(text), "thinking") {
-					if req.OnStatus != nil {
-						req.OnStatus("Gemini rejected the thinking budget; retrying with provider defaults")
-					}
-					useThinking = false
-					adapt--
-					continue
+	useThinking := req.ThinkingBudget > 0 || req.ReasoningEffort != ""
+	return p.runChat(ctx, req, chatTransport{
+		Name:     "gemini",
+		Endpoint: strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + req.Model + ":streamGenerateContent?alt=sse",
+		Headers:  p.headers(),
+		BuildBody: func(msgs []schema.Message, maxTokens int) ([]byte, error) {
+			return p.buildBody(req, msgs, maxTokens, useThinking)
+		},
+		OnHTTPError: func(status int, text string) bool {
+			// Legacy budget-only callers retain the compatibility retry. An
+			// explicit effort must never be silently discarded on an API error.
+			if (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) &&
+				useThinking && req.ReasoningEffort == "" &&
+				strings.Contains(strings.ToLower(text), "thinking") {
+				if req.OnStatus != nil {
+					req.OnStatus("Gemini rejected the thinking budget; retrying with provider defaults")
 				}
-				if adapt < maxOverflowAdapt && isOverflowBody(text) {
-					reported, _ := parseOverflowTokens(text)
-					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
-						max = nextMax
-						continue
-					}
-				}
-				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
-				return
+				useThinking = false
+				return true
 			}
-			if resp.StatusCode != http.StatusOK {
-				text := readJSONBody(resp.Body)
-				resp.Body.Close()
-				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
-				return
-			}
-			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
-			resp.Body.Close()
-			return
-		}
-		emitError(ctx, ch, http.StatusBadRequest, "ai: gemini: context overflow retries exhausted")
-	}()
-	return ch, nil
+			return false
+		},
+		NewDecoder: func(ctx context.Context, price schema.ModelPrice, ch chan schema.AiEvent) streamDecoder {
+			return &geminiStream{ctx: ctx, ch: ch, price: price}
+		},
+	})
 }
 
 func (p *geminiProvider) headers() map[string]string {
-	h := map[string]string{"accept": "text/event-stream"}
+	var defaults map[string]string
 	if p.cfg.APIKey != "" {
-		h["x-goog-api-key"] = p.cfg.APIKey
+		defaults = map[string]string{"x-goog-api-key": p.cfg.APIKey}
 	}
-	for k, v := range p.cfg.Headers {
-		h[k] = v
-	}
-	return h
+	return p.mergeHeaders(defaults)
 }
 
 func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
-	var stop schema.StopReason
-	stopSet := false
-	usage := schema.Usage{}
-	aborted := false
-	var calls []schema.AiEvent
+	runSSEStream(ctx, body, "gemini", onStatus, ch, &geminiStream{ctx: ctx, ch: ch, price: price})
+}
 
-	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
-		var ev struct {
-			Error *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-				Status  string `json:"status"`
-			} `json:"error"`
-			PromptFeedback *struct {
-				BlockReason string `json:"blockReason"`
-			} `json:"promptFeedback"`
-			Candidates []struct {
-				Content struct {
-					Parts []map[string]any `json:"parts"`
-				} `json:"content"`
-				FinishReason *string `json:"finishReason"`
-			} `json:"candidates"`
-			UsageMetadata *struct {
-				PromptTokenCount        int `json:"promptTokenCount"`
-				CandidatesTokenCount    int `json:"candidatesTokenCount"`
-				ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
-				CachedContentTokenCount int `json:"cachedContentTokenCount"`
-			} `json:"usageMetadata"`
+type geminiStream struct {
+	ctx     context.Context
+	ch      chan schema.AiEvent
+	price   schema.ModelPrice
+	usage   schema.Usage
+	stop    schema.StopReason
+	stopSet bool
+	aborted bool
+	calls   []schema.AiEvent
+}
+
+func (st *geminiStream) HandlePayload(payload string) bool {
+	var ev struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+			Status  string `json:"status"`
+		} `json:"error"`
+		PromptFeedback *struct {
+			BlockReason string `json:"blockReason"`
+		} `json:"promptFeedback"`
+		Candidates []struct {
+			Content struct {
+				Parts []map[string]any `json:"parts"`
+			} `json:"content"`
+			FinishReason *string `json:"finishReason"`
+		} `json:"candidates"`
+		UsageMetadata *struct {
+			PromptTokenCount        int `json:"promptTokenCount"`
+			CandidatesTokenCount    int `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+			CachedContentTokenCount int `json:"cachedContentTokenCount"`
+		} `json:"usageMetadata"`
+	}
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		return true
+	}
+	if ev.Error != nil && (ev.Error.Message != "" || ev.Error.Code != 0) {
+		status := ev.Error.Code
+		if status == 0 {
+			status = http.StatusInternalServerError
 		}
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return true
+		msg := ev.Error.Message
+		if msg == "" {
+			msg = ev.Error.Status
 		}
-		if ev.Error != nil && (ev.Error.Message != "" || ev.Error.Code != 0) {
-			status := ev.Error.Code
-			if status == 0 {
-				status = http.StatusInternalServerError
+		emitError(st.ctx, st.ch, status, "ai: gemini: "+msg)
+		st.aborted = true
+		return false
+	}
+	if ev.PromptFeedback != nil && ev.PromptFeedback.BlockReason != "" && len(ev.Candidates) == 0 {
+		emitError(st.ctx, st.ch, http.StatusBadRequest, "ai: gemini: prompt blocked: "+ev.PromptFeedback.BlockReason)
+		st.aborted = true
+		return false
+	}
+	if ev.UsageMetadata != nil {
+		u := ev.UsageMetadata
+		in := u.PromptTokenCount - u.CachedContentTokenCount
+		if in < 0 {
+			in = 0
+		}
+		st.usage.Input = in
+		st.usage.CacheRead = u.CachedContentTokenCount
+		if u.CandidatesTokenCount > 0 || u.ThoughtsTokenCount > 0 {
+			st.usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
+		}
+		st.usage.Cost = st.usage.ComputeCost(st.price)
+		st.usage.PricingUnknown = st.price.PricingUnknown
+		currentUsage := st.usage
+		sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "usage", Usage: &currentUsage})
+	}
+	for _, c := range ev.Candidates {
+		if c.FinishReason != nil && *c.FinishReason != "" {
+			switch *c.FinishReason {
+			case "CONTINUATION":
+				emitError(st.ctx, st.ch, http.StatusNotImplemented, "ai: gemini: response requires unsupported long-decode continuation; increase the thinking efficiency or use a shorter request")
+				st.aborted = true
+				return false
+			case "STOP":
+				st.stop, st.stopSet = schema.StopEndTurn, true
+			case "MAX_TOKENS":
+				st.stop, st.stopSet = schema.StopMaxTokens, true
+			default:
+				st.stop, st.stopSet = schema.StopOther, true
 			}
-			msg := ev.Error.Message
-			if msg == "" {
-				msg = ev.Error.Status
-			}
-			emitError(ctx, ch, status, "ai: gemini: "+msg)
-			aborted = true
-			return false
 		}
-		if ev.PromptFeedback != nil && ev.PromptFeedback.BlockReason != "" && len(ev.Candidates) == 0 {
-			emitError(ctx, ch, http.StatusBadRequest, "ai: gemini: prompt blocked: "+ev.PromptFeedback.BlockReason)
-			aborted = true
-			return false
-		}
-		if ev.UsageMetadata != nil {
-			u := ev.UsageMetadata
-			in := u.PromptTokenCount - u.CachedContentTokenCount
-			if in < 0 {
-				in = 0
-			}
-			usage.Input = in
-			usage.CacheRead = u.CachedContentTokenCount
-			if u.CandidatesTokenCount > 0 || u.ThoughtsTokenCount > 0 {
-				usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
-			}
-			usage.Cost = usage.ComputeCost(price)
-			usage.PricingUnknown = price.PricingUnknown
-			currentUsage := usage
-			sendEvent(ctx, ch, schema.AiEvent{Type: "usage", Usage: &currentUsage})
-		}
-		for _, c := range ev.Candidates {
-			if c.FinishReason != nil && *c.FinishReason != "" {
-				switch *c.FinishReason {
-				case "CONTINUATION":
-					emitError(ctx, ch, http.StatusNotImplemented, "ai: gemini: response requires unsupported long-decode continuation; increase the thinking efficiency or use a shorter request")
-					aborted = true
-					return false
-				case "STOP":
-					stop, stopSet = schema.StopEndTurn, true
-				case "MAX_TOKENS":
-					stop, stopSet = schema.StopMaxTokens, true
-				default:
-					stop, stopSet = schema.StopOther, true
+		for _, part := range c.Content.Parts {
+			sig, _ := part["thoughtSignature"].(string)
+			if fc, ok := part["functionCall"].(map[string]any); ok {
+				name, _ := fc["name"].(string)
+				var args any = fc["args"]
+				if args == nil {
+					args = map[string]any{}
 				}
-			}
-			for _, part := range c.Content.Parts {
-				sig, _ := part["thoughtSignature"].(string)
-				if fc, ok := part["functionCall"].(map[string]any); ok {
-					name, _ := fc["name"].(string)
-					var args any = fc["args"]
-					if args == nil {
-						args = map[string]any{}
-					}
-					tEv := schema.AiEvent{
-						Type:   "tool_call",
-						CallID: geminiCallID(),
-						Tool:   name,
-						Args:   args,
-					}
-					if sig != "" {
-						tEv.ExtraContent = map[string]any{
-							"google": map[string]any{"thought_signature": sig},
-						}
-					}
-					// A later MAX_TOKENS or CONTINUATION can invalidate the
-					// call. Release calls only after a complete response.
-					calls = append(calls, tEv)
-					continue
+				tEv := schema.AiEvent{
+					Type:   "tool_call",
+					CallID: geminiCallID(),
+					Tool:   name,
+					Args:   args,
 				}
-				text, _ := part["text"].(string)
-				if text == "" && sig == "" {
-					continue
-				}
-				thought, _ := part["thought"].(bool)
-				typ := "text_delta"
-				if thought {
-					typ = "reasoning_delta"
-				}
-				dEv := schema.AiEvent{Type: typ, Text: text}
 				if sig != "" {
-					dEv.ExtraContent = map[string]any{
+					tEv.ExtraContent = map[string]any{
 						"google": map[string]any{"thought_signature": sig},
 					}
 				}
-				sendEvent(ctx, ch, dEv)
+				// A later MAX_TOKENS or CONTINUATION can invalidate the
+				// call. Release calls only after a complete response.
+				st.calls = append(st.calls, tEv)
+				continue
 			}
+			text, _ := part["text"].(string)
+			if text == "" && sig == "" {
+				continue
+			}
+			thought, _ := part["thought"].(bool)
+			typ := "text_delta"
+			if thought {
+				typ = "reasoning_delta"
+			}
+			dEv := schema.AiEvent{Type: typ, Text: text}
+			if sig != "" {
+				dEv.ExtraContent = map[string]any{
+					"google": map[string]any{"thought_signature": sig},
+				}
+			}
+			sendEvent(st.ctx, st.ch, dEv)
 		}
-		return true
-	})
-	if err != nil {
-		emitError(ctx, ch, 0, "ai: gemini: "+err.Error())
+	}
+	return true
+}
+
+func (st *geminiStream) Finish() {
+	if st.aborted {
 		return
 	}
-	if aborted {
+	if !st.stopSet {
+		emitEnd(st.ctx, st.ch, schema.StopTruncated)
 		return
 	}
-	if !stopSet {
-		emitEnd(ctx, ch, schema.StopTruncated)
-		return
-	}
-	if stop == schema.StopEndTurn {
-		for _, call := range calls {
-			sendEvent(ctx, ch, call)
+	if st.stop == schema.StopEndTurn {
+		for _, call := range st.calls {
+			sendEvent(st.ctx, st.ch, call)
 		}
 	}
-	emitEnd(ctx, ch, stop)
+	emitEnd(st.ctx, st.ch, st.stop)
 }
 
 // geminiCallID produces a collision-free call id from a fresh uuid.
