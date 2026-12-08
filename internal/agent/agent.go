@@ -138,12 +138,11 @@ type Options struct {
 
 // Agent runs agent sessions.
 type Agent struct {
-	opts        Options
-	shells      *tools.ShellTable
-	permMu      sync.Mutex
-	roundDenied bool
-	mu          sync.Mutex
-	active      map[string]bool
+	opts   Options
+	shells *tools.ShellTable
+	permMu sync.Mutex // serializes interactive AskPermission prompts
+	mu     sync.Mutex
+	active map[string]bool
 	// sessions holds per-session state. One Agent serves many sessions (TUI,
 	// server), so nothing discovered in one session may leak into another.
 	sessions map[string]*sessionState
@@ -180,23 +179,6 @@ func New(opts Options) *Agent {
 		a.shells = opts.Shells
 	} else {
 		a.shells = tools.NewShellTable()
-	}
-	if opts.Perm != nil && opts.Hooks.AskPermission != nil {
-		permMu := &a.permMu
-		denied := &a.roundDenied
-		askPerm := opts.Hooks.AskPermission
-		opts.Perm.AskFn = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
-			permMu.Lock()
-			defer permMu.Unlock()
-			if *denied {
-				return permissions.TierDeny, nil
-			}
-			tier, err := askPerm(call, preview)
-			if err != nil || tier == permissions.TierDeny {
-				*denied = true
-			}
-			return tier, err
-		}
 	}
 	return a
 }

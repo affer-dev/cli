@@ -35,7 +35,7 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 	st.turnRounds++
 	roundStart := time.Now()
 	retries := 0
-	a.resetRoundDenied()
+	st.resetRoundDenied()
 	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
 
 	// Load memory once; budget from the price's context window.

@@ -54,7 +54,7 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 		}
 	}
 
-	results := a.executeCalls(ctx, st.ch, sessionID, calls, st.tctx)
+	results := a.executeCalls(ctx, st, calls)
 
 	// Feed results back as a user message. Attachments (e.g. images
 	// returned by read) go after every tool_result: Anthropic rejects a
@@ -272,10 +272,9 @@ func deferredToolIndex(deferred []tools.Def) string {
 // executeCalls runs one round of tool calls, parallelizing read-only
 // batches (cap 4) and task batches (cap 3), running everything else
 // sequentially.
-func (a *Agent) executeCalls(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, calls []schema.ToolCallData, tctx *tools.Context) []execResult {
-	ev := func(e schema.AgentEvent) { e.SessionID = sessionID; a.emit(ch, e) }
+func (a *Agent) executeCalls(ctx context.Context, st *sessionRunState, calls []schema.ToolCallData) []execResult {
 	if a.opts.Perm != nil {
-		tctx.SetAdditionalDirs(a.opts.Perm.AdditionalDirsList())
+		st.tctx.SetAdditionalDirs(a.opts.Perm.AdditionalDirsList())
 	}
 
 	allRead := len(calls) > 0
@@ -291,18 +290,18 @@ func (a *Agent) executeCalls(ctx context.Context, ch chan<- schema.AgentEvent, s
 
 	results := make([]execResult, len(calls))
 	if allRead && len(calls) > 1 {
-		a.executeBatch(ctx, ch, sessionID, calls, tctx, ev, results, 4)
+		a.executeBatch(ctx, st, calls, results, 4)
 	} else if allTask && len(calls) > 1 {
-		a.executeBatch(ctx, ch, sessionID, calls, tctx, ev, results, 3)
+		a.executeBatch(ctx, st, calls, results, 3)
 	} else {
 		for i := range calls {
-			results[i] = a.executeOne(ctx, ch, sessionID, calls[i], tctx, ev)
+			results[i] = a.executeOne(ctx, st, calls[i])
 		}
 	}
 	return results
 }
 
-func (a *Agent) executeBatch(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, calls []schema.ToolCallData, tctx *tools.Context, ev func(schema.AgentEvent), results []execResult, capN int) {
+func (a *Agent) executeBatch(ctx context.Context, st *sessionRunState, calls []schema.ToolCallData, results []execResult, capN int) {
 	sem := make(chan struct{}, capN)
 	var wg sync.WaitGroup
 	for i := range calls {
@@ -311,13 +310,16 @@ func (a *Agent) executeBatch(ctx context.Context, ch chan<- schema.AgentEvent, s
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = a.executeOne(ctx, ch, sessionID, calls[i], tctx, ev)
+			results[i] = a.executeOne(ctx, st, calls[i])
 		}(i)
 	}
 	wg.Wait()
 }
 
-func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, call schema.ToolCallData, tctx *tools.Context, ev func(schema.AgentEvent)) execResult {
+func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema.ToolCallData) execResult {
+	sessionID := st.sessionID
+	tctx := st.tctx
+	ev := st.ev
 	argsMap, _ := call.Args.(map[string]any)
 	ev(schema.AgentEvent{Type: "tool_start", Tool: call.Tool, CallID: call.CallID, Args: call.Args})
 
@@ -344,18 +346,33 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 	// whereas plan mode blocks mutating tools without canceling allowed read-only calls).
 	var allowedPaths []string
 	if a.opts.Perm != nil {
-		if a.roundDeniedLocked() {
+		if st.roundDeniedLocked() {
 			out := "[permission denied]: another call in this round was denied"
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
 			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
 		}
-		d := a.opts.Perm.Evaluate(permissions.ToolCall{Tool: call.Tool, Args: argsMap}, previewFor(call))
+		var askFn func(permissions.ToolCall, string) (permissions.Tier, error)
+		if askPerm := st.opts.Hooks.AskPermission; askPerm != nil {
+			askFn = func(c permissions.ToolCall, preview string) (permissions.Tier, error) {
+				a.permMu.Lock()
+				defer a.permMu.Unlock()
+				if st.roundDeniedLocked() {
+					return permissions.TierDeny, nil
+				}
+				tier, err := askPerm(c, preview)
+				if err != nil || tier == permissions.TierDeny {
+					st.setRoundDenied()
+				}
+				return tier, err
+			}
+		}
+		d := a.opts.Perm.EvaluateWithAsk(permissions.ToolCall{Tool: call.Tool, Args: argsMap}, previewFor(call), askFn)
 		if d.Tier == permissions.TierDeny || d.Tier == permissions.TierAsk {
 			cls := "permission_denial"
 			if a.isPlanMode() {
 				cls = "plan_mode_denial"
 			} else {
-				a.setRoundDenied()
+				st.setRoundDenied()
 			}
 			out := "[permission denied]: " + d.Reason
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/affer-dev/affer/internal/ai"
@@ -66,6 +67,9 @@ type sessionRunState struct {
 	turnToolErrors int
 	turnStatus     string
 	finalReason    string
+
+	roundDeniedMu sync.Mutex
+	roundDenied   bool
 
 	reloadHistory func()
 }

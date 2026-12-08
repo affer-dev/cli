@@ -659,15 +659,21 @@ func (e *Engine) CheckFetchRedirect(rawURL string) error {
 
 // Evaluate runs the engine for one call.
 func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
-	return e.evaluate(call, preview, true)
+	return e.evaluate(call, preview, true, nil)
+}
+
+// EvaluateWithAsk runs the engine for one call using askOverride for
+// interactive prompts when non-nil (falling back to e.AskFn otherwise).
+func (e *Engine) EvaluateWithAsk(call ToolCall, preview string, askOverride func(call ToolCall, preview string) (Tier, error)) Decision {
+	return e.evaluate(call, preview, true, askOverride)
 }
 
 // EvaluateNonInteractive evaluates call without prompting via AskFn.
 func (e *Engine) EvaluateNonInteractive(call ToolCall, preview string) Decision {
-	return e.evaluate(call, preview, false)
+	return e.evaluate(call, preview, false, nil)
 }
 
-func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) (decision Decision) {
+func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverride func(call ToolCall, preview string) (Tier, error)) (decision Decision) {
 	call.Tool = canonicalTool(call.Tool)
 	var allowedPaths []string
 	defer func() {
@@ -688,6 +694,9 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) (decisio
 	}
 	askFn := e.AskFn
 	e.mu.RUnlock()
+	if askOverride != nil {
+		askFn = askOverride
+	}
 	if !allowAsk {
 		askFn = nil
 	}

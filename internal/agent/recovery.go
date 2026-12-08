@@ -284,22 +284,22 @@ func pathDepth(p string) int {
 	return strings.Count(filepath.ToSlash(p), "/")
 }
 
-// --- round-denied coordination (serialized with AskFn) ---
+// --- per-session round-denied coordination (isolated per sessionRunState) ---
 
-func (a *Agent) setRoundDenied() {
-	a.permMu.Lock()
-	a.roundDenied = true
-	a.permMu.Unlock()
+func (st *sessionRunState) setRoundDenied() {
+	st.roundDeniedMu.Lock()
+	st.roundDenied = true
+	st.roundDeniedMu.Unlock()
 }
 
-func (a *Agent) roundDeniedLocked() bool {
-	a.permMu.Lock()
-	defer a.permMu.Unlock()
-	return a.roundDenied
+func (st *sessionRunState) roundDeniedLocked() bool {
+	st.roundDeniedMu.Lock()
+	defer st.roundDeniedMu.Unlock()
+	return st.roundDenied
 }
 
-func (a *Agent) resetRoundDenied() {
-	a.permMu.Lock()
-	a.roundDenied = false
-	a.permMu.Unlock()
+func (st *sessionRunState) resetRoundDenied() {
+	st.roundDeniedMu.Lock()
+	st.roundDenied = false
+	st.roundDeniedMu.Unlock()
 }
