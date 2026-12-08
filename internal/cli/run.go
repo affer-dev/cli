@@ -55,6 +55,8 @@ type RunFlags struct {
 	Model              string
 	PermMode           string
 	SandboxMode        string
+	MapBudget          int
+	MapBudgetSet       bool
 	SkipPerms          bool
 	IncludePartial     bool
 	AllowedTools       []string
@@ -194,6 +196,17 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 				return nil, bad("%v", err)
 			}
 			f.SandboxMode = string(mode)
+		case key == "--map-budget":
+			v, ok := val("--map-budget")
+			if !ok {
+				return nil, bad("--map-budget requires a value", nil)
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < 0 {
+				return nil, bad("invalid --map-budget %q", v)
+			}
+			f.MapBudget = n
+			f.MapBudgetSet = true
 		case a == "--dangerously-skip-permissions":
 			f.SkipPerms = true
 		case a == "--include-partial-messages":
@@ -318,6 +331,11 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		cfg = &cp
 		sandboxMode = flags.SandboxMode
 	}
+	if flags != nil && flags.MapBudgetSet {
+		cp := *cfg
+		cp.MapBudget = flags.MapBudget
+		cfg = &cp
+	}
 
 	root := projectDir()
 	warnUntrustedProject(c, cfg)
@@ -404,6 +422,8 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		ResolveProvider:      resolver,
 		MemoryLoader:         memLoader,
 		SubtreeLoader:        afercontext.LoadSubtree,
+		DataDir:              c.effectiveDataDir(cfg),
+		MapBudget:            cfg.MapBudget,
 		CompactSummarizer:    summarizer,
 		AutoCompact:          cfg.AutoCompact,
 		Diagnostics:          lspDiagnosticsFn(lspMgr),

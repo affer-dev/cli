@@ -325,6 +325,8 @@ func NewApp(opts Options) (*App, error) {
 		Hooks:                parseConfigHooks(cfg.Hooks),
 		MemoryLoader:         app.memoryLoader(),
 		SubtreeLoader:        afercontext.LoadSubtree,
+		DataDir:              dataDir,
+		MapBudget:            cfg.MapBudget,
 		CompactSummarizer:    app.makeSummarizer(summarizerModel),
 		AutoCompact:          cfg.AutoCompact,
 		Ask:                  app.askFn(),

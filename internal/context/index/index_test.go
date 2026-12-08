@@ -1,0 +1,213 @@
+package index
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeFixtureFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRepoMapFixtureRankingBudgetAndCache(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+
+	writeFixtureFile(t, filepath.Join(root, "go.mod"), "module example.com/demo\n\ngo 1.24\n")
+	writeFixtureFile(t, filepath.Join(root, ".gitignore"), "ignored_dir/\n*.gen.ts\n")
+
+	// Core hub package imported & referenced by multiple downstream files.
+	writeFixtureFile(t, filepath.Join(root, "pkg", "core", "engine.go"), `// Core execution engine coordinating tasks and policies.
+package core
+
+const DefaultTimeout = 30
+
+type Engine struct{}
+
+func NewEngine() *Engine { return &Engine{} }
+func (e *Engine) Execute() error { return nil }
+`)
+
+	// Three callers importing core so graph centrality favors pkg/core/engine.go.
+	writeFixtureFile(t, filepath.Join(root, "cmd", "app", "main.go"), `package main
+import "example.com/demo/pkg/core"
+func main() {
+	eng := core.NewEngine()
+	_ = eng.Execute()
+}
+`)
+	writeFixtureFile(t, filepath.Join(root, "pkg", "worker", "runner.go"), `package worker
+import "example.com/demo/pkg/core"
+func RunWorker(e *core.Engine) error { return e.Execute() }
+`)
+	writeFixtureFile(t, filepath.Join(root, "pkg", "api", "handler.go"), `package api
+import "example.com/demo/pkg/core"
+func HandleRequest() { _ = core.NewEngine() }
+`)
+
+	// Isolated utility file with no dependents.
+	writeFixtureFile(t, filepath.Join(root, "pkg", "misc", "leaf.go"), `package misc
+func OrphanHelper() string { return "leaf" }
+`)
+
+	// Additional supported languages: TS, Python, Rust.
+	writeFixtureFile(t, filepath.Join(root, "web", "client.ts"), `// Browser API client
+import { formatToken } from "./util";
+export interface ClientConfig { baseUrl: string; }
+export class ApiClient {
+  fetch() { return formatToken("ok"); }
+}
+`)
+	writeFixtureFile(t, filepath.Join(root, "web", "util.ts"), `export function formatToken(s: string): string { return s; }`)
+	writeFixtureFile(t, filepath.Join(root, "scripts", "analyze.py"), `"""Session trace analyzer"""
+def parse_trace(path):
+    return []
+`)
+	writeFixtureFile(t, filepath.Join(root, "native", "lib.rs"), `//! Fast native helpers
+pub struct NativeIndex { count: usize }
+pub fn scan_bytes(buf: &[u8]) -> usize { buf.len() }
+`)
+
+	// Ignored / excluded paths must never appear in map.
+	writeFixtureFile(t, filepath.Join(root, "node_modules", "dep", "index.js"), `export function noisyDep() {}`)
+	writeFixtureFile(t, filepath.Join(root, "ignored_dir", "secret.go"), `package secret
+func ShouldBeIgnored() {}
+`)
+
+	// Initialize git repo + commit so gitignore and churn work cleanly.
+	runGit := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = root
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Skipf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+
+	// Give extra commit churn to pkg/core/engine.go as well.
+	writeFixtureFile(t, filepath.Join(root, "pkg", "core", "engine.go"), `// Core execution engine coordinating tasks and policies.
+package core
+
+const DefaultTimeout = 60
+
+type Engine struct{}
+
+func NewEngine() *Engine { return &Engine{} }
+func (e *Engine) Execute() error { return nil }
+`)
+	runGit("add", "pkg/core/engine.go")
+	runGit("commit", "-m", "tune core timeout")
+
+	rm, err := Build(context.Background(), Options{
+		Root:         root,
+		DataDir:      dataDir,
+		BudgetTokens: 1500,
+	})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if rm.CacheMisses != rm.TotalFiles || rm.CacheHits != 0 {
+		t.Fatalf("expected initial cold cache misses=%d hits=%d", rm.CacheMisses, rm.CacheHits)
+	}
+	if rm.Files[0].Entry.Path != "pkg/core/engine.go" {
+		t.Fatalf("expected pkg/core/engine.go ranked #1 due to in-degree + churn, got %+v", rm.Files)
+	}
+	for _, forbidden := range []string{"node_modules", "ignored_dir", "ShouldBeIgnored", "noisyDep"} {
+		if strings.Contains(rm.Rendered, forbidden) {
+			t.Fatalf("repo map leaked ignored entry %q:\n%s", forbidden, rm.Rendered)
+		}
+	}
+	for _, want := range []string{
+		"pkg/core/engine.go — Engine, NewEngine",
+		"Core execution engine coordinating tasks and policies.",
+		"web/client.ts",
+		"scripts/analyze.py",
+		"native/lib.rs",
+	} {
+		if !strings.Contains(rm.Rendered, want) {
+			t.Fatalf("repo map missing %q:\n%s", want, rm.Rendered)
+		}
+	}
+
+	// Second build without file edits hits cache for every file.
+	rmCached, err := Build(context.Background(), Options{
+		Root:         root,
+		DataDir:      dataDir,
+		BudgetTokens: 1500,
+	})
+	if err != nil {
+		t.Fatalf("Build cached: %v", err)
+	}
+	if rmCached.CacheHits != rmCached.TotalFiles || rmCached.CacheMisses != 0 {
+		t.Fatalf("expected full cache hit (hits=%d misses=%d total=%d)", rmCached.CacheHits, rmCached.CacheMisses, rmCached.TotalFiles)
+	}
+
+	// Editing one file invalidates only that file on next build.
+	time.Sleep(15 * time.Millisecond)
+	writeFixtureFile(t, filepath.Join(root, "pkg", "misc", "leaf.go"), `package misc
+func OrphanHelper() string { return "leaf" }
+func FreshSymbol() int { return 42 }
+`)
+	rmInval, err := Build(context.Background(), Options{
+		Root:         root,
+		DataDir:      dataDir,
+		BudgetTokens: 1500,
+	})
+	if err != nil {
+		t.Fatalf("Build after edit: %v", err)
+	}
+	if rmInval.CacheMisses != 1 || rmInval.CacheHits != rmInval.TotalFiles-1 {
+		t.Fatalf("expected 1 cache miss after single file edit, got hits=%d misses=%d", rmInval.CacheHits, rmInval.CacheMisses)
+	}
+	if !strings.Contains(rmInval.Rendered, "FreshSymbol") {
+		t.Fatalf("expected refreshed symbol FreshSymbol in map:\n%s", rmInval.Rendered)
+	}
+
+	// Budget truncation test: 75 tokens must truncate files and honor token cap.
+	rmTiny, err := Build(context.Background(), Options{
+		Root:         root,
+		DataDir:      dataDir,
+		BudgetTokens: 75,
+	})
+	if err != nil {
+		t.Fatalf("Build tiny budget: %v", err)
+	}
+	if rmTiny.IncludedFiles >= rmTiny.TotalFiles || rmTiny.UsedTokens > 75 {
+		t.Fatalf("expected truncation within 75 tokens, got included=%d/%d used=%d\n%s",
+			rmTiny.IncludedFiles, rmTiny.TotalFiles, rmTiny.UsedTokens, rmTiny.Rendered)
+	}
+	if rmTiny.IncludedFiles > 0 && !strings.Contains(rmTiny.Rendered, "pkg/core/engine.go") {
+		t.Fatalf("top-ranked file dropped before lower-ranked ones:\n%s", rmTiny.Rendered)
+	}
+
+	// ScopePath and Query filtering test.
+	rmScoped, err := Build(context.Background(), Options{
+		Root:         root,
+		DataDir:      dataDir,
+		BudgetTokens: 1500,
+		ScopePath:    "web",
+		Query:        "ApiClient",
+	})
+	if err != nil {
+		t.Fatalf("Build scoped: %v", err)
+	}
+	if rmScoped.TotalFiles != 2 || rmScoped.Files[0].Entry.Path != "web/client.ts" {
+		t.Fatalf("unexpected scoped map: %+v", rmScoped.Files)
+	}
+}

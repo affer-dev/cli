@@ -36,7 +36,7 @@ _affer_completions() {
     return 0
   fi
   case "$prev" in
-    --config|--data-dir|--model|--provider|--limit|--session-id|--output-format|--input-format|--max-turns|--permission-mode|--transport|--url|--env|--thread|--before-turn|--name)
+    --config|--data-dir|--sandbox|--map-budget|--model|--provider|--limit|--session-id|--output-format|--input-format|--max-turns|--permission-mode|--transport|--url|--env|--thread|--before-turn|--name)
       COMPREPLY=() ;;
     completion)
       COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
@@ -51,7 +51,7 @@ _affer_completions() {
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
-      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --sandbox --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --sandbox --map-budget --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
     resume)
       COMPREPLY=( $(compgen -W "--last --all --archived --print --model --json" -- "$cur") ) ;;
     fork)
@@ -76,6 +76,7 @@ _affer() {
     '--config[extra config path]' \
     '--data-dir[override data directory]' \
     '--sandbox[OS command sandbox mode]' \
+    '--map-budget[repo-map prompt token budget]' \
     '--no-telemetry[disable telemetry for this run]' \
     '--version[print version]' \
     '--help[print help]' \
@@ -102,6 +103,7 @@ complete -c affer -n "__fish_use_subcommand" -a "` + afferCommands + `"
 complete -c affer -l config -d 'extra config path' -r
 complete -c affer -l data-dir -d 'override data directory' -r
 complete -c affer -l sandbox -d 'OS command sandbox mode' -r
+complete -c affer -l map-budget -d 'repo-map prompt token budget' -r
 complete -c affer -l version -d 'print version'
 complete -c affer -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"

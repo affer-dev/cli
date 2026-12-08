@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,8 @@ type CLI struct {
 	Config       string // --config
 	DataDir      string // --data-dir
 	SandboxMode  string // --sandbox
+	MapBudget    int    // --map-budget
+	MapBudgetSet bool
 	NoColor      bool
 	NoTelemetry  bool
 	helpOnly     bool
@@ -121,6 +124,7 @@ Global flags:
   --config <path>   extra affer.json layer
   --data-dir <dir>  override the data directory (AFFER_DATA_DIR)
   --sandbox <mode>  OS command sandbox mode (read-only|workspace-write|danger-full-access)
+  --map-budget <n>  repo-map prompt token budget (0 disables auto-injection)
   --no-telemetry    disable telemetry recording/export for this run
   --version         print version and exit
   --help            print this help
@@ -187,6 +191,28 @@ func (c *CLI) Run() int {
 				return ExitUsage
 			}
 			c.SandboxMode = string(mode)
+		case a == "--map-budget":
+			if i+1 >= len(c.Args) {
+				fmt.Fprintln(c.err(), "affer: --map-budget requires a value")
+				return ExitUsage
+			}
+			i++
+			n, err := strconv.Atoi(strings.TrimSpace(c.Args[i]))
+			if err != nil || n < 0 {
+				fmt.Fprintf(c.err(), "affer: invalid --map-budget %q\n", c.Args[i])
+				return ExitUsage
+			}
+			c.MapBudget = n
+			c.MapBudgetSet = true
+		case strings.HasPrefix(a, "--map-budget="):
+			v := strings.TrimPrefix(a, "--map-budget=")
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n < 0 {
+				fmt.Fprintf(c.err(), "affer: invalid --map-budget %q\n", v)
+				return ExitUsage
+			}
+			c.MapBudget = n
+			c.MapBudgetSet = true
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
 		case a == "--":
@@ -309,9 +335,9 @@ func (c *CLI) Run() int {
 func (c *CLI) printSubcommandHelp(cmd string) {
 	switch cmd {
 	case "run":
-		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --map-budget <n>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
 	case "tui":
-		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>]\n")
+		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>] [--map-budget <n>]\n")
 	case "resume":
 		fmt.Fprint(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
 	case "fork":
@@ -343,7 +369,7 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 	case "doctor":
 		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
 	case "serve":
-		fmt.Fprint(c.out(), "usage: affer serve [--port 3457] [--sandbox <mode>]\n")
+		fmt.Fprint(c.out(), "usage: affer serve [--port 3457] [--sandbox <mode>] [--map-budget <n>]\n")
 	case "upgrade":
 		fmt.Fprint(c.out(), "usage: affer upgrade [--check]\n")
 	case "completion":

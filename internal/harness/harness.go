@@ -41,7 +41,7 @@ const (
 		"- Return conclusions and useful evidence, not private reasoning or scratch notes. For simple questions or edits, keep the response short."
 
 	// DefaultPlanModePrompt is the fallback read-only Plan Mode directive.
-	DefaultPlanModePrompt = "[PLAN MODE ACTIVE — READ-ONLY]\nYou are in Plan Mode (read-only analysis). Only use read-only tools (read, glob, grep, ls, diagnostics, task, ask, todo, bash_output). Do NOT call shell commands (bash) or mutating file tools (write, edit, patch), even if similar tool calls appear in earlier conversation history. Analyze the codebase and present a clear, actionable plan without editing files."
+	DefaultPlanModePrompt = "[PLAN MODE ACTIVE — READ-ONLY]\nYou are in Plan Mode (read-only analysis). Only use read-only tools (read, glob, grep, ls, repomap, diagnostics, task, ask, todo, bash_output). Do NOT call shell commands (bash) or mutating file tools (write, edit, patch), even if similar tool calls appear in earlier conversation history. Analyze the codebase and present a clear, actionable plan without editing files."
 
 	// DefaultTaskPrompt supplements either the base harness or a custom helper profile.
 	DefaultTaskPrompt = "Complete the assigned helper task using the available tools. Give the parent a concise final summary with concrete findings, paths, checks, and unresolved limitations. Keep scratch notes out of the final answer."
@@ -68,6 +68,8 @@ type ComposeOptions struct {
 	// precedes the plan-mode directive, so toggling plan mode keeps the
 	// longest possible prompt prefix unchanged for prefix-caching providers.
 	Memory string
+	// RepoMap is the ranked, token-budgeted structural repository map.
+	RepoMap string
 }
 
 // Spec holds a loaded Tier-1 harness specification and its deterministic hash.
@@ -246,6 +248,9 @@ func (s *Spec) Compose(opts ComposeOptions) string {
 	}
 	if mem := strings.TrimSpace(opts.Memory); mem != "" {
 		parts = append(parts, mem)
+	}
+	if rm := strings.TrimSpace(opts.RepoMap); rm != "" {
+		parts = append(parts, rm)
 	}
 	if opts.PlanMode {
 		plan := s.PlanMode

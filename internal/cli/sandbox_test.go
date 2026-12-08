@@ -49,3 +49,21 @@ func TestSandboxCLIFlagParsing(t *testing.T) {
 		t.Fatalf("loadConfig sandbox override failed: cfg=%+v err=%v", loaded, err)
 	}
 }
+
+func TestMapBudgetCLIFlagParsing(t *testing.T) {
+	flags, rc := parseRunFlagsWithDiscard([]string{"--map-budget=900", "hello"})
+	if rc >= 0 || !flags.MapBudgetSet || flags.MapBudget != 900 {
+		t.Fatalf("flags=%+v rc=%d", flags, rc)
+	}
+	flagsZero, rcZero := parseRunFlagsWithDiscard([]string{"--map-budget", "0", "hello"})
+	if rcZero >= 0 || !flagsZero.MapBudgetSet || flagsZero.MapBudget != 0 {
+		t.Fatalf("flagsZero=%+v rc=%d", flagsZero, rcZero)
+	}
+	if _, rcBad := parseRunFlagsWithDiscard([]string{"--map-budget=-1", "hello"}); rcBad != ExitUsage {
+		t.Fatalf("expected ExitUsage on negative --map-budget, got %d", rcBad)
+	}
+	code, out := runMain(t, "--map-budget=800", "--help")
+	if code != ExitOK || !strings.Contains(out, "--map-budget") {
+		t.Fatalf("help missing --map-budget: code=%d out=%s", code, out)
+	}
+}

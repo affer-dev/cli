@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/sandbox"
@@ -15,6 +16,8 @@ import (
 func (c *CLI) cmdTUI(args []string) int {
 	var sessionID string
 	var sandboxMode string
+	var mapBudget int
+	var mapBudgetSet bool
 	var prompt []string
 	var continueLast, ephemeral bool
 	for i := 0; i < len(args); i++ {
@@ -48,6 +51,23 @@ func (c *CLI) cmdTUI(args []string) int {
 				return ExitUsage
 			}
 			sandboxMode = string(mode)
+		case key == "--map-budget":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(c.err(), "affer tui: --map-budget requires a value")
+					return ExitUsage
+				}
+				i++
+				val = args[i]
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || n < 0 {
+				fmt.Fprintf(c.err(), "affer tui: invalid --map-budget %q\n", val)
+				return ExitUsage
+			}
+			mapBudget = n
+			mapBudgetSet = true
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
 				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
@@ -68,6 +88,11 @@ func (c *CLI) cmdTUI(args []string) int {
 	if sandboxMode != "" {
 		cp := *cfg
 		cp.Sandbox.Mode = sandboxMode
+		cfg = &cp
+	}
+	if mapBudgetSet {
+		cp := *cfg
+		cp.MapBudget = mapBudget
 		cfg = &cp
 	}
 	if continueLast && sessionID == "" {

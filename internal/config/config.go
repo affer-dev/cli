@@ -279,6 +279,7 @@ type Config struct {
 	Providers    map[string]*ProviderConfig  `json:"providers,omitempty"`
 	Permissions  PermissionsConfig           `json:"permissions,omitzero"`
 	ContextPaths []string                    `json:"contextPaths,omitempty"`
+	MapBudget    int                         `json:"mapBudget,omitempty"`
 	AutoCompact  bool                        `json:"autoCompact"`
 	TUI          TUIConfig                   `json:"tui,omitzero"`
 	Shell        ShellConfig                 `json:"shell,omitzero"`
@@ -298,7 +299,7 @@ type Config struct {
 // TopLevelKeys is the closed set of accepted affer.json top-level keys.
 var TopLevelKeys = map[string]bool{
 	"$schema": true, "model": true, "smallModel": true, "agents": true,
-	"providers": true, "permissions": true, "contextPaths": true,
+	"providers": true, "permissions": true, "contextPaths": true, "mapBudget": true,
 	"autoCompact": true, "tui": true, "shell": true, "bash": true, "sandbox": true,
 	"mcpServers": true, "lsp": true, "hooks": true, "data": true,
 	"telemetry": true,
@@ -316,6 +317,7 @@ const (
 func NewDefault() *Config {
 	return &Config{
 		SmallModel:  ParseModelRef(DefaultSmallModel),
+		MapBudget:   1500,
 		AutoCompact: true,
 		TUI:         TUIConfig{Theme: DefaultTheme},
 		Telemetry: TelemetryConfig{

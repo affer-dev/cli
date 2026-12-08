@@ -69,6 +69,7 @@ func Load(opts Options) (*Config, error) {
 	// resolved from configured/connected providers and recent usage).
 	base := map[string]any{
 		"smallModel":  DefaultSmallModel,
+		"mapBudget":   float64(1500),
 		"autoCompact": true,
 		"tui":         map[string]any{"theme": DefaultTheme},
 		"bash": map[string]any{

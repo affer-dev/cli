@@ -19,6 +19,7 @@ import (
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
 	afercontext "github.com/affer-dev/affer/internal/context"
+	repoindex "github.com/affer-dev/affer/internal/context/index"
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
@@ -78,6 +79,10 @@ type Options struct {
 	SubtreeLoader func(root, touchedPath string) []afercontext.MemoryFile
 	// CompactSummarizer summarizes transcripts for compaction.
 	CompactSummarizer compact.Summarizer
+	// DataDir caches per-workspace artifacts (e.g. repo-map index).
+	DataDir string
+	// MapBudget sets the system-prompt repo-map token budget (<= 0 omits auto-injection).
+	MapBudget int
 
 	AutoCompact bool
 	IsSubagent  bool
@@ -133,7 +138,8 @@ type sessionState struct {
 	hookContext []string
 	// subtrees is subtree memory discovered since the last tool-result
 	// message, keyed by memoryKey(path).
-	subtrees map[string]afercontext.MemoryFile
+	subtrees     map[string]afercontext.MemoryFile
+	touchedPaths map[string]bool
 }
 
 // New builds an Agent from options.
@@ -509,10 +515,12 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}()
 	}
 
-	// Memory is loaded once per session run.
+	// Memory and repo map are loaded once per session run.
 	var memText string
+	var repoMapText string
 	var rootMemory map[string]bool
 	memoryLoaded := false
+	repoMapLoaded := false
 
 	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
@@ -557,6 +565,11 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				return
 			}
 			a.opts.Bus.Publish(eventbus.Event{Level: level, Source: source, Message: message})
+		},
+		DataDir:   opts.DataDir,
+		MapBudget: opts.MapBudget,
+		RecentFilesFn: func() []string {
+			return a.recentFiles(sessionID)
 		},
 		Shells: a.shells,
 	}
@@ -631,6 +644,17 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				}
 			}
 		}
+		if !repoMapLoaded && opts.MapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != "" {
+			repoMapLoaded = true
+			if rm, rerr := repoindex.Build(ctx, repoindex.Options{
+				Root:         opts.ProjectDir,
+				DataDir:      opts.DataDir,
+				BudgetTokens: opts.MapBudget,
+				RecentFiles:  a.recentFiles(sessionID),
+			}); rerr == nil {
+				repoMapText = rm.Rendered
+			}
+		}
 		// The system prompt depends only on configuration, harness files and
 		// root memory, so it stays byte-identical across rounds and turns.
 		// Memory discovered later (subtrees, hooks) goes into the stored
@@ -641,6 +665,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			BaseOverride: opts.System,
 			Append:       opts.SystemAppend,
 			Memory:       memText,
+			RepoMap:      repoMapText,
 		}
 		var system string
 		if spec != nil {
@@ -1134,7 +1159,7 @@ type execResult struct {
 	failSig          string
 }
 
-var parallelReadTools = map[string]bool{"read": true, "glob": true, "grep": true, "ls": true}
+var parallelReadTools = map[string]bool{"read": true, "glob": true, "grep": true, "ls": true, "repomap": true}
 
 func (a *Agent) isToolAllowed(name string) bool {
 	if len(a.opts.SessionAllowedTools) == 0 {
@@ -1374,7 +1399,18 @@ const subtreeMarker = "<!-- subtree: "
 // touchFile records the subtree memory (AFFER.md/CLAUDE.md between the
 // project root and path) for delivery with the session's next tool results.
 func (a *Agent) touchFile(sessionID, path string) {
-	if a.opts.SubtreeLoader == nil || path == "" {
+	if path == "" {
+		return
+	}
+	a.mu.Lock()
+	st := a.stateLocked(sessionID)
+	if st.touchedPaths == nil {
+		st.touchedPaths = map[string]bool{}
+	}
+	st.touchedPaths[path] = true
+	a.mu.Unlock()
+
+	if a.opts.SubtreeLoader == nil {
 		return
 	}
 	files := a.opts.SubtreeLoader(a.opts.ProjectDir, path)
@@ -1383,7 +1419,7 @@ func (a *Agent) touchFile(sessionID, path string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := a.stateLocked(sessionID)
+	st = a.stateLocked(sessionID)
 	if st.subtrees == nil {
 		st.subtrees = map[string]afercontext.MemoryFile{}
 	}
@@ -1394,6 +1430,21 @@ func (a *Agent) touchFile(sessionID, path string) {
 			}
 		}
 	}
+}
+
+func (a *Agent) recentFiles(sessionID string) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.sessions[sessionID]
+	if st == nil || len(st.touchedPaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(st.touchedPaths))
+	for p := range st.touchedPaths {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // subtreeContext renders the subtree memory discovered since the last call

@@ -57,6 +57,11 @@ func validateNode(file string, root *schema.Node) []string {
 	v.checkProviders(root)
 	v.checkPermissions(root)
 	v.checkStrings(root, "contextPaths")
+	if mb, ok := root.Props["mapBudget"]; ok {
+		if mb.Kind != schema.KindNumber || mb.Num < 0 || mb.Num != float64(int(mb.Num)) {
+			v.ve.add(v.file, v.keyNode(root, "mapBudget"), "$.mapBudget", "must be a non-negative integer")
+		}
+	}
 	v.checkBoolKey(root, "autoCompact")
 	v.checkTUI(root)
 	v.checkShell(root)
@@ -572,6 +577,10 @@ func decodeConfig(root *schema.Node) *Config {
 			cfg.Permissions = decodePermissions(n)
 		case "contextPaths":
 			cfg.ContextPaths = nodeStrings(n)
+		case "mapBudget":
+			if n.Kind == schema.KindNumber {
+				cfg.MapBudget = int(n.Num)
+			}
 		case "autoCompact":
 			cfg.AutoCompact = n.Bool
 		case "tui":

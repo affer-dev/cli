@@ -20,10 +20,12 @@ import (
 	"github.com/affer-dev/affer/internal/tools"
 )
 
-// cmdServe implements `affer serve [--port N] [--sandbox <mode>]`.
+// cmdServe implements `affer serve [--port N] [--sandbox <mode>] [--map-budget <n>]`.
 func (c *CLI) cmdServe(args []string) int {
 	port := 3457
 	sandboxMode := ""
+	var mapBudget int
+	var mapBudgetSet bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		key, after, hasEq := strings.Cut(a, "=")
@@ -56,6 +58,23 @@ func (c *CLI) cmdServe(args []string) int {
 				return ExitUsage
 			}
 			sandboxMode = string(mode)
+		case key == "--map-budget":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(c.err(), "affer serve: --map-budget requires a value")
+					return ExitUsage
+				}
+				i++
+				val = args[i]
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(val))
+			if err != nil || n < 0 {
+				fmt.Fprintf(c.err(), "affer serve: invalid --map-budget %q\n", val)
+				return ExitUsage
+			}
+			mapBudget = n
+			mapBudgetSet = true
 		default:
 			fmt.Fprintf(c.err(), "affer serve: unknown flag %q\n", a)
 			return ExitUsage
@@ -69,6 +88,11 @@ func (c *CLI) cmdServe(args []string) int {
 	if sandboxMode != "" {
 		cp := *cfg
 		cp.Sandbox.Mode = sandboxMode
+		cfg = &cp
+	}
+	if mapBudgetSet {
+		cp := *cfg
+		cp.MapBudget = mapBudget
 		cfg = &cp
 	}
 	st, err := store.Open(dbPath(cfg))
@@ -139,6 +163,8 @@ func (c *CLI) cmdServe(args []string) int {
 		ResolveProvider:      resolver,
 		MemoryLoader:         memLoader,
 		SubtreeLoader:        afercontext.LoadSubtree,
+		DataDir:              c.effectiveDataDir(cfg),
+		MapBudget:            cfg.MapBudget,
 		CompactSummarizer:    makeAgentSummarizer(summarizerModel, resolver),
 		Diagnostics:          lspDiagnosticsFn(lspMgr),
 		OnBeforeFileWrite: func(sessionID, p string) {

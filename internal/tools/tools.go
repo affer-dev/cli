@@ -97,6 +97,11 @@ type Context struct {
 	Stderr           io.Writer
 	sandboxWarnOnce  sync.Once
 
+	// Repo map configuration & session recency (internal/context/index).
+	DataDir       string
+	MapBudget     int
+	RecentFilesFn func() []string
+
 	mtimesMu sync.Mutex
 	mtimes   map[string]int64 // last-seen read mtimes (stale-edit guard)
 }
@@ -140,6 +145,7 @@ func NewRegistry() *Registry {
 	registerDiagnostics(r)
 	registerAsk(r)
 	registerToolSearch(r)
+	registerRepoMap(r)
 	return r
 }
 

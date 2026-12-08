@@ -1,0 +1,372 @@
+package index
+
+import (
+	"context"
+	"math"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func readGitHead(ctx context.Context, root string) string {
+	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(gctx, "git", "rev-parse", "HEAD")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func readGitChurn(ctx context.Context, root string) map[string]int {
+	churn := map[string]int{}
+	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(gctx, "git", "log", "--numstat", "--pretty=format:", "-n", "60", "--", ".")
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return churn
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Split(strings.TrimRight(line, "\r"), "\t")
+		if len(fields) != 3 {
+			continue
+		}
+		rel := filepath.ToSlash(strings.TrimSpace(fields[2]))
+		if rel == "" {
+			continue
+		}
+		adds, _ := strconv.Atoi(fields[0])
+		dels, _ := strconv.Atoi(fields[1])
+		// Count commit touches primarily, plus a bounded line-change signal.
+		weight := 1
+		if adds+dels > 20 {
+			weight = 2
+		}
+		churn[rel] += weight
+	}
+	return churn
+}
+
+func readGoModulePath(root string) string {
+	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "module ") {
+			return strings.TrimSpace(strings.TrimPrefix(trim, "module "))
+		}
+	}
+	return ""
+}
+
+func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Options) []RankedFile {
+	n := len(entries)
+	if n == 0 {
+		return nil
+	}
+
+	pathToIdx := make(map[string]int, n)
+	dirToGoFiles := map[string][]int{}
+	for i, e := range entries {
+		pathToIdx[e.Path] = i
+		if e.Language == "go" {
+			dir := path.Dir(e.Path)
+			dirToGoFiles[dir] = append(dirToGoFiles[dir], i)
+		}
+	}
+
+	goModule := readGoModulePath(root)
+	adj := make([]map[int]float64, n)
+	for i := range adj {
+		adj[i] = map[int]float64{}
+	}
+	addEdge := func(u, v int, w float64) {
+		if u == v || w <= 0 {
+			return
+		}
+		adj[u][v] += w
+	}
+
+	// 1. Explicit import / module dependency edges.
+	for i, e := range entries {
+		for _, imp := range e.Imports {
+			switch e.Language {
+			case "go":
+				if goModule != "" && (imp == goModule || strings.HasPrefix(imp, goModule+"/")) {
+					relPkg := "."
+					if imp != goModule {
+						relPkg = strings.TrimPrefix(imp, goModule+"/")
+					}
+					targets := dirToGoFiles[relPkg]
+					if len(targets) > 0 {
+						w := 2.0 / float64(len(targets))
+						for _, t := range targets {
+							addEdge(i, t, w)
+						}
+					}
+				}
+			case "ts", "js":
+				if strings.HasPrefix(imp, ".") {
+					base := path.Clean(path.Join(path.Dir(e.Path), imp))
+					for _, cand := range []string{
+						base,
+						base + ".ts", base + ".tsx", base + ".js", base + ".jsx", base + ".mjs",
+						path.Join(base, "index.ts"), path.Join(base, "index.tsx"),
+						path.Join(base, "index.js"), path.Join(base, "index.jsx"),
+					} {
+						if t, ok := pathToIdx[cand]; ok {
+							addEdge(i, t, 2.0)
+							break
+						}
+					}
+				}
+			case "py":
+				modPath := strings.ReplaceAll(strings.TrimLeft(imp, "."), ".", "/")
+				if modPath != "" {
+					for _, cand := range []string{modPath + ".py", modPath + "/__init__.py"} {
+						if t, ok := pathToIdx[cand]; ok {
+							addEdge(i, t, 2.0)
+							break
+						}
+					}
+				}
+			case "rs":
+				resolveRustImport(e.Path, imp, pathToIdx, func(t int) {
+					addEdge(i, t, 2.0)
+				})
+			}
+		}
+	}
+
+	// 2. Cross-file symbol reference edges weighted by IDF across defining files.
+	symDefs := map[string][]int{}
+	for i, e := range entries {
+		seen := map[string]bool{}
+		for _, sym := range e.Symbols {
+			name := sym.Name
+			if idx := strings.LastIndex(name, "."); idx >= 0 {
+				name = name[idx+1:]
+			}
+			if len(name) < 3 || commonGenericSyms[name] || seen[name] {
+				continue
+			}
+			seen[name] = true
+			symDefs[name] = append(symDefs[name], i)
+		}
+	}
+	for i, e := range entries {
+		for _, ref := range e.Refs {
+			defs := symDefs[ref]
+			if len(defs) == 0 || len(defs) > 6 {
+				continue
+			}
+			w := 1.0 / float64(len(defs))
+			for _, t := range defs {
+				addEdge(i, t, w)
+			}
+		}
+	}
+
+	// 3. Prior weights combining git churn, mtime recency, recent session edits, and test dampening.
+	recentSet := map[string]bool{}
+	for _, rf := range opts.RecentFiles {
+		rel := rf
+		if filepath.IsAbs(rf) {
+			if r, err := filepath.Rel(root, rf); err == nil {
+				rel = r
+			}
+		}
+		recentSet[filepath.ToSlash(rel)] = true
+	}
+
+	var maxMtime, minMtime int64
+	for i, e := range entries {
+		if i == 0 || e.ModTimeUnixNano > maxMtime {
+			maxMtime = e.ModTimeUnixNano
+		}
+		if i == 0 || e.ModTimeUnixNano < minMtime {
+			minMtime = e.ModTimeUnixNano
+		}
+	}
+
+	queryTerms := splitQueryTerms(opts.Query)
+	prior := make([]float64, n)
+	var priorSum float64
+	for i, e := range entries {
+		w := 1.0 + math.Log1p(float64(churn[e.Path]))
+		if maxMtime > minMtime {
+			recency := float64(e.ModTimeUnixNano-minMtime) / float64(maxMtime-minMtime)
+			w *= 1.0 + 0.5*recency
+		}
+		if recentSet[e.Path] {
+			w *= 3.0
+		} else if isTestPath(e.Path) {
+			w *= 0.35
+		}
+		if len(queryTerms) > 0 && matchesQuery(e, queryTerms) {
+			w *= 3.5
+		}
+		prior[i] = w
+		priorSum += w
+	}
+	for i := range prior {
+		prior[i] /= priorSum
+	}
+
+	// 4. Damped Personalized PageRank (25 iterations, d = 0.85).
+	const damping = 0.85
+	rank := make([]float64, n)
+	copy(rank, prior)
+	outSum := make([]float64, n)
+	for i := 0; i < n; i++ {
+		for _, w := range adj[i] {
+			outSum[i] += w
+		}
+	}
+	next := make([]float64, n)
+	for iter := 0; iter < 25; iter++ {
+		for i := range next {
+			next[i] = (1.0 - damping) * prior[i]
+		}
+		var dangling float64
+		for u := 0; u < n; u++ {
+			if outSum[u] == 0 {
+				dangling += rank[u]
+				continue
+			}
+			share := damping * rank[u] / outSum[u]
+			for v, w := range adj[u] {
+				next[v] += share * w
+			}
+		}
+		if dangling > 0 {
+			for v := 0; v < n; v++ {
+				next[v] += damping * dangling * prior[v]
+			}
+		}
+		copy(rank, next)
+	}
+
+	out := make([]RankedFile, n)
+	for i, e := range entries {
+		// Combine graph authority with normalized prior so isolated recent/high-churn
+		// files still surface sensibly above stale utilities.
+		score := rank[i]
+		if len(queryTerms) > 0 && matchesQuery(e, queryTerms) {
+			score *= 2.0
+		}
+		out[i] = RankedFile{
+			Entry: e,
+			Score: score,
+			Churn: churn[e.Path],
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if math.Abs(out[i].Score-out[j].Score) > 1e-12 {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Entry.Path < out[j].Entry.Path
+	})
+	for i := range out {
+		out[i].Rank = i + 1
+	}
+	return out
+}
+
+func resolveRustImport(srcPath, imp string, pathToIdx map[string]int, onTarget func(int)) {
+	if strings.HasPrefix(imp, "mod::") {
+		modName := strings.TrimPrefix(imp, "mod::")
+		dir := path.Dir(srcPath)
+		for _, cand := range []string{path.Join(dir, modName+".rs"), path.Join(dir, modName, "mod.rs")} {
+			if t, ok := pathToIdx[cand]; ok {
+				onTarget(t)
+				return
+			}
+		}
+		return
+	}
+	parts := strings.Split(imp, "::")
+	if len(parts) < 2 {
+		return
+	}
+	if parts[0] == "crate" {
+		seg := parts[1]
+		for _, cand := range []string{"src/" + seg + ".rs", "src/" + seg + "/mod.rs", seg + ".rs"} {
+			if t, ok := pathToIdx[cand]; ok {
+				onTarget(t)
+				return
+			}
+		}
+	}
+	if parts[0] == "super" {
+		parent := path.Dir(path.Dir(srcPath))
+		seg := parts[1]
+		for _, cand := range []string{path.Join(parent, seg+".rs"), path.Join(parent, seg, "mod.rs")} {
+			if t, ok := pathToIdx[cand]; ok {
+				onTarget(t)
+				return
+			}
+		}
+	}
+}
+
+func isTestPath(p string) bool {
+	low := strings.ToLower(p)
+	return strings.HasSuffix(low, "_test.go") ||
+		strings.Contains(low, ".test.") ||
+		strings.Contains(low, ".spec.") ||
+		strings.HasPrefix(path.Base(low), "test_") ||
+		strings.Contains(low, "/tests/")
+}
+
+func splitQueryTerms(q string) []string {
+	var out []string
+	for _, f := range strings.Fields(strings.ToLower(q)) {
+		if len(f) >= 2 {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func matchesQuery(e FileEntry, terms []string) bool {
+	haystack := strings.ToLower(e.Path + " " + e.Role)
+	for _, s := range e.Symbols {
+		haystack += " " + strings.ToLower(s.Name)
+	}
+	for _, term := range terms {
+		if strings.Contains(haystack, term) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedSetKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+var commonGenericSyms = map[string]bool{
+	"New": true, "Run": true, "Get": true, "Set": true, "Add": true,
+	"Close": true, "Open": true, "Init": true, "Name": true, "Error": true,
+	"String": true, "Reset": true, "Clear": true, "main": true, "init": true,
+}

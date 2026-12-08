@@ -26,6 +26,9 @@ func (c *CLI) loadConfig() (*config.Config, error) {
 	if c.SandboxMode != "" {
 		cfg.Sandbox.Mode = c.SandboxMode
 	}
+	if c.MapBudgetSet {
+		cfg.MapBudget = c.MapBudget
+	}
 	return cfg, nil
 }
 

@@ -479,6 +479,17 @@ func TestToolSearchAllowedInPlanMode(t *testing.T) {
 	}
 }
 
+func TestRepoMapAllowedInPlanMode(t *testing.T) {
+	if !IsReadOnly("repomap") {
+		t.Fatal("repomap must be read-only")
+	}
+	e := engine(Config{Mode: ModePlan})
+	d := e.Evaluate(ToolCall{Tool: "repomap", Args: map[string]any{"path": "internal"}}, "")
+	if d.Tier != TierAllowSession {
+		t.Fatalf("repomap in plan mode = %v (%s), want TierAllowSession", d.Tier, d.Reason)
+	}
+}
+
 func TestWebSearchAliasAndDomainRules(t *testing.T) {
 	if IsReadOnly("web_search") {
 		t.Fatal("web_search must not be read-only in plan mode")

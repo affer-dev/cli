@@ -9,14 +9,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/affer-dev/affer/internal/paths"
 	"github.com/bmatcuk/doublestar/v4"
 )
 
 // Pruned walks skip generated/dependency directories, while keeping dotfiles.
-var skipDirs = map[string]bool{
-	".git": true, "node_modules": true,
-	"__pycache__": true, ".venv": true, "venv": true,
-}
+var skipDirs = paths.DefaultSkipDirs
 
 func registerGlob(r *Registry) {
 	r.add(Def{
@@ -100,42 +98,7 @@ func SplitAbsoluteGlob(pattern string) (base, relative string) {
 // skips common generated/dependency directories.
 func pruneWalk(root string, fn func(p string, d os.DirEntry) error, includeIgnored ...bool) error {
 	all := len(includeIgnored) > 0 && includeIgnored[0]
-	if !all {
-		if handled, err := gitFileWalk(root, fn); handled {
-			return err
-		}
-	}
-	var walk func(dir, rel string) error
-	walk = func(dir, rel string) error {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if e.IsDir() {
-				if name == ".git" || !all && skipDirs[name] {
-					continue
-				}
-				childRel := name
-				if rel != "" {
-					childRel = rel + "/" + name
-				}
-				if err := walk(filepath.Join(dir, name), childRel); err != nil {
-					return err
-				}
-			}
-			childRel := name
-			if rel != "" {
-				childRel = rel + "/" + name
-			}
-			if err := fn(childRel, e); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return walk(root, "")
+	return paths.WalkProjectFiles(root, paths.WalkOptions{IncludeIgnored: all}, fn)
 }
 
 func registerGrep(r *Registry) {
