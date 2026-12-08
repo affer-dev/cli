@@ -9,16 +9,21 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func (m model) renderFooter(maxScrollOff int) string {
+// renderFooterPrefix renders all footer rows above the composer card (leading
+// blank line, animated status, active permission/ask prompt, quit confirm,
+// slash popup, and history search bar) so their exact height can be measured
+// before the single composer render.
+func (m model) renderFooterPrefix() ([]string, string) {
 	t := m.app.Theme
 	running := m.app.IsRunning()
-	focused := m.modal == modalNone && m.req == nil
 
 	// Lead with one blank breathing line above footer controls.
 	footParts := []string{""}
 	animate := m.app.AnimationsEnabled()
+	statusLine := ""
 	if s := RenderStatusAnimated(m.app.VM, t, m.elapsed(), m.animFrame, animate); s != "" {
-		footParts = append(footParts, ansi.Truncate(s, max(20, m.width), "…"))
+		statusLine = ansi.Truncate(s, max(20, m.width), "…")
+		footParts = append(footParts, statusLine)
 	}
 	if m.req != nil {
 		footParts = append(footParts, m.renderRequestPrompt())
@@ -26,6 +31,33 @@ func (m model) renderFooter(maxScrollOff int) string {
 	if m.confirm && !running {
 		footParts = append(footParts, t.Error.Render("press Ctrl+C again to quit"))
 	}
+	if matches := m.completionMatches(); len(matches) > 0 {
+		m.clampSlashIdx(matches)
+		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
+	} else if m.hasNoSlashMatchPopup() {
+		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
+	}
+	if m.historySearch {
+		match := "(no match)"
+		if m.historyMatch >= 0 && m.historyMatch < len(m.history) {
+			match = m.history[m.historyMatch]
+		}
+		footParts = append(footParts, t.Dim.Render(ansi.Truncate("history search: "+m.historyQuery+" → "+match, max(20, m.width), "…")))
+	}
+	return footParts, statusLine
+}
+
+// renderFooterComplete appends the composer card (with optional scroll status)
+// to prefixParts and joins the full footer string in a single pass.
+func (m model) renderFooterComplete(prefixParts []string, maxScrollOff int) string {
+	if m.metrics != nil {
+		m.metrics.footerRenders++
+	}
+	t := m.app.Theme
+	running := m.app.IsRunning()
+	focused := m.modal == modalNone && m.req == nil
+	animate := m.app.AnimationsEnabled()
+
 	scrollInfo := ""
 	if m.scrollOffset > 0 && maxScrollOff > 0 {
 		clamped := min(m.scrollOffset, maxScrollOff)
@@ -33,12 +65,6 @@ func (m model) renderFooter(maxScrollOff int) string {
 			clamped = max(0, maxScrollOff-m.scrollTop)
 		}
 		scrollInfo = fmt.Sprintf("↑ scrolled %d/%d", clamped, maxScrollOff)
-	}
-	if matches := m.completionMatches(); len(matches) > 0 {
-		m.clampSlashIdx(matches)
-		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
-	} else if m.hasNoSlashMatchPopup() {
-		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
 	}
 
 	curProv, _ := ai.ParseModelRef(m.app.ModelRef())
@@ -51,13 +77,6 @@ func (m model) renderFooter(maxScrollOff int) string {
 			vimTag = "INSERT"
 		}
 	}
-	if m.historySearch {
-		match := "(no match)"
-		if m.historyMatch >= 0 && m.historyMatch < len(m.history) {
-			match = m.history[m.historyMatch]
-		}
-		footParts = append(footParts, t.Dim.Render(ansi.Truncate("history search: "+m.historyQuery+" → "+match, max(20, m.width), "…")))
-	}
 
 	used, limit, cost := m.app.ContextUsage()
 	var meter string
@@ -69,8 +88,7 @@ func (m model) renderFooter(maxScrollOff int) string {
 	switch {
 	case m.app.PricingUnknown():
 		// Rates unknown: say so once per session, then omit the field.
-		if !m.app.costUnknownNoted {
-			m.app.costUnknownNoted = true
+		if m.app.consumeCostUnknownNotice() {
 			meter += " · cost unavailable"
 		}
 	default:
@@ -81,8 +99,15 @@ func (m model) renderFooter(maxScrollOff int) string {
 	if animate && running {
 		pulse = breathe(m.animFrame, 16)
 	}
-	footParts = append(footParts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, scrollInfo, pulse))
-	return strings.Join(footParts, "\n")
+	parts := make([]string, len(prefixParts), len(prefixParts)+1)
+	copy(parts, prefixParts)
+	parts = append(parts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, scrollInfo, pulse))
+	return strings.Join(parts, "\n")
+}
+
+func (m model) renderFooter(maxScrollOff int) string {
+	prefixParts, _ := m.renderFooterPrefix()
+	return m.renderFooterComplete(prefixParts, maxScrollOff)
 }
 
 func (m model) hasNoSlashMatchPopup() bool {

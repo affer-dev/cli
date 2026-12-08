@@ -62,6 +62,7 @@ type MessageView struct {
 
 // ViewModel is the pure stitched state of the conversation.
 type ViewModel struct {
+	rev          uint64
 	Messages     []*MessageView // ordered chronologically
 	Status       schema.AgentPhase
 	StatusDetail string
@@ -101,6 +102,7 @@ func NewViewModel() *ViewModel {
 // AddNotice records a notice chronologically in Messages so subsequent
 // assistant responses always appear below it at the bottom of the chat.
 func (vm *ViewModel) AddNotice(msg string) {
+	vm.rev++
 	vm.Notice = msg
 	if strings.TrimSpace(msg) == "" {
 		vm.noticeEmbedded = false
@@ -114,6 +116,7 @@ func (vm *ViewModel) AddNotice(msg string) {
 // AddQueuedNotice records a temporary queued-prompt notice tagged with queuedID
 // so it can be removed from Messages once that queued item is sent.
 func (vm *ViewModel) AddQueuedNotice(queuedID, msg string) {
+	vm.rev++
 	vm.Notice = msg
 	if strings.TrimSpace(msg) == "" {
 		vm.noticeEmbedded = false
@@ -125,6 +128,7 @@ func (vm *ViewModel) AddQueuedNotice(queuedID, msg string) {
 }
 
 func (vm *ViewModel) removeQueuedNotice(queuedID, prompt string) {
+	vm.rev++
 	removeAt := func(i int) {
 		removed := vm.Messages[i]
 		vm.Messages = append(vm.Messages[:i], vm.Messages[i+1:]...)
@@ -170,6 +174,7 @@ func Stitch(events []schema.AgentEvent) *ViewModel {
 
 // Apply folds one agent event into the view model.
 func (vm *ViewModel) Apply(ev schema.AgentEvent) {
+	vm.rev++
 	switch ev.Type {
 	case "user_message":
 		vm.closeAssistant()

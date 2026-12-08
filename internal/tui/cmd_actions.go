@@ -28,6 +28,7 @@ type DoctorCheck struct {
 // RunDoctor executes real runtime, config, database, provider, MCP, LSP, and
 // workspace diagnostics (mirroring `affer doctor`).
 func (a *App) RunDoctor() []DoctorCheck {
+	a.InvalidateAuthCache()
 	var checks []DoctorCheck
 	emit := func(name, status, detail string) {
 		checks = append(checks, DoctorCheck{Name: name, Status: status, Detail: detail})

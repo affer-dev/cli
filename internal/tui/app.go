@@ -81,6 +81,13 @@ type App struct {
 	catalogMu  sync.RWMutex
 	catalog    map[string]schema.ModelPrice
 
+	authMu     sync.Mutex
+	authLoaded bool
+	authPath   string
+	authStore  config.AuthStore
+	// authLoader overrides config.LoadAuth in tests (defaults to config.LoadAuth).
+	authLoader func(path string) (config.AuthStore, error)
+
 	// Input is the current input buffer (TUI).
 	Input string
 
@@ -1407,7 +1414,20 @@ func (a *App) RunMCPPrompt(fullName, args string) (string, error) {
 	return "", fmt.Errorf("MCP prompt not found: %s", fullName)
 }
 
+// consumeCostUnknownNotice reports true once per session when pricing is
+// unknown so the footer displays "cost unavailable" without racing on App.
+func (a *App) consumeCostUnknownNotice() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.costUnknownNoted {
+		return false
+	}
+	a.costUnknownNoted = true
+	return true
+}
+
 func (a *App) ReloadExtensions() (int, int, int) {
+	a.InvalidateAuthCache()
 	customs := commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(a.Root, ".affer", "commands"))
 	sks := skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(a.Root, ".affer", "skills"))
 	mems, _ := a.memoryLoader()(a.Root)

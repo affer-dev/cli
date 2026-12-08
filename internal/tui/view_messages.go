@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"strings"
 	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -99,14 +98,8 @@ func (m model) scrollStep() int {
 }
 
 func (m *model) scrollBy(delta int) {
-	maxOff := m.maxScroll()
-	if m.scrollPinned && m.scrollOffset > 0 {
-		m.scrollOffset = max(0, maxOff-m.scrollTop)
-	}
-	m.scrollOffset += delta
-	m.clampScroll()
-	m.scrollPinned = m.scrollOffset > 0
-	m.scrollTop = max(0, m.maxScroll()-m.scrollOffset)
+	m.queueScroll(delta)
+	m.rebuildFrame()
 }
 
 func (m *model) clampScroll() {
@@ -115,65 +108,16 @@ func (m *model) clampScroll() {
 		m.scrollPinned = false
 		return
 	}
-	maxOff := m.maxScroll()
-	if m.scrollOffset > maxOff {
-		m.scrollOffset = maxOff
-	}
-	if m.scrollOffset == 0 {
-		m.scrollPinned = false
-	}
+	m.queueClamp()
+	m.rebuildFrame()
 }
 
 func (m model) maxScroll() int {
 	if m.height <= 0 {
 		return 0
 	}
-	lines, vpH, _ := m.layoutParts()
-	if len(lines) <= vpH {
-		return 0
+	if m.frame != nil && m.frame.Stamp == m.currentStamp() {
+		return m.frame.MaxScroll
 	}
-	return len(lines) - vpH
-}
-
-func (m model) layoutParts() (bodyLines []string, vpH int, footStr string) {
-	t := m.app.Theme
-	var topBuf strings.Builder
-	// Keep the welcome banner at the top of the scrollable transcript so
-	// scrolling up always reaches the header cleanly.
-	topBuf.WriteString(m.renderBanner(t))
-	spin := ""
-	if m.app.AnimationsEnabled() {
-		spin = spinnerFrames[m.spinner]
-	}
-	conv := RenderConversationCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
-	if conv != "" {
-		topBuf.WriteString("\n\n")
-		topBuf.WriteString(conv)
-	}
-	bodyStr := strings.TrimSuffix(topBuf.String(), "\n")
-	if bodyStr != "" {
-		bodyLines = strings.Split(bodyStr, "\n")
-	}
-
-	// Pass 1: measure footer height without scroll notice, then compute exact maxScroll.
-	footNoScroll := m.renderFooter(0)
-	footLines := strings.Count(footNoScroll, "\n") + 1
-	vpH = m.height - footLines
-	if vpH < 3 {
-		vpH = 3
-	}
-	maxOff := max(0, len(bodyLines)-vpH)
-
-	// Pass 2: if scrolled and scrollable, include the scroll status line and adjust vpH by 1.
-	if m.scrollOffset > 0 && maxOff > 0 {
-		footStr = m.renderFooter(maxOff)
-		footLines = strings.Count(footStr, "\n") + 1
-		vpH = m.height - footLines
-		if vpH < 3 {
-			vpH = 3
-		}
-	} else {
-		footStr = footNoScroll
-	}
-	return bodyLines, vpH, footStr
+	return m.buildFrame().MaxScroll
 }

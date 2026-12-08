@@ -95,6 +95,10 @@ type model struct {
 	animFrame          int  // monotonically increasing animation frame (spinner ticks)
 	introFrame         int  // logo intro progress, 0..introFrames
 	introActive        bool // logo intro is playing
+	frame              *FrameSnapshot
+	pendingScrollDelta int
+	needsClamp         bool
+	metrics            *frameMetrics
 }
 
 func newModel(app *App) model {
@@ -128,6 +132,15 @@ func (m model) Init() tea.Cmd {
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.updateState(msg)
+	if nm, ok := next.(model); ok {
+		nm.rebuildFrame()
+		return nm, cmd
+	}
+	return next, cmd
+}
+
+func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case clipboardMsg:
 		return m.applyClipboard(msg)
@@ -178,7 +191,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Height > 0 {
 			m.height = msg.Height
 		}
-		m.clampScroll()
+		m.queueClamp()
 		return m, nil
 	case spinnerTickMsg:
 		m.spinnerScheduled = false
@@ -208,7 +221,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.app.Print("context compacted: older turns replaced with a summary")
 		}
-		m.clampScroll()
+		m.queueClamp()
 		return m, nil
 	case diffDoneMsg:
 		if len(msg.report.Files) == 0 {
@@ -216,7 +229,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.modal = modalNone
 			}
 			m.app.Print(msg.report.FormatSummary())
-			m.clampScroll()
+			m.queueClamp()
 			return m, nil
 		}
 		m.diffReport = msg.report
@@ -250,14 +263,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.renderCache.entries = map[int]renderCacheEntry{}
 				m.renderCache.prefixes = map[int]renderCacheEntry{}
 			}
-			m.clampScroll()
+			m.queueClamp()
 		}
 		return m, pumpEvents(m.evCh)
 	case agentDoneMsg:
 		m.evCh = nil
 		m.runStart = time.Time{}
 		m.req = nil // drop any prompt orphaned by an aborted run
-		m.clampScroll()
+		m.queueClamp()
 		return m, nil
 	case btwMsg:
 		if msg.err != nil {
@@ -267,7 +280,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.app.Print("btw — no answer")
 		}
-		m.clampScroll()
+		m.queueClamp()
 		return m, nil
 	case loopTickMsg:
 		if prompt, ok := m.app.LoopDue(); ok {
@@ -311,9 +324,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Button {
 		case tea.MouseButtonWheelUp:
-			m.scrollBy(3)
+			m.queueScroll(3)
 		case tea.MouseButtonWheelDown:
-			m.scrollBy(-3)
+			m.queueScroll(-3)
 		}
 		return m, nil
 	case tea.KeyMsg:
@@ -323,58 +336,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) View() string {
-	if m.modal == modalDiff {
-		return m.renderDiffViewer()
+	if m.frame != nil && m.frame.Stamp == m.currentStamp() {
+		return m.frame.Rendered
 	}
-	t := m.app.Theme
-	lines, vpH, footStr := m.layoutParts()
-
-	var bodyStr string
-	if m.height > 0 {
-		if len(lines) > vpH {
-			maxOff := len(lines) - vpH
-			off := m.scrollOffset
-			if off > maxOff {
-				off = maxOff
-			}
-			if off < 0 {
-				off = 0
-			}
-			end := len(lines) - off
-			start := end - vpH
-			if m.scrollPinned && m.scrollOffset > 0 {
-				start = min(m.scrollTop, max(0, len(lines)-vpH))
-				end = min(len(lines), start+vpH)
-			}
-			if start < 0 {
-				start = 0
-			}
-			bodyStr = strings.Join(lines[start:end], "\n")
-		} else {
-			// When chat history is empty, vertically center the welcome card in the
-			// empty viewport; once messages exist, keep transcript top-aligned.
-			padLines := vpH - len(lines)
-			emptyHistory := m.app.VM == nil || (len(m.app.VM.Messages) == 0 && m.app.VM.Notice == "" && m.app.VM.Error == "")
-			topPad := 0
-			botPad := padLines
-			if emptyHistory && padLines > 1 {
-				topPad = padLines / 2
-				botPad = padLines - topPad
-			}
-			bodyStr = strings.Repeat("\n", topPad) + strings.Join(lines, "\n") + strings.Repeat("\n", max(0, botPad))
-		}
-	} else {
-		bodyStr = strings.Join(lines, "\n")
-	}
-
-	base := footStr
-	if bodyStr != "" {
-		base = bodyStr + "\n" + footStr
-	}
-
-	if m.modal != modalNone {
-		modalBox := m.renderModalBox()
-		return compositeModal(base, modalBox, m.width, m.height, t)
-	}
-	return base
+	return m.buildFrame().Rendered
 }

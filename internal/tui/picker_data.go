@@ -110,6 +110,41 @@ func (a *App) ToggleFavoriteModel(ref string) bool {
 	return fav
 }
 
+// cachedAuth returns the in-memory auth.json snapshot, loading from disk only
+// on the first lookup, after InvalidateAuthCache, or when paths.AuthPath()
+// changes. A non-nil empty map is cached on load failure so config.ResolveKey
+// never falls back to per-frame disk reads.
+func (a *App) cachedAuth() (config.AuthStore, string) {
+	path := paths.AuthPath()
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	if a.authLoaded && a.authPath == path {
+		return a.authStore, path
+	}
+	loader := a.authLoader
+	if loader == nil {
+		loader = config.LoadAuth
+	}
+	store_, _ := loader(path)
+	if store_ == nil {
+		store_ = config.AuthStore{}
+	}
+	a.authStore = store_
+	a.authPath = path
+	a.authLoaded = true
+	return a.authStore, path
+}
+
+// InvalidateAuthCache clears the in-memory auth.json cache so the next
+// credential lookup reloads from disk.
+func (a *App) InvalidateAuthCache() {
+	a.authMu.Lock()
+	a.authLoaded = false
+	a.authStore = nil
+	a.authPath = ""
+	a.authMu.Unlock()
+}
+
 // HasProviderAuth reports whether provider has an API key configured or requires no auth.
 func (a *App) HasProviderAuth(provider string) bool {
 	if provider == "" {
@@ -123,8 +158,8 @@ func (a *App) HasProviderAuth(provider string) bool {
 			return false
 		}
 	}
-	auth, _ := config.LoadAuth(paths.AuthPath())
-	return config.ResolveKey(provider, a.Cfg, auth, paths.AuthPath()).Key != ""
+	auth, path := a.cachedAuth()
+	return config.ResolveKey(provider, a.Cfg, auth, path).Key != ""
 }
 
 func recentSessionModels(st *store.Store) []string {
@@ -279,6 +314,7 @@ func (a *App) SaveProviderKey(provider, key string) (switchedTo string, err erro
 		if err := config.SaveAuth(path, store_); err != nil {
 			return "", err
 		}
+		a.InvalidateAuthCache()
 	}
 	curProv, _ := ai.ParseModelRef(a.ModelRef())
 	if a.ModelRef() == "" || !a.HasProviderAuth(curProv) {
@@ -378,7 +414,7 @@ func (a *App) ConnectedCatalogModels() []ModelChoice {
 
 // RefreshConnectedCatalogs fetches live /models lists for connected providers.
 func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
-	auth, _ := config.LoadAuth(paths.AuthPath())
+	auth, authPath := a.cachedAuth()
 	added := 0
 	updated := ai.AllBuiltinCatalog()
 
@@ -401,7 +437,7 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 			cfg.Headers = cp.ResolveHeaders(os.Getenv)
 		}
 		if !cfg.NoAuth {
-			rr := config.ResolveKey(name, a.Cfg, auth, paths.AuthPath())
+			rr := config.ResolveKey(name, a.Cfg, auth, authPath)
 			if rr.Key == "" {
 				continue
 			}

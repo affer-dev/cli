@@ -80,11 +80,11 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		}
 		m.compacting = true
 		m.app.Print("compacting session context…")
-		m.clampScroll()
+		m.queueClamp()
 		return m, compactSessionCmd(m.app)
 	}
 	if p.Name == "diff" {
-		m.clampScroll()
+		m.queueClamp()
 		return m, diffCmd(m.app)
 	}
 
@@ -180,7 +180,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		}
 		return m, m.startRun(queued)
 	}
-	m.clampScroll()
+	m.queueClamp()
 	return m, nil
 }
 
@@ -372,14 +372,15 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					r.Expanded = expand
 				}
 			}
+			vm.rev++
 		}
-		m.clampScroll()
+		m.queueClamp()
 		return m, nil
 	case "pgup", "ctrl+u", "shift+up":
-		m.scrollBy(m.scrollStep())
+		m.queueScroll(m.scrollStep())
 		return m, nil
 	case "pgdown", "shift+down":
-		m.scrollBy(-m.scrollStep())
+		m.queueScroll(-m.scrollStep())
 		return m, nil
 	case "up":
 		if len(matches) > 0 {
