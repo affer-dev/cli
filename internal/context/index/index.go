@@ -21,10 +21,12 @@ const DefaultBudgetTokens = 1500
 type Options struct {
 	Root         string
 	DataDir      string
-	BudgetTokens int      // <= 0 defaults to DefaultBudgetTokens unless DisableDefaultBudget is true
-	RecentFiles  []string // recently edited/touched files weighted higher
-	ScopePath    string   // optional subdirectory filter
-	Query        string   // optional keyword focus
+	BudgetTokens int                   // <= 0 defaults to DefaultBudgetTokens unless DisableDefaultBudget is true
+	RecentFiles  []string              // recently edited/touched files weighted higher
+	ScopePath    string                // optional subdirectory filter
+	Query        string                // optional keyword focus
+	Policy       *paths.PathPolicy     // optional compiled confinement and read-rule policy
+	Walker       paths.WorkspaceWalker // optional workspace walker; nil uses paths.DefaultWalker()
 }
 
 // Symbol represents an extracted declaration inside a source file.
@@ -124,25 +126,31 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 		size  int64
 		mtime int64
 	}
+	walker := opts.Walker
+	if walker == nil {
+		walker = paths.DefaultWalker()
+	}
 	var sourceFiles []diskFile
-	err = paths.WalkProjectFiles(absRoot, paths.WalkOptions{
+	err = walker.Walk(ctx, paths.WalkRequest{
+		Root:          absRoot,
+		Policy:        opts.Policy,
 		ExtraSkipDirs: indexExtraSkipDirs,
-	}, func(rel string, d os.DirEntry) error {
+	}, func(e paths.WalkEntry) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if d.IsDir() {
+		if e.DirEntry.IsDir() {
 			return nil
 		}
-		lang := languageForPath(rel)
+		lang := languageForPath(e.Rel)
 		if lang == "" {
 			return nil
 		}
-		slashRel := filepath.ToSlash(rel)
+		slashRel := filepath.ToSlash(e.Rel)
 		if strings.HasSuffix(slashRel, ".min.js") || strings.HasSuffix(slashRel, ".d.ts") {
 			return nil
 		}
-		info, ierr := d.Info()
+		info, ierr := e.DirEntry.Info()
 		if ierr != nil || !info.Mode().IsRegular() || info.Size() > 512*1024 {
 			return nil
 		}
@@ -194,7 +202,8 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 		churn = readGitChurn(ctx, absRoot)
 	}
 
-	if opts.DataDir != "" {
+	cacheUnchanged := cached != nil && misses == 0 && cached.GitHead == gitHead && len(cached.Files) == len(nextCacheFiles)
+	if opts.DataDir != "" && !cacheUnchanged {
 		_ = saveCache(opts.DataDir, absRoot, cachePayload{
 			Version:   cacheFormatVersion,
 			GitHead:   gitHead,

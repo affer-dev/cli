@@ -581,7 +581,7 @@ func (e *Engine) PathWithinWorkspace(path string) bool {
 			return false
 		}
 		rel, err := filepath.Rel(paths.CanonicalPath(base), canon)
-		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		return err == nil && !isOutsideRel(rel)
 	}
 	if inside(root) {
 		return true
@@ -594,22 +594,39 @@ func (e *Engine) PathWithinWorkspace(path string) bool {
 	return false
 }
 
+// CompileReadPolicy compiles workspace confinement (Root + AdditionalDirs) and
+// all Read(...) deny/ask rules once into an immutable paths.PathPolicy. When no
+// read deny/ask rules exist, the compiled policy takes a zero-cost fast path.
+func (e *Engine) CompileReadPolicy() *paths.PathPolicy {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	root := e.Cfg.Root
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
+	rules := append(append([]string(nil), e.Cfg.Rules.Deny...), e.Cfg.Rules.Ask...)
+	e.mu.RUnlock()
+
+	var readSpecs []string
+	for _, rule := range rules {
+		tool, spec := parseRule(rule)
+		if tool == "read" {
+			readSpecs = append(readSpecs, spec)
+		}
+	}
+	return paths.CompilePathPolicy(paths.PathPolicyConfig{
+		Root:             root,
+		AdditionalDirs:   addDirs,
+		ReadDenyPatterns: readSpecs,
+	})
+}
+
 // ReadPathAllowed applies read restrictions to each file selected by a search.
 func (e *Engine) ReadPathAllowed(path string) bool {
 	if e == nil {
 		return true
 	}
-	e.mu.RLock()
-	rules := append(append([]string(nil), e.Cfg.Rules.Deny...), e.Cfg.Rules.Ask...)
-	env := newMatchEnv(e.Cfg.Root, e.Cfg.AdditionalDirs)
-	e.mu.RUnlock()
-	for _, rule := range rules {
-		tool, spec := parseRule(rule)
-		if tool == "read" && (spec == "" || env.globAny(spec, []string{path})) {
-			return false
-		}
-	}
-	return true
+	return e.CompileReadPolicy().AllowPath(path)
 }
 
 // CheckFetchRedirect re-validates a redirect target against deny and ask
@@ -836,7 +853,7 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) (decisio
 // Restrictive capability rules cover alternate tools for the same operation.
 func restrictedTool(rule, actual string) string {
 	if rule == "edit" && (actual == "write" || actual == "patch") ||
-		rule == "read" && (actual == "grep" || actual == "glob" || actual == "ls") {
+		rule == "read" && (actual == "grep" || actual == "glob" || actual == "ls" || actual == "repomap") {
 		return actual
 	}
 	return rule

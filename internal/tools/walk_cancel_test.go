@@ -132,14 +132,21 @@ func TestLsCancellationKeepsNoteAndSkipsExtraScan(t *testing.T) {
 	}
 }
 
-func TestAddEmptyDirsPreCanceled(t *testing.T) {
+func TestLsEmptyDirsPreCanceled(t *testing.T) {
 	ctx, dir := newTestCtx(t)
+	if err := os.MkdirAll(filepath.Join(dir, "empty_sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	execCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	tree := &lsNode{isDir: true, children: map[string]*lsNode{}}
-	err := addEmptyDirs(execCtx, dir, "", tree, 1, 2, ctx, nil, new(int))
+	err := ctx.walker().Walk(execCtx, paths.WalkRequest{
+		Root:             dir,
+		Policy:           ctx.compilePathPolicy(),
+		MaxDepth:         2,
+		IncludeEmptyDirs: true,
+	}, func(paths.WalkEntry) error { return nil })
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("empty-directory pass hid cancellation: %v", err)
+		t.Fatalf("pre-canceled empty-dir walk hid cancellation: %v", err)
 	}
 }
 

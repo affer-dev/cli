@@ -65,6 +65,8 @@ func registerRepoMap(r *Registry) {
 			RecentFiles:  recent,
 			ScopePath:    scope,
 			Query:        argStr(args, "query"),
+			Policy:       ctx.compilePathPolicy(),
+			Walker:       ctx.walker(),
 		})
 		if err != nil {
 			return Result{IsErr: true, Output: "repomap: " + err.Error()}

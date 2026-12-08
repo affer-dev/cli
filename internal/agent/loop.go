@@ -400,6 +400,7 @@ func (a *Agent) buildToolContext(ctx context.Context, st *sessionRunState) *tool
 		tctx.AdditionalDirs = opts.Perm.AdditionalDirsList()
 		tctx.CheckRedirect = opts.Perm.CheckFetchRedirect
 		tctx.CanReadPath = opts.Perm.ReadPathAllowed
+		tctx.ReadPolicy = opts.Perm.CompileReadPolicy()
 	}
 	if !opts.IsSubagent {
 		if opts.Hooks.TaskWithContext != nil {

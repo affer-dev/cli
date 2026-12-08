@@ -48,3 +48,36 @@ func TestRepoMapToolIsReadOnlyAndRefreshes(t *testing.T) {
 		t.Fatalf("expected only scoped subdir symbols:\n%s", resScoped.Output)
 	}
 }
+
+func TestRepoMapEnforcesCanReadPath(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "public.go"), []byte("package main\nfunc PublicAPI() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "secrets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "secrets", "vault.go"), []byte("package secrets\nfunc SecretKey() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := &Context{
+		Root:      root,
+		DataDir:   dataDir,
+		MapBudget: 1000,
+		CanReadPath: func(p string) bool {
+			return !strings.Contains(filepath.ToSlash(p), "/secrets")
+		},
+	}
+	res := NewRegistry().Run(ctx, "repomap", `{}`)
+	if res.IsErr {
+		t.Fatalf("repomap failed: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "PublicAPI") {
+		t.Fatalf("expected PublicAPI in repomap output:\n%s", res.Output)
+	}
+	if strings.Contains(res.Output, "SecretKey") || strings.Contains(res.Output, "secrets/vault.go") {
+		t.Fatalf("repomap leaked denied path:\n%s", res.Output)
+	}
+}

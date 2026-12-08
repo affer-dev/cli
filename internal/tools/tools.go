@@ -43,9 +43,16 @@ type Def struct {
 
 // Context carries per-run state and host callbacks a tool may need.
 type Context struct {
-	SupportsImages   bool
-	encodings        map[string]string
-	CanReadPath      func(string) bool
+	SupportsImages bool
+	encodings      map[string]string
+	CanReadPath    func(string) bool
+	// ReadPolicy is an optional pre-compiled workspace confinement and read-rule
+	// policy (e.g. from permissions.Engine.CompileReadPolicy). When nil, tools
+	// compile one per walk from Root, AdditionalDirs, and CanReadPath.
+	ReadPolicy *paths.PathPolicy
+	// Walker optionally overrides the WorkspaceWalker used by glob, grep, ls,
+	// and repomap; nil uses paths.DefaultWalker().
+	Walker           paths.WorkspaceWalker
 	ExecutionContext context.Context
 	OutputDir        string
 	Root             string // project root (absolute)
@@ -694,6 +701,35 @@ func absPath(ctx *Context, p string) string {
 		return filepath.Clean(rel)
 	}
 	return filepath.Join(root, rel)
+}
+
+func (c *Context) walker() paths.WorkspaceWalker {
+	if c != nil && c.Walker != nil {
+		return c.Walker
+	}
+	return paths.DefaultWalker()
+}
+
+// compilePathPolicy returns a compiled PathPolicy for a single traversal.
+// When ReadPolicy was pre-compiled by the permission engine and no custom
+// CanReadPath override differs from it, ReadPolicy is reused directly; when
+// AdditionalDirs was updated dynamically (e.g. RunWithAllowedPaths), a fresh
+// compiled policy incorporates the active directories once for the whole walk.
+func (c *Context) compilePathPolicy() *paths.PathPolicy {
+	if c == nil {
+		return nil
+	}
+	c.dirsMu.RLock()
+	dirs := append([]string(nil), c.AdditionalDirs...)
+	c.dirsMu.RUnlock()
+	if c.ReadPolicy != nil {
+		return c.ReadPolicy.WithAdditionalDirs(dirs)
+	}
+	return paths.CompilePathPolicy(paths.PathPolicyConfig{
+		Root:           c.Root,
+		AdditionalDirs: dirs,
+		FallbackCheck:  c.CanReadPath,
+	})
 }
 
 // ResolvePath applies the tool path conventions for permission checks too.
