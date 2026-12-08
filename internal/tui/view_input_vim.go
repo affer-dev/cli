@@ -50,10 +50,9 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	// Re-arm the request listener: each delivered uiRequestMsg consumes one
-	// waitRequest, so without this the next permission/ask prompt would sit
-	// unread in reqCh and the agent would block on its reply forever.
-	return m, waitRequest(m.app.reqCh)
+	// Re-arm the single request listener now that m.req is cleared so the next
+	// queued permission/ask prompt in reqCh can be delivered.
+	return m, m.armWaitRequest()
 }
 
 func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

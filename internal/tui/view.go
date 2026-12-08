@@ -67,6 +67,7 @@ type model struct {
 	scrollTop          int
 	scrollPinned       bool
 	req                *uiRequestMsg
+	reqWaiting         bool
 	renderCache        *RenderCache
 	quitting           bool
 	slashIdx           int
@@ -118,11 +119,36 @@ func newModel(app *App) model {
 		histIdx:       -1,
 		renderCache:   NewRenderCache(),
 		introActive:   app != nil && app.AnimationsEnabled(),
+		reqWaiting:    app != nil && app.reqCh != nil,
+	}
+}
+
+func (m *model) armWaitRequest() tea.Cmd {
+	if m.reqWaiting || m.req != nil || m.app == nil || m.app.reqCh == nil {
+		return nil
+	}
+	m.reqWaiting = true
+	return waitRequest(m.app.reqCh, m.app.closedCh)
+}
+
+func dismissUIRequest(req uiRequest) {
+	if req.reply == nil {
+		return
+	}
+	var rep uiReply
+	if req.kind == "permission" {
+		rep = uiReply{tier: permissions.TierDeny}
+	} else {
+		rep = uiReply{abort: true}
+	}
+	select {
+	case req.reply <- rep:
+	default:
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	cmds := []tea.Cmd{waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), loopTick(), func() tea.Msg {
+	cmds := []tea.Cmd{waitRequest(m.app.reqCh, m.app.closedCh), refreshCatalogCmd(m.app), loopTick(), func() tea.Msg {
 		return startupMsg{m.initialPrompt, m.showSessionPicker}
 	}}
 	if m.introActive {
@@ -269,9 +295,15 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentDoneMsg:
 		m.evCh = nil
 		m.runStart = time.Time{}
-		m.req = nil // drop any prompt orphaned by an aborted run
+		var cmd tea.Cmd
+		if m.req != nil {
+			dismissUIRequest(m.req.req)
+			m.req = nil // drop any prompt orphaned by an aborted run
+			m.askBuf = ""
+			cmd = m.armWaitRequest()
+		}
 		m.queueClamp()
-		return m, nil
+		return m, cmd
 	case btwMsg:
 		if msg.err != nil {
 			m.app.Print("btw failed: " + msg.err.Error())
@@ -289,20 +321,27 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, loopTick()
 	case uiRequestMsg:
+		// Receiving a uiRequestMsg consumes the single active waitRequest listener.
+		m.reqWaiting = false
 		if !m.app.IsRunning() {
 			// The run already ended (e.g. interrupted while this request sat
 			// buffered in reqCh). Answer it so the sender never blocks, but
 			// don't surface a dead prompt.
-			if msg.req.kind == "permission" {
-				msg.req.reply <- uiReply{tier: permissions.TierDeny}
-			} else {
-				msg.req.reply <- uiReply{abort: true}
-			}
-			return m, waitRequest(m.app.reqCh)
+			dismissUIRequest(msg.req)
+			return m, m.armWaitRequest()
+		}
+		if m.req != nil {
+			// Defensive guard: with a single listener this should not happen,
+			// but never clobber an active unanswered prompt.
+			dismissUIRequest(msg.req)
+			return m, nil
 		}
 		m.askBuf = ""
 		m.req = &msg
-		return m, waitRequest(m.app.reqCh)
+		// Keep the listener paused while this prompt is on screen so queued
+		// requests remain buffered in reqCh and cannot clobber m.req.
+		// handlePromptKey (or agentDoneMsg on abort) re-arms it once cleared.
+		return m, nil
 	case tea.MouseMsg:
 		if m.modal == modalDiff {
 			switch msg.Button {

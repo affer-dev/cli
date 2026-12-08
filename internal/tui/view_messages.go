@@ -23,13 +23,17 @@ func spinnerTick() tea.Cmd {
 	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return spinnerTickMsg{} })
 }
 
-func waitRequest(ch <-chan uiRequest) tea.Cmd {
+func waitRequest(ch <-chan uiRequest, closed <-chan struct{}) tea.Cmd {
 	return func() tea.Msg {
-		r, ok := <-ch
-		if !ok {
+		select {
+		case r, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			return uiRequestMsg{req: r}
+		case <-closed:
 			return nil
 		}
-		return uiRequestMsg{req: r}
 	}
 }
 
