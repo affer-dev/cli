@@ -98,14 +98,13 @@ Commands:
   migrate-rollouts convert legacy SQLite sessions to rollout JSONL + projection
   serve            HTTP API server (NDJSON /run endpoint)
   sessions         list/show/fork/archive/unarchive/pin/unpin/delete/rename/revert/turns/items/queue/backfill/migrate sessions
-  rsi              harvest failures, inspect SIM, and manage Tier-1 harness specs
   models           list models from the catalog
   mcp              list/add/remove MCP servers; serve-proxy a stdio server
   auth             login/logout/status for provider API keys
   config           get/set/list configuration
   trust            trust this folder and its affer.json (providers, hooks, permissions)
   untrust          revoke trust in this folder
-  telemetry        manage toggleable local/Cloudflare usage & RSI telemetry
+  telemetry        manage toggleable local/Cloudflare usage telemetry
   doctor           environment health checks
   upgrade          check for a newer release
   completion       bash/zsh/fish completion scripts
@@ -200,6 +199,10 @@ func (c *CLI) Run() int {
 	}
 
 	cmd, rest := positional[0], positional[1:]
+	if cmd == "rsi" {
+		fmt.Fprintln(c.err(), "rsi was removed in v0.0.4; edit .affer/harness/*.md directly")
+		return ExitUsage
+	}
 	if cmd != "tui" && cmd != "telemetry" {
 		c.maybeTelemetryNotice()
 	}
@@ -228,8 +231,6 @@ func (c *CLI) Run() int {
 		code = c.cmdTUI(rest)
 	case "sessions":
 		code = c.cmdSessions(rest)
-	case "rsi":
-		code = c.cmdRSI(rest)
 	case "resume":
 		code = c.cmdResume(rest)
 	case "fork":
@@ -300,8 +301,6 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 		fmt.Fprint(c.out(), "usage: affer migrate-rollouts [--apply] [--thread <id>] [--json]\n")
 	case "sessions":
 		fmt.Fprint(c.out(), "usage: affer sessions [list|show|fork|archive|unarchive|pin|unpin|delete|rename|revert|turns|items|queue|backfill|migrate] [flags]\n")
-	case "rsi":
-		fmt.Fprint(c.out(), "usage: affer rsi <harvest|status|show|mark|harness|eval|propose|proposals|apply|rollback|loop> [--all] [--archived] [--class <c>] [--model <m>] [--status <s>] [--limit <n>] [--ledger <path>] [--sim <id>] [--max-files <n>] [--max-added-bytes <n>] [--iterations <n>] [--include-proposed] [--harvest] [--category <c>] [--case <id>] [--compare-default] [--from-sim] [--dry-run] [--no-verify] [--no-record] [--no-fail] [--keep-sim] [--global] [--force] [--json]\n")
 	case "models":
 		fmt.Fprint(c.out(), "usage: affer models [--provider <name>] [--all] [--json] [--refresh]\n")
 	case "mcp":
@@ -311,7 +310,7 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 	case "config":
 		fmt.Fprint(c.out(), "usage: affer config <list|show|get|set|schema> [...]\n")
 	case "telemetry":
-		fmt.Fprint(c.out(), "usage: affer telemetry <status|enable|disable|stats|rsi|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
+		fmt.Fprint(c.out(), "usage: affer telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
 	case "trust", "untrust":
 		fmt.Fprintf(c.out(), "usage: affer %s [--dir <project>]\n", cmd)
 	case "doctor":

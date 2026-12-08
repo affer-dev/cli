@@ -68,7 +68,7 @@ func (c *CLI) finishCommandTelemetry(cmd string, exitCode int, start time.Time, 
 	rec.Close()
 }
 
-// cmdTelemetry implements `affer telemetry <status|enable|disable|stats|rsi|inspect|clear|flush>`.
+// cmdTelemetry implements `affer telemetry <status|enable|disable|stats|inspect|clear|flush>`.
 func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 	var sub, mode, endpoint, modelFilter, provFilter string
 	var globalOnly, asJSON, force bool
@@ -294,31 +294,6 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		c.printTelemetryStats(rep)
 		return ExitOK, false
 
-	case "rsi":
-		rep, err := telemetry.Summarize(eventsPath, telemetry.StatsOptions{
-			SinceDays: days,
-			Model:     modelFilter,
-			Provider:  provFilter,
-		})
-		if err != nil {
-			fmt.Fprintf(c.err(), "affer telemetry rsi: %v\n", err)
-			return ExitError, false
-		}
-		if asJSON {
-			enc := json.NewEncoder(c.out())
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(map[string]any{
-				"eventsPath":    rep.EventsPath,
-				"totalSignals":  rep.TotalSignals,
-				"harnessImpact": rep.HarnessImpact,
-				"rsiComparison": rep.RSIComparison,
-				"hotspots":      rep.Hotspots,
-			})
-			return ExitOK, false
-		}
-		c.printTelemetryRSI(rep)
-		return ExitOK, false
-
 	case "inspect":
 		events, err := telemetry.Inspect(eventsPath, limit)
 		if err != nil {
@@ -386,7 +361,7 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		return ExitOK, false
 
 	default:
-		fmt.Fprintf(c.err(), "usage: affer telemetry <status|enable|disable|stats|rsi|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
+		fmt.Fprintf(c.err(), "usage: affer telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
 		return ExitUsage, false
 	}
 }
@@ -443,31 +418,6 @@ func (c *CLI) printTelemetryStats(rep *telemetry.LocalReport) {
 	}
 }
 
-func (c *CLI) printTelemetryRSI(rep *telemetry.LocalReport) {
-	if len(rep.HarnessImpact) == 0 && len(rep.Hotspots) == 0 {
-		fmt.Fprintf(c.out(), "No harness telemetry events found at %s\n", rep.EventsPath)
-		return
-	}
-	fmt.Fprintf(c.out(), "Real-World RSI Harness Impact (%s)\n", rep.EventsPath)
-	if rep.RSIComparison != nil {
-		d := rep.RSIComparison
-		fmt.Fprintf(c.out(), "Comparison: %s (%.3f sig/turn) -> %s (%.3f sig/turn)  delta=%+.3f (%+.1f%%)\n",
-			d.BaselineVersion, d.BaselineSignalsPerTurn, d.CurrentVersion, d.CurrentSignalsPerTurn,
-			d.DeltaSignalsPerTurn, d.ChangePct)
-	}
-	for _, h := range rep.HarnessImpact {
-		fmt.Fprintf(c.out(), "  %-16s turns=%-4d signals=%-4d sig/turn=%.3f toolErr=%-3d errTurns=%-3d avg=%dms cost=$%.4f\n",
-			h.HarnessVersion, h.Turns, h.Signals, h.SignalsPerTurn, h.ToolErrors, h.ErrorTurns, h.AvgTurnMs, h.CostUSD)
-	}
-	if len(rep.Hotspots) > 0 {
-		fmt.Fprintln(c.out(), "\nFailure Hotspots:")
-		for _, h := range rep.Hotspots {
-			fmt.Fprintf(c.out(), "  %-18s model=%-12s tool=%-8s os=%-8s count=%d\n",
-				h.FailureClass, h.ModelFamily, nonEmptyCLI(h.Tool, "-"), h.OS, h.Count)
-		}
-	}
-}
-
 func telemetryEventDetail(ev telemetry.Event) string {
 	switch ev.Type {
 	case telemetry.EventCLICommand:
@@ -518,3 +468,17 @@ func formatTelemetryDoctorDetail(cfg *config.Config, dataDir string, disabledByF
 }
 
 var _ = sort.Strings
+
+func formatUnixMs(ms int64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return time.UnixMilli(ms).Format("2006-01-02 15:04:05")
+}
+
+func nonEmptyCLI(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}

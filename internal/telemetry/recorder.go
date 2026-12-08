@@ -300,7 +300,7 @@ func (r *Recorder) RecordTurnUsage(in TurnUsageInput) {
 	})
 }
 
-// RecordFailureSignal records one path-free, scrubbed RSI failure signal.
+// RecordFailureSignal records one path-free, scrubbed failure signal.
 func (r *Recorder) RecordFailureSignal(in FailureSignalInput) {
 	if !r.Enabled() {
 		return

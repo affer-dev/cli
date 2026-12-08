@@ -25,8 +25,8 @@ memory depth (#8), or eval-task fixtures for EVALUATIONS.md (#3).
   parallel read/task batches, permission+hook gates, failure-signal telemetry,
   invalid-args abort (3 rounds), tool-loop detection, 64KiB output cap,
   gitignore-aware walks via `git ls-files`, symlink-safe memory imports.
-- RSI eval framework (internal/rsi) already provides offline deterministic
-  eval gates — external comparative benchmarking still absent (needs API keys).
+- Layered harness (`internal/harness`) renders prompt layers cleanly (`base.md`,
+  `plan.md`, `tools.md`, `recovery.md`, `models/<family>.md`).
 - Repo: `C:/Users/arkyyf/Documents/affer-v5/affer`, Go module
   `github.com/affer-dev/affer`, CGO=0, Bubble Tea TUI, headless `affer run`,
   HTTP `affer serve`. Commands in `internal/cli`, slash commands in `internal/tui`.

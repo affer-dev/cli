@@ -14,7 +14,7 @@ Key differentiators observed:
 - Pure-Go, CGO=0; SQLite store; MCP + LSP + hooks + subagents + skills already
   implemented (`internal/mcp`, `internal/lsp`, `internal/hooks`,
   `internal/subagents`, `internal/skills`).
-- RSI self-improvement subsystem (`internal/rsi`) — unique vs competitors.
+- Layered harness prompt customization (`internal/harness`).
 - Headless `affer run` + HTTP `affer serve` parity with TUI.
 - Declarative slash-command registry with arg completion (`internal/tui/commands.go`).
 

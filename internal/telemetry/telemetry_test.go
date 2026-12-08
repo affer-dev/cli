@@ -153,7 +153,7 @@ func TestLocalJSONLRemoteBatchAndStatsSummary(t *testing.T) {
 	rec.RecordProviderCall(ProviderCallInput{ModelRef: "gemini/gemini-3.8-flash", HTTPStatus: 429, RetryCount: 1, LatencyMs: 810})
 	rec.RecordProviderCall(ProviderCallInput{ModelRef: "openrouter/model", HTTPStatus: 0, ErrorKind: "stream_drop", LatencyMs: 950})
 
-	// Earlier harness version hrn_old has 2 turns and 2 signals (1.000 signals/turn)
+	// Session turn 1 with failure signals
 	rec.RecordTurnUsage(TurnUsageInput{
 		SessionKind: "run", Ephemeral: true, ModelRef: "gemini/gemini-3.8-flash",
 		HarnessVersion: "hrn_old111111111", PermissionMode: "plan",
@@ -170,10 +170,8 @@ func TestLocalJSONLRemoteBatchAndStatsSummary(t *testing.T) {
 		Tool: "ls", HarnessVersion: "hrn_old111111111", PermissionMode: "default",
 		Signature: "invalid_json_args:ls",
 	})
-	// Sleep 2ms so hrn_new has strictly later FirstSeenAt ordering cleanly.
-	time.Sleep(2 * time.Millisecond)
 
-	// New harness version hrn_new has 2 turns and 0 signals (0.000 signals/turn)
+	// Session turns 2-3 with clean completion
 	rec.RecordTurnUsage(TurnUsageInput{
 		SessionKind: "tui", ModelRef: "anthropic/claude-sonnet-5-5",
 		HarnessVersion: "hrn_new222222222", PermissionMode: "acceptEdits",
@@ -220,12 +218,6 @@ func TestLocalJSONLRemoteBatchAndStatsSummary(t *testing.T) {
 	}
 	if len(rep.Providers) != 2 || len(rep.Hotspots) != 1 || rep.Hotspots[0].Count != 2 {
 		t.Fatalf("unexpected providers/hotspots: prov=%+v hotspots=%+v", rep.Providers, rep.Hotspots)
-	}
-	if rep.RSIComparison == nil ||
-		rep.RSIComparison.BaselineVersion != "hrn_old111111111" ||
-		rep.RSIComparison.CurrentVersion != "hrn_new222222222" ||
-		rep.RSIComparison.ChangePct != -100 {
-		t.Fatalf("unexpected RSI comparison: %+v", rep.RSIComparison)
 	}
 
 	// Inspect & Clear verification

@@ -25,7 +25,7 @@ func (c *CLI) cmdCompletion(args []string) int {
 	return ExitOK
 }
 
-const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config trust untrust telemetry doctor serve upgrade completion version help"
+const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions models mcp auth config trust untrust telemetry doctor serve upgrade completion version help"
 
 const bashCompletion = `# affer bash completion
 _affer_completions() {
@@ -42,14 +42,12 @@ _affer_completions() {
       COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
     sessions)
       COMPREPLY=( $(compgen -W "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate --all --archived --pinned --limit --json --force --apply" -- "$cur") ) ;;
-    rsi)
-      COMPREPLY=( $(compgen -W "harvest status show mark harness eval propose proposals apply rollback loop --all --archived --class --model --status --limit --ledger --sim --max-files --max-added-bytes --iterations --include-proposed --harvest --category --case --compare-default --from-sim --dry-run --no-verify --no-record --no-fail --keep-sim --global --force --json" -- "$cur") ) ;;
     mcp)
       COMPREPLY=( $(compgen -W "list add remove serve-proxy --transport --url --env" -- "$cur") ) ;;
     config)
       COMPREPLY=( $(compgen -W "get set list --global" -- "$cur") ) ;;
     telemetry)
-      COMPREPLY=( $(compgen -W "status enable disable stats rsi inspect clear flush --mode --endpoint --days --model --provider --limit --global --json" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "status enable disable stats inspect clear flush --mode --endpoint --days --model --provider --limit --global --json" -- "$cur") ) ;;
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
@@ -73,7 +71,7 @@ const zshCompletion = `#compdef affer
 # affer zsh completion
 _affer() {
   local -a commands
-  commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config trust untrust telemetry doctor serve upgrade completion version help)
+  commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions models mcp auth config trust untrust telemetry doctor serve upgrade completion version help)
   _arguments -C \
     '--config[extra config path]' \
     '--data-dir[override data directory]' \
@@ -88,10 +86,9 @@ _affer() {
       case $words[1] in
         completion) _values shell bash zsh fish ;;
         sessions) _values action list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate ;;
-        rsi) _values action harvest status show mark harness eval propose proposals apply rollback loop ;;
         auth) _values action login logout status list ;;
         config) _values action get set list ;;
-        telemetry) _values action status enable disable stats rsi inspect clear flush ;;
+        telemetry) _values action status enable disable stats inspect clear flush ;;
         mcp) _values action list add remove serve-proxy ;;
       esac ;;
   esac
@@ -106,10 +103,9 @@ complete -c affer -l data-dir -d 'override data directory' -r
 complete -c affer -l version -d 'print version'
 complete -c affer -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
 complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"
-complete -c affer -n "__fish_seen_subcommand_from rsi" -a "harvest status show mark harness eval propose proposals apply rollback loop"
 complete -c affer -n "__fish_seen_subcommand_from auth" -a "login logout status list"
 complete -c affer -n "__fish_seen_subcommand_from config" -a "get set list"
-complete -c affer -n "__fish_seen_subcommand_from telemetry" -a "status enable disable stats rsi inspect clear flush"
+complete -c affer -n "__fish_seen_subcommand_from telemetry" -a "status enable disable stats inspect clear flush"
 complete -c affer -n "__fish_seen_subcommand_from mcp" -a "list add remove serve-proxy"
 `
 

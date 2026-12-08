@@ -1,6 +1,6 @@
 // Package telemetry implements privacy-safe, toggleable local JSONL and
 // remote Cloudflare Worker telemetry for CLI workflows, provider reliability,
-// cross-project spend analytics, and RSI harness impact tracking.
+// and cross-project spend analytics.
 package telemetry
 
 const (
@@ -49,7 +49,7 @@ type Event struct {
 	Headless     bool   `json:"headless,omitempty"`
 	DurationMs   int64  `json:"durationMs,omitempty"`
 
-	// Provider reliability, turn cost/usage, and RSI harness tracking.
+	// Provider reliability, turn cost/usage, and harness version tracking.
 	Provider       string  `json:"provider,omitempty"`
 	ModelFamily    string  `json:"modelFamily,omitempty"`
 	ModelID        string  `json:"modelId,omitempty"`
@@ -70,7 +70,7 @@ type Event struct {
 	ToolErrors     int     `json:"toolErrors,omitempty"`
 	TurnStatus     string  `json:"turnStatus,omitempty"`
 
-	// Aggregated failure signal classification (mirrors rsi.FailureClass).
+	// Aggregated failure signal classification.
 	FailureClass string `json:"failureClass,omitempty"`
 	Tool         string `json:"tool,omitempty"`
 	Signature    string `json:"signature,omitempty"`

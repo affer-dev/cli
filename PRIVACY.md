@@ -33,7 +33,7 @@ Fields are allowlisted by the collector; anything not in this list is dropped.
 | `exitCode`, `durationMs`, `headless` | `0`, `412` | reliability and workflow friction |
 | `provider`, `modelFamily`, `modelId` | `openrouter`, `claude`, `claude-sonnet-4-5` | provider reliability and latency |
 | `httpStatus`, `errorKind`, `retryCount`, `latencyMs` | `429`, `rate_limit`, `1`, `810` | failure classification |
-| `sessionKind`, `ephemeral`, `permissionMode`, `harnessVersion` | `tui`, `false`, `plan`, `hrn_ab12cd34ef56` | harness/RSI impact analysis |
+| `sessionKind`, `ephemeral`, `permissionMode`, `harnessVersion` | `tui`, `false`, `plan`, `hrn_ab12cd34ef56` | harness version reliability analysis |
 | `inputTokens`, `outputTokens`, `cacheTokens`, `costUsd`, `rounds`, `toolCalls`, `toolErrors`, `turnStatus` | `1000`, `0.012` | cost and turn-shape analytics |
 | `failureClass`, `tool`, `signature` | `tool_error`, `bash`, `exit code <n>` | aggregated failure taxonomy; signatures are sanitized |
 

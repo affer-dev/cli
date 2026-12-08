@@ -55,10 +55,6 @@ func dataSubdirFile(dataDir, sub, filename string) string {
 	return filepath.Join(dir, filename)
 }
 
-func simDataFile(dataDir, filename string) string {
-	return dataSubdirFile(dataDir, "sim", filename)
-}
-
 // TelemetryEventsPath returns <dataDir>/telemetry/events.jsonl, creating the parent directory.
 func TelemetryEventsPath(dataDir string) string {
 	return dataSubdirFile(dataDir, "telemetry", "events.jsonl")
@@ -67,16 +63,6 @@ func TelemetryEventsPath(dataDir string) string {
 // TelemetryInstallIDPath returns <dataDir>/telemetry/install-id, creating the parent directory.
 func TelemetryInstallIDPath(dataDir string) string {
 	return dataSubdirFile(dataDir, "telemetry", "install-id")
-}
-
-// SimEvalHistoryPath returns <dataDir>/sim/eval-history.jsonl, creating the parent directory.
-func SimEvalHistoryPath(dataDir string) string {
-	return simDataFile(dataDir, "eval-history.jsonl")
-}
-
-// SimProposalsPath returns <dataDir>/sim/proposals.jsonl, creating the parent directory.
-func SimProposalsPath(dataDir string) string {
-	return simDataFile(dataDir, "proposals.jsonl")
 }
 
 // DataDir returns the effective data directory: $AFFER_DATA_DIR wins,
@@ -102,11 +88,6 @@ func DefaultDBPath(dataDir string) string {
 	}
 	_ = os.MkdirAll(dataDir, 0o755)
 	return filepath.Join(dataDir, "state.db")
-}
-
-// SimLedgerPath returns <dataDir>/sim/ledger.jsonl, creating the parent directory.
-func SimLedgerPath(dataDir string) string {
-	return simDataFile(dataDir, "ledger.jsonl")
 }
 
 // FindProjectRoot walks up from start until a .git or package.json

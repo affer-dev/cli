@@ -56,10 +56,10 @@ type ProviderHealthStat struct {
 
 // CommandStat summarizes CLI or slash command frequency and duration.
 type CommandStat struct {
-	Name       string `json:"name"`
-	Count      int    `json:"count"`
-	Errors     int    `json:"errors,omitempty"`
-	AvgDurMs   int64  `json:"avgDurMs,omitempty"`
+	Name     string `json:"name"`
+	Count    int    `json:"count"`
+	Errors   int    `json:"errors,omitempty"`
+	AvgDurMs int64  `json:"avgDurMs,omitempty"`
 }
 
 // HotspotStat aggregates failure hotspots by class, model family, tool, and OS.
@@ -72,57 +72,30 @@ type HotspotStat struct {
 	SampleSignature string `json:"sampleSignature,omitempty"`
 }
 
-// HarnessImpactStat compares real-world failure rates across harness versions.
-type HarnessImpactStat struct {
-	HarnessVersion string  `json:"harnessVersion"`
-	Turns          int     `json:"turns"`
-	Signals        int     `json:"signals"`
-	SignalsPerTurn float64 `json:"signalsPerTurn"`
-	ToolCalls      int     `json:"toolCalls"`
-	ToolErrors     int     `json:"toolErrors"`
-	ErrorTurns     int     `json:"errorTurns"`
-	AvgTurnMs      int64   `json:"avgTurnMs"`
-	CostUSD        float64 `json:"costUsd"`
-	FirstSeenAt    int64   `json:"firstSeenAt"`
-	LastSeenAt     int64   `json:"lastSeenAt"`
-}
-
-// RSIVersionDelta compares the oldest observed harness version against the latest.
-type RSIVersionDelta struct {
-	BaselineVersion        string  `json:"baselineVersion"`
-	CurrentVersion         string  `json:"currentVersion"`
-	BaselineSignalsPerTurn float64 `json:"baselineSignalsPerTurn"`
-	CurrentSignalsPerTurn  float64 `json:"currentSignalsPerTurn"`
-	DeltaSignalsPerTurn    float64 `json:"deltaSignalsPerTurn"`
-	ChangePct              float64 `json:"changePct"`
-}
-
-// LocalReport summarizes all offline JSONL telemetry for usage, provider health, and RSI impact.
+// LocalReport summarizes all offline JSONL telemetry for usage, reliability, and failure hotspots.
 type LocalReport struct {
-	EventsPath       string               `json:"eventsPath"`
-	TotalEvents      int                  `json:"totalEvents"`
-	WindowDays       int                  `json:"windowDays,omitempty"`
-	OldestAt         int64                `json:"oldestAt,omitempty"`
-	NewestAt         int64                `json:"newestAt,omitempty"`
-	TotalTurns       int                  `json:"totalTurns"`
-	EphemeralTurns   int                  `json:"ephemeralTurns"`
-	InputTokens      int64                `json:"inputTokens"`
-	OutputTokens     int64                `json:"outputTokens"`
-	CacheTokens      int64                `json:"cacheTokens"`
-	TotalCostUSD     float64              `json:"totalCostUsd"`
-	TotalSignals     int                  `json:"totalSignals"`
-	HeadlessRuns     int                  `json:"headlessRuns"`
-	InteractiveRuns  int                  `json:"interactiveRuns"`
-	ByModel          []ModelUsageStat     `json:"byModel,omitempty"`
-	ByWeek           []WeekUsageStat      `json:"byWeek,omitempty"`
-	Providers        []ProviderHealthStat `json:"providers,omitempty"`
-	CLICommands      []CommandStat        `json:"cliCommands,omitempty"`
-	SlashCommands    []CommandStat        `json:"slashCommands,omitempty"`
-	Platforms        []CommandStat        `json:"platforms,omitempty"`
-	Versions         []CommandStat        `json:"versions,omitempty"`
-	Hotspots         []HotspotStat        `json:"hotspots,omitempty"`
-	HarnessImpact    []HarnessImpactStat  `json:"harnessImpact,omitempty"`
-	RSIComparison    *RSIVersionDelta     `json:"rsiComparison,omitempty"`
+	EventsPath      string               `json:"eventsPath"`
+	TotalEvents     int                  `json:"totalEvents"`
+	WindowDays      int                  `json:"windowDays,omitempty"`
+	OldestAt        int64                `json:"oldestAt,omitempty"`
+	NewestAt        int64                `json:"newestAt,omitempty"`
+	TotalTurns      int                  `json:"totalTurns"`
+	EphemeralTurns  int                  `json:"ephemeralTurns"`
+	InputTokens     int64                `json:"inputTokens"`
+	OutputTokens    int64                `json:"outputTokens"`
+	CacheTokens     int64                `json:"cacheTokens"`
+	TotalCostUSD    float64              `json:"totalCostUsd"`
+	TotalSignals    int                  `json:"totalSignals"`
+	HeadlessRuns    int                  `json:"headlessRuns"`
+	InteractiveRuns int                  `json:"interactiveRuns"`
+	ByModel         []ModelUsageStat     `json:"byModel,omitempty"`
+	ByWeek          []WeekUsageStat      `json:"byWeek,omitempty"`
+	Providers       []ProviderHealthStat `json:"providers,omitempty"`
+	CLICommands     []CommandStat        `json:"cliCommands,omitempty"`
+	SlashCommands   []CommandStat        `json:"slashCommands,omitempty"`
+	Platforms       []CommandStat        `json:"platforms,omitempty"`
+	Versions        []CommandStat        `json:"versions,omitempty"`
+	Hotspots        []HotspotStat        `json:"hotspots,omitempty"`
 }
 
 // ReadEvents reads stored JSONL telemetry oldest-first, including one rotated .1 archive if present.
@@ -196,7 +169,7 @@ func Clear(eventsPath string) (bool, error) {
 	return removed, nil
 }
 
-// Summarize aggregates local telemetry into spend, reliability, feature, hotspot, and RSI views.
+// Summarize aggregates local telemetry into spend, reliability, feature, and hotspot views.
 func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 	all, err := ReadEvents(eventsPath)
 	if err != nil {
@@ -223,10 +196,6 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 		latencies []int64
 		latSum    int64
 	}
-	type hrnAcc struct {
-		HarnessImpactStat
-		durSum int64
-	}
 	models := map[string]*modelAcc{}
 	weeks := map[string]*WeekUsageStat{}
 	provs := map[string]*provAcc{}
@@ -235,25 +204,6 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 	platforms := map[string]*cmdAcc{}
 	versions := map[string]*cmdAcc{}
 	hotspots := map[string]*HotspotStat{}
-	harnesses := map[string]*hrnAcc{}
-
-	getHarness := func(ver string, ts int64) *hrnAcc {
-		v := nonEmpty(ver, "untracked")
-		ha := harnesses[v]
-		if ha == nil {
-			ha = &hrnAcc{HarnessImpactStat: HarnessImpactStat{HarnessVersion: v, FirstSeenAt: ts, LastSeenAt: ts}}
-			harnesses[v] = ha
-		}
-		if ts > 0 {
-			if ha.FirstSeenAt == 0 || ts < ha.FirstSeenAt {
-				ha.FirstSeenAt = ts
-			}
-			if ts > ha.LastSeenAt {
-				ha.LastSeenAt = ts
-			}
-		}
-		return ha
-	}
 
 	for _, ev := range all {
 		if minTS > 0 && ev.Timestamp > 0 && ev.Timestamp < minTS {
@@ -356,16 +306,6 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 			wk.TotalTokens += ev.InputTokens + ev.OutputTokens + ev.CacheTokens
 			wk.CostUSD += ev.CostUSD
 
-			ha := getHarness(ev.HarnessVersion, ev.Timestamp)
-			ha.Turns++
-			ha.ToolCalls += ev.ToolCalls
-			ha.ToolErrors += ev.ToolErrors
-			ha.CostUSD += ev.CostUSD
-			ha.durSum += ev.DurationMs
-			if ev.TurnStatus != "" && ev.TurnStatus != "done" {
-				ha.ErrorTurns++
-			}
-
 		case EventFailureSignal:
 			rep.TotalSignals++
 			wk := ensureWeek(weeks, weekKey)
@@ -387,9 +327,6 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 			if hs.SampleSignature == "" && ev.Signature != "" {
 				hs.SampleSignature = ev.Signature
 			}
-
-			ha := getHarness(ev.HarnessVersion, ev.Timestamp)
-			ha.Signals++
 		}
 	}
 
@@ -419,7 +356,7 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 			pa.AvgLatencyMs = pa.latSum / int64(pa.Calls)
 			pa.ErrorRate = float64(pa.Calls-pa.OKCount) / float64(pa.Calls)
 			sort.Slice(pa.latencies, func(i, j int) bool { return pa.latencies[i] < pa.latencies[j] })
-			idx := (95*len(pa.latencies) + 99) / 100 - 1
+			idx := (95*len(pa.latencies)+99)/100 - 1
 			if idx < 0 {
 				idx = 0
 			}
@@ -451,45 +388,6 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 		}
 		return rep.Hotspots[i].FailureClass < rep.Hotspots[j].FailureClass
 	})
-
-	for _, ha := range harnesses {
-		if ha.Turns > 0 {
-			ha.SignalsPerTurn = float64(ha.Signals) / float64(ha.Turns)
-			ha.AvgTurnMs = ha.durSum / int64(ha.Turns)
-		}
-		rep.HarnessImpact = append(rep.HarnessImpact, ha.HarnessImpactStat)
-	}
-	sort.Slice(rep.HarnessImpact, func(i, j int) bool {
-		if rep.HarnessImpact[i].FirstSeenAt != rep.HarnessImpact[j].FirstSeenAt {
-			return rep.HarnessImpact[i].FirstSeenAt < rep.HarnessImpact[j].FirstSeenAt
-		}
-		return rep.HarnessImpact[i].HarnessVersion < rep.HarnessImpact[j].HarnessVersion
-	})
-
-	// Build oldest->newest RSI impact comparison when >= 2 tracked harness versions have turns.
-	var tracked []HarnessImpactStat
-	for _, h := range rep.HarnessImpact {
-		if h.HarnessVersion != "untracked" && h.Turns > 0 {
-			tracked = append(tracked, h)
-		}
-	}
-	if len(tracked) >= 2 {
-		base := tracked[0]
-		cur := tracked[len(tracked)-1]
-		delta := cur.SignalsPerTurn - base.SignalsPerTurn
-		pct := 0.0
-		if base.SignalsPerTurn > 0 {
-			pct = (delta / base.SignalsPerTurn) * 100
-		}
-		rep.RSIComparison = &RSIVersionDelta{
-			BaselineVersion:        base.HarnessVersion,
-			CurrentVersion:         cur.HarnessVersion,
-			BaselineSignalsPerTurn: base.SignalsPerTurn,
-			CurrentSignalsPerTurn:  cur.SignalsPerTurn,
-			DeltaSignalsPerTurn:    delta,
-			ChangePct:              pct,
-		}
-	}
 
 	return rep, nil
 }

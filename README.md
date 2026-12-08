@@ -164,32 +164,9 @@ Run `/diff` inside a Git repository to open a dedicated two-pane review workspac
 
 ---
 
-## Recursive Self-Improvement (RSI)
+## Layered Harness Prompts
 
-`affer` includes an offline, deterministic harness engineering pipeline inside `affer rsi` that turns observed session friction into verified Tier-1 prompt guardrails — with **zero API cost** during evaluation and strict rollback protection:
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/rsi-loop.png" alt="affer rsi harness show, loop, and offline deterministic eval gate output" width="92%" />
-</p>
-
-1. **Harvest (Phase 1):** `affer rsi harvest` scans SQLite session transcripts into a deduplicated Self-Improvement Memory ledger (`<dataDir>/sim/ledger.jsonl`), classifying signals (`plan_mode_denial`, `permission_denial`, `invalid_tool_args`, `tool_error`, `tool_loop`, `hook_block`, `finish_error`).
-2. **Externalized Layered Harness (Phase 2):** Prompt layers resolve in order `embedded -> ~/.config/affer/harness -> <root>/.affer/harness` across `base.md`, `plan.md`, `tools.md`, `recovery.md`, and `models/<family>.md`. Every composition stamps a deterministic `hrn_<12-hex>` `harness_version` onto sessions, turns, rollouts, and SIM entries.
-3. **Offline Deterministic Eval Gate (Phase 3):** `affer rsi eval run --from-sim --compare-default` executes built-in gates, custom JSON suites (`evals/*.json`), and SIM-generated replay cases inside isolated sandboxes against scripted mock providers — catching regressions before anything ships.
-4. **Bounded Loop & Auto-Rollback (Phase 4):** `affer rsi loop` (or `propose` / `apply` / `rollback`) synthesizes bounded Tier-1 patches under strict path/byte limits and `PLAN MODE ACTIVE` invariants, gates them against baseline evals, promotes verified SIM entries, or automatically restores pre-apply file snapshots on any regression.
-
-```bash
-# Inspect active layered harness and resolved version
-affer rsi harness show
-
-# Scaffold editable .affer/harness/ templates and starter evals
-affer rsi harness init
-affer rsi eval init
-
-# Harvest failures from session history and run the bounded verification loop
-affer rsi harvest --all
-affer rsi loop --from-sim --dry-run
-affer rsi loop --from-sim
-```
+Prompt layers resolve in order `embedded -> ~/.config/affer/harness -> <root>/.affer/harness` across `base.md`, `plan.md`, `tools.md`, `recovery.md`, and `models/<family>.md`. Every composition stamps a deterministic `hrn_<12-hex>` `harness_version` onto sessions, turns, and rollouts; edit `.affer/harness/*.md` directly to customize behavior for your workspace or model family.
 
 ---
 
@@ -201,13 +178,12 @@ affer rsi loop --from-sim
 | `affer run [flags] [prompt]` | One-shot agent run (`--print`, `--output-format json\|stream-json`, `--permission-mode`, `--max-turns`) |
 | `affer resume` / `affer fork` | Resume or fork an existing session (`--last`, `--before-turn`) |
 | `affer sessions <action>` | Manage sessions (`list`, `show`, `fork`, `archive`, `pin`, `rename`, `revert`, `turns`, `queue`, `backfill`, `migrate`) |
-| `affer rsi <subcommand>` | `harvest`, `status`, `show`, `mark`, `harness`, `eval`, `propose`, `proposals`, `apply`, `rollback`, `loop` |
 | `affer models` | List catalog models & provider availability |
 | `affer auth <login\|logout\|status\|list>` | Manage provider credentials (`anthropic`, `openai`, `gemini`, `groq`, `deepseek`, `openrouter`, `ollama`) |
 | `affer config <list\|show\|get\|set>` | Inspect or edit JSONC configuration (`~/.config/affer/affer.json` & project `affer.json`) |
 | `affer mcp <list\|add\|remove\|get\|serve-proxy>` | Configure stdio / Streamable HTTP MCP servers |
 | `affer trust` / `affer untrust` | Trust or revoke project `affer.json` in the current folder |
-| `affer telemetry <action>` | Inspect/toggle telemetry (`status`, `enable`, `disable`, `stats`, `rsi`, `inspect`, `clear`, `flush`) |
+| `affer telemetry <action>` | Inspect/toggle telemetry (`status`, `enable`, `disable`, `stats`, `inspect`, `clear`, `flush`) |
 | `affer serve [--port 3457]` | Start local REST + NDJSON streaming HTTP API |
 | `affer doctor` / `affer upgrade` / `affer completion` | Environment checks, release updates, & shell completions (`bash`, `zsh`, `fish`) |
 
@@ -264,15 +240,14 @@ Unidirectional package layering across a single Go module (`github.com/affer-dev
 cmd/affer/               # Binary entrypoint (cli.Main)
 internal/
 ├── schema/              # Domain types, JSONC parser, rollout & session contracts
-├── paths/               # Project root discovery & XDG config/data/SIM/eval paths
+├── paths/               # Project root discovery & XDG config/data paths
 ├── config/              # Layered JSONC loader, validation, dot-path mutations, auth store
 ├── eventbus/            # In-process pub/sub, secret scrubbing, rotating logs
 ├── ai/                  # Provider adapters (Anthropic, OpenAI-compatible, Gemini), SSE, catalog
 ├── modelselect/         # Connected-first & recent-first model resolution
 ├── store/               # Pure-Go SQLite (WAL) store & embedded migrations
 ├── rollout/             # JSONL rollout persistence & reconciliation
-├── harness/             # Layered Tier-1 prompt specs & deterministic hrn_* hashing
-├── rsi/                 # SIM ledger, failure harvester, offline eval runner, bounded propose/apply/rollback loop
+├── harness/             # Layered prompt specs & deterministic hrn_* hashing
 ├── permissions/         # Interactive/plan/allow/deny rule evaluation & bash safety checks
 ├── context/             # AFFER.md hierarchy & @import token budget management
 ├── compact/             # Conversation windowing & context compaction
