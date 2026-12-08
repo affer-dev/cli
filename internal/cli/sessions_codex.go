@@ -33,6 +33,8 @@ func (c *CLI) cmdResume(args []string) int {
 		switch {
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
+		case a == "--offline":
+			c.Offline = true
 		case a == "--last":
 			last = true
 		case a == "--all":

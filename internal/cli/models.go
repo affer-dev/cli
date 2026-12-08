@@ -10,6 +10,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -80,8 +81,25 @@ func (c *CLI) cmdModels(args []string) int {
 			}
 		}
 	}
+	if refresh && (cfg.Offline || c.Offline) && provider != "" {
+		baseURL := aiProviderConfig(provider, cfg.Providers[provider], cfg.Data.Directory).BaseURL
+		if err := local.CheckEndpointAllowed(baseURL, true); err != nil {
+			fmt.Fprintf(c.err(), "affer models: --refresh blocked for remote provider %q: %v\n", provider, err)
+			return ExitError
+		}
+	}
 	if refresh || len(catalog) == 0 {
 		fetched := c.fetchCatalog(cfg, provider)
+		if (refresh && (all || provider == "")) || local.IsLocalProvider(provider, aiProviderConfig(provider, cfg.Providers[provider], cfg.Data.Directory).BaseURL) {
+			if probed := c.probeLocalCatalog(cfg, provider); len(probed) > 0 {
+				if fetched == nil {
+					fetched = map[string]schema.ModelPrice{}
+				}
+				for k, v := range probed {
+					fetched[k] = v
+				}
+			}
+		}
 		if len(fetched) > 0 {
 			// /models commonly omits rates and capability fields. Merge partial
 			// records so refresh cannot erase authoritative builtin/cache data or
@@ -138,6 +156,9 @@ func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schem
 		provCfg = cfg.Providers[provider]
 	}
 	aiCfg := aiProviderConfig(provider, provCfg)
+	if err := local.CheckEndpointAllowed(aiCfg.BaseURL, c.Offline || (cfg != nil && cfg.Offline)); err != nil {
+		return nil
+	}
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		if rr := config.ResolveKey(provider, cfg, auth, paths.AuthPath()); rr.Key != "" {
 			aiCfg.APIKey = rr.Key
@@ -146,4 +167,35 @@ func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schem
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return ai.FetchCatalog(ctx, aiCfg)
+}
+
+func (c *CLI) probeLocalCatalog(cfg *config.Config, onlyProvider string) map[string]schema.ModelPrice {
+	custom := map[string]string{}
+	mapBudget := 1500
+	if cfg != nil {
+		mapBudget = cfg.MapBudget
+		for name, p := range cfg.Providers {
+			if p != nil && !p.Disabled && local.IsLocalProvider(name, p.BaseURL) && strings.TrimSpace(p.BaseURL) != "" {
+				custom[name] = p.BaseURL
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	statuses := local.ProbeAll(ctx, custom)
+	out := map[string]schema.ModelPrice{}
+	for _, st := range statuses {
+		if !st.Reachable {
+			continue
+		}
+		if onlyProvider != "" && st.Provider != onlyProvider {
+			continue
+		}
+		for i := range st.Models {
+			m := st.Models[i]
+			prof := local.ResolveProfile(st.Provider, m.ModelID, &m, mapBudget)
+			out[st.Provider+"/"+m.ModelID] = local.ToModelPrice(prof)
+		}
+	}
+	return out
 }

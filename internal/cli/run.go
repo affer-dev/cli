@@ -57,6 +57,7 @@ type RunFlags struct {
 	SandboxMode        string
 	MapBudget          int
 	MapBudgetSet       bool
+	Offline            bool
 	SkipPerms          bool
 	IncludePartial     bool
 	AllowedTools       []string
@@ -207,6 +208,8 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 			}
 			f.MapBudget = n
 			f.MapBudgetSet = true
+		case a == "--offline":
+			f.Offline = true
 		case a == "--dangerously-skip-permissions":
 			f.SkipPerms = true
 		case a == "--include-partial-messages":
@@ -307,6 +310,16 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		return RunResult{}, ExitError
 	}
 	defer st.Close()
+
+	if flags != nil && flags.Offline {
+		c.Offline = true
+		cp := *cfg
+		cp.Offline = true
+		cp.Telemetry.Enabled = false
+		cp.Telemetry.Mode = "off"
+		cp.Telemetry.Endpoint = ""
+		cfg = &cp
+	}
 
 	model := c.resolveModel(cfg, flags.Model, st)
 	if model == "" {
@@ -424,6 +437,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		SubtreeLoader:        afercontext.LoadSubtree,
 		DataDir:              c.effectiveDataDir(cfg),
 		MapBudget:            cfg.MapBudget,
+		Offline:              cfg.Offline,
 		CompactSummarizer:    summarizer,
 		AutoCompact:          cfg.AutoCompact,
 		Diagnostics:          lspDiagnosticsFn(lspMgr),

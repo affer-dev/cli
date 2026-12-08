@@ -12,6 +12,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
@@ -303,7 +304,7 @@ func (a *App) CatalogModels() []ModelChoice {
 		for _, id := range cp.Models {
 			ref := provName + "/" + id
 			if _, ok := merged[ref]; !ok {
-				merged[ref] = schema.ModelPrice{PricingUnknown: provName != "ollama"}
+				merged[ref] = schema.ModelPrice{PricingUnknown: !local.IsLocalProvider(provName, cp.BaseURL)}
 			}
 		}
 	}
@@ -322,7 +323,7 @@ func (a *App) CatalogModels() []ModelChoice {
 	if cur != "" {
 		if _, ok := merged[cur]; !ok {
 			prov, _ := ai.ParseModelRef(cur)
-			merged[cur] = schema.ModelPrice{PricingUnknown: prov != "ollama"}
+			merged[cur] = schema.ModelPrice{PricingUnknown: !local.IsLocalProvider(prov, "")}
 		}
 	}
 
@@ -406,8 +407,24 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 			}
 			cfg.APIKey = rr.Key
 		}
+		if a.Cfg != nil && a.Cfg.Offline && local.CheckEndpointAllowed(cfg.BaseURL, true) != nil {
+			continue
+		}
 		fctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		fetched := ai.FetchCatalog(fctx, cfg)
+		if local.IsLocalProvider(name, cfg.BaseURL) {
+			st := local.ProbeServer(fctx, name, "", cfg.BaseURL)
+			if st.Reachable {
+				if fetched == nil {
+					fetched = map[string]schema.ModelPrice{}
+				}
+				for i := range st.Models {
+					m := st.Models[i]
+					prof := local.ResolveProfile(name, m.ModelID, &m, a.Cfg.MapBudget)
+					fetched[name+"/"+m.ModelID] = local.ToModelPrice(prof)
+				}
+			}
+		}
 		cancel()
 		for k := range fetched {
 			if _, ok := updated[k]; !ok {

@@ -78,6 +78,9 @@ func ResolvePolicy(cfg *config.TelemetryConfig) Policy {
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("DO_NOT_TRACK"))); v == "1" || v == "true" || v == "yes" {
 		return Policy{Enabled: false, Mode: ModeOff, Endpoint: p.Endpoint, DisabledBy: "DO_NOT_TRACK"}
 	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AFFER_OFFLINE"))); v == "1" || v == "true" || v == "on" || v == "yes" {
+		return Policy{Enabled: false, Mode: ModeOff, DisabledBy: "AFFER_OFFLINE"}
+	}
 
 	if !p.Enabled || p.Mode == ModeOff {
 		return Policy{Enabled: false, Mode: ModeOff, Endpoint: p.Endpoint, DisabledBy: "config"}

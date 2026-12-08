@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
@@ -28,6 +30,14 @@ func (c *CLI) loadConfig() (*config.Config, error) {
 	}
 	if c.MapBudgetSet {
 		cfg.MapBudget = c.MapBudget
+	}
+	if c.Offline {
+		cfg.Offline = true
+	}
+	if cfg.Offline {
+		cfg.Telemetry.Enabled = false
+		cfg.Telemetry.Mode = "off"
+		cfg.Telemetry.Endpoint = ""
 	}
 	return cfg, nil
 }
@@ -163,6 +173,9 @@ func (c *CLI) resolveProvider(cfg *config.Config, modelRef string) (ai.Provider,
 	if hasProv && provCfg != nil && provCfg.Disabled {
 		return nil, schema.ModelPrice{}, fmt.Errorf("provider %q is disabled in config", providerName)
 	}
+	if err := local.CheckEndpointAllowed(aiCfg.BaseURL, cfg != nil && cfg.Offline); err != nil {
+		return nil, schema.ModelPrice{}, err
+	}
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		rr := config.ResolveKey(providerName, cfg, auth, paths.AuthPath())
 		if rr.Key == "" {
@@ -179,6 +192,13 @@ func (c *CLI) resolveProvider(cfg *config.Config, modelRef string) (ai.Provider,
 		return nil, schema.ModelPrice{}, err
 	}
 	price := modelPrice(cfg, aiCfg, providerName, modelID)
+	if local.IsLocalProvider(providerName, aiCfg.BaseURL) {
+		mapBudget := 1500
+		if cfg != nil {
+			mapBudget = cfg.MapBudget
+		}
+		price, _ = local.EnrichModelPrice(context.Background(), providerName, aiCfg.BaseURL, modelID, price, mapBudget)
+	}
 	return prov, price, nil
 }
 
@@ -257,6 +277,9 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 		dataDir = cfg.Data.Directory
 	}
 	aiCfg := aiProviderConfig(providerName, provCfg, dataDir)
+	if err := local.CheckEndpointAllowed(aiCfg.BaseURL, cfg != nil && cfg.Offline); err != nil {
+		return nil, schema.ModelPrice{}, err
+	}
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		rr := config.ResolveKey(providerName, cfg, auth, paths.AuthPath())
 		if rr.Err != nil {
@@ -278,6 +301,13 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 		price = p
 	} else if p, ok := catalog[modelRef]; ok {
 		price = p
+	}
+	if local.IsLocalProvider(providerName, aiCfg.BaseURL) {
+		mapBudget := 1500
+		if cfg != nil {
+			mapBudget = cfg.MapBudget
+		}
+		price, _ = local.EnrichModelPrice(context.Background(), providerName, aiCfg.BaseURL, modelID, price, mapBudget)
 	}
 	return prov, price, nil
 }

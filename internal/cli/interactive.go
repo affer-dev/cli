@@ -68,6 +68,8 @@ func (c *CLI) cmdTUI(args []string) int {
 			}
 			mapBudget = n
 			mapBudgetSet = true
+		case a == "--offline":
+			c.Offline = true
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
 				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
@@ -101,8 +103,12 @@ func (c *CLI) cmdTUI(args []string) int {
 			st.Close()
 		}
 	}
-	if c.NoTelemetry {
+	if c.NoTelemetry || c.Offline {
 		cp := *cfg
+		if c.Offline {
+			cp.Offline = true
+			cp.Telemetry.Endpoint = ""
+		}
 		cp.Telemetry.Enabled = false
 		cp.Telemetry.Mode = "off"
 		cfg = &cp

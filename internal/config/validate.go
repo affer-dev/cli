@@ -62,6 +62,7 @@ func validateNode(file string, root *schema.Node) []string {
 			v.ve.add(v.file, v.keyNode(root, "mapBudget"), "$.mapBudget", "must be a non-negative integer")
 		}
 	}
+	v.checkBoolKey(root, "offline")
 	v.checkBoolKey(root, "autoCompact")
 	v.checkTUI(root)
 	v.checkShell(root)
@@ -581,6 +582,8 @@ func decodeConfig(root *schema.Node) *Config {
 			if n.Kind == schema.KindNumber {
 				cfg.MapBudget = int(n.Num)
 			}
+		case "offline":
+			cfg.Offline = n.Bool
 		case "autoCompact":
 			cfg.AutoCompact = n.Bool
 		case "tui":

@@ -280,6 +280,7 @@ type Config struct {
 	Permissions  PermissionsConfig           `json:"permissions,omitzero"`
 	ContextPaths []string                    `json:"contextPaths,omitempty"`
 	MapBudget    int                         `json:"mapBudget,omitempty"`
+	Offline      bool                        `json:"offline,omitempty"`
 	AutoCompact  bool                        `json:"autoCompact"`
 	TUI          TUIConfig                   `json:"tui,omitzero"`
 	Shell        ShellConfig                 `json:"shell,omitzero"`
@@ -299,7 +300,7 @@ type Config struct {
 // TopLevelKeys is the closed set of accepted affer.json top-level keys.
 var TopLevelKeys = map[string]bool{
 	"$schema": true, "model": true, "smallModel": true, "agents": true,
-	"providers": true, "permissions": true, "contextPaths": true, "mapBudget": true,
+	"providers": true, "permissions": true, "contextPaths": true, "mapBudget": true, "offline": true,
 	"autoCompact": true, "tui": true, "shell": true, "bash": true, "sandbox": true,
 	"mcpServers": true, "lsp": true, "hooks": true, "data": true,
 	"telemetry": true,

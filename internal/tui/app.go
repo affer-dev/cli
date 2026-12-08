@@ -20,6 +20,7 @@ import (
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/lsp"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
@@ -178,15 +179,20 @@ func NewApp(opts Options) (*App, error) {
 	}
 
 	app := &App{
-		Cfg:           cfg,
-		Store:         st,
-		VM:            NewViewModel(),
-		sessionID:     opts.SessionID,
-		Root:          root,
-		dataDir:       dataDir,
-		catalog:       ai.EffectiveCatalog(dataDir),
-		bus:           eventbus.NewBus(),
-		telemetry:     telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
+		Cfg:       cfg,
+		Store:     st,
+		VM:        NewViewModel(),
+		sessionID: opts.SessionID,
+		Root:      root,
+		dataDir:   dataDir,
+		catalog:   ai.EffectiveCatalog(dataDir),
+		bus:       eventbus.NewBus(),
+		telemetry: func() *telemetry.Recorder {
+			if cfg.Offline {
+				return nil
+			}
+			return telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion)
+		}(),
 		themeName:     cfg.TUI.Theme,
 		modelRef:      pickInitialModel(cfg, dataDir, st),
 		effort:        cfg.AgentTuning("main").ReasoningEffort,
@@ -327,6 +333,7 @@ func NewApp(opts Options) (*App, error) {
 		SubtreeLoader:        afercontext.LoadSubtree,
 		DataDir:              dataDir,
 		MapBudget:            cfg.MapBudget,
+		Offline:              cfg.Offline,
 		CompactSummarizer:    app.makeSummarizer(summarizerModel),
 		AutoCompact:          cfg.AutoCompact,
 		Ask:                  app.askFn(),
@@ -532,6 +539,9 @@ func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provide
 				pcfg.APIKey = key
 			}
 		}
+		if err := local.CheckEndpointAllowed(pcfg.BaseURL, a.Cfg != nil && a.Cfg.Offline); err != nil {
+			return nil, schema.ModelPrice{}, err
+		}
 		catalog := ai.EffectiveCatalog(dataDir)
 		a.catalogMu.RLock()
 		catalog = ai.MergeCatalog(catalog, a.catalog)
@@ -546,6 +556,10 @@ func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provide
 		price, known := pcfg.Models[modelID]
 		if !known {
 			price.PricingUnknown = !pcfg.NoAuth
+			pcfg.Models[modelID] = price
+		}
+		if local.IsLocalProvider(provName, pcfg.BaseURL) {
+			price, _ = local.EnrichModelPrice(context.Background(), provName, pcfg.BaseURL, modelID, price, a.Cfg.MapBudget)
 			pcfg.Models[modelID] = price
 		}
 		prov, err := ai.NewProvider(pcfg)

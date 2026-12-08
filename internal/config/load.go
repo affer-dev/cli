@@ -185,4 +185,12 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Telemetry.Enabled = false
 		cfg.Telemetry.Mode = "off"
 	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AFFER_OFFLINE"))); v == "1" || v == "true" || v == "on" || v == "yes" {
+		cfg.Offline = true
+	}
+	if cfg.Offline {
+		cfg.Telemetry.Enabled = false
+		cfg.Telemetry.Mode = "off"
+		cfg.Telemetry.Endpoint = ""
+	}
 }

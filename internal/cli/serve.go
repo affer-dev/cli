@@ -75,6 +75,8 @@ func (c *CLI) cmdServe(args []string) int {
 			}
 			mapBudget = n
 			mapBudgetSet = true
+		case a == "--offline":
+			c.Offline = true
 		default:
 			fmt.Fprintf(c.err(), "affer serve: unknown flag %q\n", a)
 			return ExitUsage
@@ -93,6 +95,14 @@ func (c *CLI) cmdServe(args []string) int {
 	if mapBudgetSet {
 		cp := *cfg
 		cp.MapBudget = mapBudget
+		cfg = &cp
+	}
+	if c.Offline {
+		cp := *cfg
+		cp.Offline = true
+		cp.Telemetry.Enabled = false
+		cp.Telemetry.Mode = "off"
+		cp.Telemetry.Endpoint = ""
 		cfg = &cp
 	}
 	st, err := store.Open(dbPath(cfg))
@@ -165,6 +175,7 @@ func (c *CLI) cmdServe(args []string) int {
 		SubtreeLoader:        afercontext.LoadSubtree,
 		DataDir:              c.effectiveDataDir(cfg),
 		MapBudget:            cfg.MapBudget,
+		Offline:              cfg.Offline,
 		CompactSummarizer:    makeAgentSummarizer(summarizerModel, resolver),
 		Diagnostics:          lspDiagnosticsFn(lspMgr),
 		OnBeforeFileWrite: func(sessionID, p string) {

@@ -105,23 +105,23 @@ func (c *fetchCache) put(key, body, mime string, redirects ...string) {
 }
 
 var (
-	reTitle       = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
-	reComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reSelfSVG     = regexp.MustCompile(`(?is)<svg\b[^>]*/>`)
-	reTag         = regexp.MustCompile(`(?s)<[^>]+>`)
+	reTitle         = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
+	reComment       = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reSelfSVG       = regexp.MustCompile(`(?is)<svg\b[^>]*/>`)
+	reTag           = regexp.MustCompile(`(?s)<[^>]+>`)
 	reSpaces        = regexp.MustCompile(`\n{3,}`)
 	reMarkdownPunct = regexp.MustCompile(`[*_#>\[\]()]`)
 	reMultiSpace    = regexp.MustCompile(`[ \t\r\n]+`)
-	reLink        = regexp.MustCompile(`(?is)<a\s[^>]*href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>`)
-	reBold        = regexp.MustCompile(`(?is)<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>`)
-	reItalic      = regexp.MustCompile(`(?is)<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>`)
-	rePre         = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre>`)
-	reCode        = regexp.MustCompile(`(?is)<code\b[^>]*>(.*?)</code>`)
-	reListItem    = regexp.MustCompile(`(?is)<li\b[^>]*>(.*?)</li>`)
-	reListEnd     = regexp.MustCompile(`(?is)</(ul|ol)>`)
-	reBreak       = regexp.MustCompile(`(?is)<br\s*/?>`)
-	reBlockEnd    = regexp.MustCompile(`(?is)</(p|div|section|article|blockquote|tr|table)>`)
-	reHeadingTags = func() []*regexp.Regexp {
+	reLink          = regexp.MustCompile(`(?is)<a\s[^>]*href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>`)
+	reBold          = regexp.MustCompile(`(?is)<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>`)
+	reItalic        = regexp.MustCompile(`(?is)<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>`)
+	rePre           = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre>`)
+	reCode          = regexp.MustCompile(`(?is)<code\b[^>]*>(.*?)</code>`)
+	reListItem      = regexp.MustCompile(`(?is)<li\b[^>]*>(.*?)</li>`)
+	reListEnd       = regexp.MustCompile(`(?is)</(ul|ol)>`)
+	reBreak         = regexp.MustCompile(`(?is)<br\s*/?>`)
+	reBlockEnd      = regexp.MustCompile(`(?is)</(p|div|section|article|blockquote|tr|table)>`)
+	reHeadingTags   = func() []*regexp.Regexp {
 		out := make([]*regexp.Regexp, 6)
 		for i := range out {
 			tag := fmt.Sprintf("h%d", i+1)
@@ -138,10 +138,10 @@ var (
 		return out
 	}()
 
-	reAnchorTag   = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
-	reHrefAttr    = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reClassAttr   = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	reDDGSnippet  = regexp.MustCompile(`(?is)<(?:a|div|td|span)\b[^>]*\bclass\s*=\s*["'][^"']*(?:result__snippet|result-snippet)[^"']*["'][^>]*>(.*?)</(?:a|div|td|span)>`)
+	reAnchorTag  = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	reHrefAttr   = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	reClassAttr  = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	reDDGSnippet = regexp.MustCompile(`(?is)<(?:a|div|td|span)\b[^>]*\bclass\s*=\s*["'][^"']*(?:result__snippet|result-snippet)[^"']*["'][^>]*>(.*?)</(?:a|div|td|span)>`)
 )
 
 func extractHTMLTitle(html string) string {
@@ -337,6 +337,9 @@ func registerFetch(r *Registry) {
 			"timeout_s": map[string]any{"type": "integer", "description": "Request timeout in seconds, 1..120 (default 30)."},
 		}, "url"),
 	}, func(ctx *Context, args map[string]any) Result {
+		if ctx != nil && ctx.Offline {
+			return Result{IsErr: true, Output: "fetch: blocked in offline mode"}
+		}
 		rawURL := strings.TrimSpace(argStr(args, "url"))
 		format := strings.ToLower(strings.TrimSpace(argStr(args, "format")))
 		if format == "" {
@@ -469,6 +472,9 @@ func registerWebSearch(r *Registry) {
 			"domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed domains filter (e.g. [\"go.dev\", \"pkg.go.dev\"]). Matches exact host or subdomains. Also accepts a comma-separated string."},
 		}, "query"),
 	}, func(ctx *Context, args map[string]any) Result {
+		if ctx != nil && ctx.Offline {
+			return Result{IsErr: true, Output: "web_search: blocked in offline mode"}
+		}
 		query := strings.TrimSpace(argStr(args, "query"))
 		if query == "" {
 			return Result{IsErr: true, Output: "web_search: query is required"}

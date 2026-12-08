@@ -116,6 +116,10 @@ func DefaultModelForProvider(provider string) string {
 		return "openrouter/anthropic/claude-sonnet-5.5"
 	case "ollama":
 		return "ollama/llama3.2"
+	case "llamacpp":
+		return "llamacpp/default"
+	case "vllm":
+		return "vllm/default"
 	default:
 		return ""
 	}
@@ -231,7 +235,10 @@ func AllBuiltinCatalog() map[string]schema.ModelPrice {
 }
 
 func localOrFreeModel(ref string) bool {
-	return strings.HasPrefix(ref, "ollama/") || strings.HasPrefix(ref, "openrouter/") && strings.HasSuffix(ref, ":free")
+	return strings.HasPrefix(ref, "ollama/") ||
+		strings.HasPrefix(ref, "llamacpp/") ||
+		strings.HasPrefix(ref, "vllm/") ||
+		(strings.HasPrefix(ref, "openrouter/") && strings.HasSuffix(ref, ":free"))
 }
 
 func catalogRate(raw string) (float64, bool) {

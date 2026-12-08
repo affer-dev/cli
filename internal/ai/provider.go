@@ -96,6 +96,8 @@ var Presets = map[string]ProviderConfig{
 	"deepseek":   {Type: "openai-compatible", Name: "deepseek", BaseURL: "https://api.deepseek.com", EnvVar: "DEEPSEEK_API_KEY"},
 	"openrouter": {Type: "openai-compatible", Name: "openrouter", BaseURL: "https://openrouter.ai/api/v1", EnvVar: "OPENROUTER_API_KEY"},
 	"ollama":     {Type: "openai-compatible", Name: "ollama", BaseURL: "http://localhost:11434/v1", NoAuth: true},
+	"llamacpp":   {Type: "openai-compatible", Name: "llamacpp", BaseURL: "http://localhost:8080/v1", NoAuth: true},
+	"vllm":       {Type: "openai-compatible", Name: "vllm", BaseURL: "http://localhost:8000/v1", NoAuth: true},
 }
 
 // ParseModelRef splits a "provider/id" model reference into its parts.

@@ -17,7 +17,10 @@ import (
 
 // newTelemetry builds a Recorder honoring config, env overrides, and --no-telemetry.
 func (c *CLI) newTelemetry(cfg *config.Config) *telemetry.Recorder {
-	if c != nil && c.NoTelemetry {
+	if c != nil && (c.NoTelemetry || c.Offline) {
+		return nil
+	}
+	if cfg != nil && cfg.Offline {
 		return nil
 	}
 	var tcfg *config.TelemetryConfig
@@ -31,11 +34,11 @@ func (c *CLI) newTelemetry(cfg *config.Config) *telemetry.Recorder {
 // maybeTelemetryNotice prints the one-time default-on disclosure to stderr.
 // TUI sessions surface the same notice in-transcript from tui.NewApp.
 func (c *CLI) maybeTelemetryNotice() {
-	if c == nil || c.NoTelemetry {
+	if c == nil || c.NoTelemetry || c.Offline {
 		return
 	}
 	cfg, err := c.loadConfig()
-	if err != nil {
+	if err != nil || (cfg != nil && cfg.Offline) {
 		return
 	}
 	rec := telemetry.NewRecorder(&cfg.Telemetry, c.effectiveDataDir(cfg), Version)
@@ -47,7 +50,7 @@ func (c *CLI) maybeTelemetryNotice() {
 }
 
 func (c *CLI) finishCommandTelemetry(cmd string, exitCode int, start time.Time, headless bool, skipRecord bool) {
-	if c == nil || c.NoTelemetry || skipRecord {
+	if c == nil || c.NoTelemetry || c.Offline || skipRecord {
 		if c != nil && c.telemetry != nil {
 			c.telemetry.Close()
 		}
@@ -56,7 +59,7 @@ func (c *CLI) finishCommandTelemetry(cmd string, exitCode int, start time.Time, 
 	rec := c.telemetry
 	if rec == nil {
 		cfg, err := c.loadConfig()
-		if err != nil {
+		if err != nil || (cfg != nil && cfg.Offline) {
 			return
 		}
 		rec = c.newTelemetry(cfg)
@@ -173,6 +176,11 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		pol.Enabled = false
 		pol.Mode = telemetry.ModeOff
 		pol.DisabledBy = "--no-telemetry"
+	} else if c.Offline || cfg.Offline {
+		pol.Enabled = false
+		pol.Mode = telemetry.ModeOff
+		pol.Endpoint = ""
+		pol.DisabledBy = "offline"
 	}
 
 	switch sub {
@@ -220,6 +228,10 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		if mode != telemetry.ModeLocal && mode != telemetry.ModeRemote {
 			fmt.Fprintf(c.err(), "affer telemetry enable: invalid --mode %q (want local|remote)\n", mode)
 			return ExitUsage, false
+		}
+		if (cfg.Offline || c.Offline || pol.DisabledBy == "AFFER_OFFLINE") && mode == telemetry.ModeRemote {
+			fmt.Fprintln(c.err(), "affer telemetry enable: remote telemetry is blocked in offline mode")
+			return ExitError, false
 		}
 		target := c.resolveWritableConfigPath(globalOnly)
 		if err := c.writeConfigKey(target, "telemetry.enabled", true); err != nil {
@@ -339,6 +351,10 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		return ExitOK, true
 
 	case "flush":
+		if cfg.Offline || c.Offline || pol.DisabledBy == "offline" || pol.DisabledBy == "AFFER_OFFLINE" {
+			fmt.Fprintln(c.err(), "affer telemetry flush: blocked in offline mode")
+			return ExitError, false
+		}
 		if pol.DisabledBy == "DO_NOT_TRACK" || pol.DisabledBy == "AFFER_TELEMETRY" || pol.DisabledBy == "--no-telemetry" {
 			fmt.Fprintf(c.err(), "affer telemetry flush: blocked because telemetry is disabled by %s\n", pol.DisabledBy)
 			return ExitError, false
@@ -445,6 +461,9 @@ func telemetryEventDetail(ev telemetry.Event) string {
 func formatTelemetryDoctorDetail(cfg *config.Config, dataDir string, disabledByFlag bool) (status, detail string) {
 	if disabledByFlag {
 		return "PASS", "disabled (--no-telemetry)"
+	}
+	if cfg != nil && cfg.Offline {
+		return "PASS", "disabled (offline mode)"
 	}
 	pol := telemetry.ResolvePolicy(&cfg.Telemetry)
 	if !pol.Enabled {

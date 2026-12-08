@@ -12,6 +12,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/paths"
 )
 
@@ -99,11 +100,21 @@ func IsProviderConnected(cfg *config.Config, auth config.AuthStore, provider str
 	if provider == "" {
 		return false
 	}
+	baseURL := ""
+	if p, ok := ai.Presets[provider]; ok {
+		baseURL = p.BaseURL
+	}
 	if cfg != nil {
 		if cp, ok := cfg.Providers[provider]; ok && cp != nil {
 			if cp.Disabled {
 				return false
 			}
+			if cp.BaseURL != "" {
+				baseURL = cp.BaseURL
+			}
+		}
+		if cfg.Offline && local.CheckEndpointAllowed(baseURL, true) != nil {
+			return false
 		}
 	}
 	if p, ok := ai.Presets[provider]; ok && p.NoAuth {
@@ -235,6 +246,16 @@ func ResolveInitial(opts ResolveOptions) string {
 		hasLocal := pc.BaseURL != "" && (ai.Presets[name].NoAuth || len(pc.Models) > 0)
 		if (hasKey || hasLocal) && len(pc.Models) > 0 {
 			return PickModelForProvider(cfg, opts.DataDir, name, opts.SessionModels)
+		}
+	}
+
+	if cfg != nil && cfg.Offline {
+		for _, prov := range []string{"ollama", "llamacpp", "vllm"} {
+			if IsProviderConnected(cfg, auth, prov) {
+				if chosen := PickModelForProvider(cfg, opts.DataDir, prov, opts.SessionModels); chosen != "" {
+					return chosen
+				}
+			}
 		}
 	}
 

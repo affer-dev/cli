@@ -100,6 +100,7 @@ type Context struct {
 	// Repo map configuration & session recency (internal/context/index).
 	DataDir       string
 	MapBudget     int
+	Offline       bool
 	RecentFilesFn func() []string
 
 	mtimesMu sync.Mutex

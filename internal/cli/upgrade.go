@@ -16,10 +16,16 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		switch a {
 		case "--check":
 			checkOnly = true
+		case "--offline":
+			c.Offline = true
 		default:
 			fmt.Fprintf(c.err(), "affer upgrade: unknown flag %q\n", a)
 			return ExitUsage
 		}
+	}
+	if cfg, err := c.loadConfig(); c.Offline || (err == nil && cfg != nil && cfg.Offline) {
+		fmt.Fprintln(c.err(), "affer upgrade: remote release check blocked in offline mode")
+		return ExitError
 	}
 	latest := fetchLatestRelease()
 	if latest == "" {

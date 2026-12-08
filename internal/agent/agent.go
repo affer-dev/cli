@@ -23,6 +23,7 @@ import (
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/sandbox"
 	"github.com/affer-dev/affer/internal/schema"
@@ -83,6 +84,10 @@ type Options struct {
 	DataDir string
 	// MapBudget sets the system-prompt repo-map token budget (<= 0 omits auto-injection).
 	MapBudget int
+	// Offline blocks remote network tools (fetch, web_search) and remote calls.
+	Offline bool
+	// LocalProfile optionally overrides capability profile adaptation for local runtimes.
+	LocalProfile *local.CapabilityProfile
 
 	AutoCompact bool
 	IsSubagent  bool
@@ -531,9 +536,37 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 	memBudget := afercontext.ComputeContextBudget(price.ContextWindow, maxTokens)
 
-	modelID := opts.Model
-	if _, mid := ai.ParseModelRef(opts.Model); mid != "" {
-		modelID = mid
+	modelProv, modelID := ai.ParseModelRef(opts.Model)
+	if modelID == "" {
+		modelID = opts.Model
+	}
+	effMapBudget := opts.MapBudget
+	localHint := ""
+	compactRatio := compact.AUTO_COMPACT_THRESHOLD
+	var activeLocalProfile *local.CapabilityProfile
+	if opts.LocalProfile != nil {
+		cp := *opts.LocalProfile
+		activeLocalProfile = &cp
+	} else if local.IsLocalProvider(modelProv, "") {
+		var dm *local.DiscoveredModel
+		if price.ContextWindow > 0 || price.CanReason || price.SupportsAttachments {
+			dm = &local.DiscoveredModel{
+				Provider:         modelProv,
+				ModelID:          modelID,
+				ContextWindow:    price.ContextWindow,
+				SupportsThinking: price.CanReason,
+				SupportsVision:   price.SupportsAttachments,
+			}
+		}
+		prof := local.ResolveProfile(modelProv, modelID, dm, opts.MapBudget)
+		activeLocalProfile = &prof
+	}
+	if activeLocalProfile != nil {
+		effMapBudget = local.AdaptMapBudget(activeLocalProfile.ContextWindow, opts.MapBudget)
+		localHint = local.PromptHint(*activeLocalProfile)
+		if activeLocalProfile.CompactThresholdRatio > 0 && activeLocalProfile.CompactThresholdRatio < compactRatio {
+			compactRatio = activeLocalProfile.CompactThresholdRatio
+		}
 	}
 
 	tctx := &tools.Context{
@@ -567,7 +600,8 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			a.opts.Bus.Publish(eventbus.Event{Level: level, Source: source, Message: message})
 		},
 		DataDir:   opts.DataDir,
-		MapBudget: opts.MapBudget,
+		MapBudget: effMapBudget,
+		Offline:   opts.Offline,
 		RecentFilesFn: func() []string {
 			return a.recentFiles(sessionID)
 		},
@@ -644,12 +678,12 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				}
 			}
 		}
-		if !repoMapLoaded && opts.MapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != "" {
+		if !repoMapLoaded && effMapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != "" {
 			repoMapLoaded = true
 			if rm, rerr := repoindex.Build(ctx, repoindex.Options{
 				Root:         opts.ProjectDir,
 				DataDir:      opts.DataDir,
-				BudgetTokens: opts.MapBudget,
+				BudgetTokens: effMapBudget,
 				RecentFiles:  a.recentFiles(sessionID),
 			}); rerr == nil {
 				repoMapText = rm.Rendered
@@ -659,11 +693,19 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		// root memory, so it stays byte-identical across rounds and turns.
 		// Memory discovered later (subtrees, hooks) goes into the stored
 		// message stream instead.
+		sysAppend := opts.SystemAppend
+		if localHint != "" {
+			if sysAppend != "" {
+				sysAppend += "\n\n" + localHint
+			} else {
+				sysAppend = localHint
+			}
+		}
 		composeOpts := harness.ComposeOptions{
 			Model:        opts.Model,
 			PlanMode:     a.isPlanMode(),
 			BaseOverride: opts.System,
-			Append:       opts.SystemAppend,
+			Append:       sysAppend,
 			Memory:       memText,
 			RepoMap:      repoMapText,
 		}
@@ -973,7 +1015,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				contextTokens = sess.LastInputTokens
 			}
 			if opts.AutoCompact && !opts.IsSubagent && price.ContextWindow > 0 &&
-				float64(contextTokens) >= compact.AUTO_COMPACT_THRESHOLD*float64(price.ContextWindow) && opts.CompactSummarizer != nil {
+				float64(contextTokens) >= compactRatio*float64(price.ContextWindow) && opts.CompactSummarizer != nil {
 				ev(schema.AgentEvent{Type: "status", Status: schema.PhaseThinking})
 				if _, cerr := compact.Compact(ctx, compact.Options{
 					Store: store, SessionID: sessionID, ContextWindow: price.ContextWindow,

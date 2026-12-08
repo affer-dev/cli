@@ -176,7 +176,7 @@ func aiPresetsNames() map[string]bool {
 
 // presetNames lists builtin provider names (duplicated from ai.Presets keys
 // to avoid importing ai here).
-var presetNames = []string{"anthropic", "openai", "gemini", "groq", "deepseek", "openrouter", "ollama"}
+var presetNames = []string{"anthropic", "openai", "gemini", "groq", "deepseek", "openrouter", "ollama", "llamacpp", "vllm"}
 
 func contains(ss []string, s string) bool {
 	for _, v := range ss {

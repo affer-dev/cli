@@ -77,6 +77,7 @@ type CLI struct {
 	MapBudgetSet bool
 	NoColor      bool
 	NoTelemetry  bool
+	Offline      bool // --offline
 	helpOnly     bool
 	trustChecked bool
 	telemetry    *telemetry.Recorder
@@ -125,6 +126,7 @@ Global flags:
   --data-dir <dir>  override the data directory (AFFER_DATA_DIR)
   --sandbox <mode>  OS command sandbox mode (read-only|workspace-write|danger-full-access)
   --map-budget <n>  repo-map prompt token budget (0 disables auto-injection)
+  --offline         strict offline mode: local runtimes only, zero remote egress/telemetry
   --no-telemetry    disable telemetry recording/export for this run
   --version         print version and exit
   --help            print this help
@@ -215,6 +217,8 @@ func (c *CLI) Run() int {
 			c.MapBudgetSet = true
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
+		case a == "--offline":
+			c.Offline = true
 		case a == "--":
 			positional = append(positional, c.Args[i+1:]...)
 			i = len(c.Args)
@@ -335,9 +339,9 @@ func (c *CLI) Run() int {
 func (c *CLI) printSubcommandHelp(cmd string) {
 	switch cmd {
 	case "run":
-		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --map-budget <n>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --map-budget <n>, --offline, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
 	case "tui":
-		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>] [--map-budget <n>]\n")
+		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline]\n")
 	case "resume":
 		fmt.Fprint(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
 	case "fork":

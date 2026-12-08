@@ -51,7 +51,7 @@ _affer_completions() {
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
-      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --sandbox --map-budget --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --sandbox --map-budget --offline --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
     resume)
       COMPREPLY=( $(compgen -W "--last --all --archived --print --model --json" -- "$cur") ) ;;
     fork)
@@ -77,6 +77,7 @@ _affer() {
     '--data-dir[override data directory]' \
     '--sandbox[OS command sandbox mode]' \
     '--map-budget[repo-map prompt token budget]' \
+    '--offline[strict offline mode (local runtimes only)]' \
     '--no-telemetry[disable telemetry for this run]' \
     '--version[print version]' \
     '--help[print help]' \

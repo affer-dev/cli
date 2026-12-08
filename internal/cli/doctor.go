@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/store"
@@ -160,6 +161,27 @@ func (c *CLI) cmdDoctor(args []string) int {
 	if cfg != nil {
 		tStatus, tDetail := formatTelemetryDoctorDetail(cfg, dataDir, c.NoTelemetry)
 		emit("telemetry", tStatus, tDetail)
+		if cfg.Offline {
+			emit("offline", "PASS", "enabled (remote egress & telemetry blocked; localhost/LAN only)")
+		} else {
+			emit("offline", "PASS", "disabled (online mode)")
+		}
+		customLocal := map[string]string{}
+		for name, p := range cfg.Providers {
+			if p != nil && !p.Disabled && local.IsLocalProvider(name, p.BaseURL) && strings.TrimSpace(p.BaseURL) != "" {
+				customLocal[name] = p.BaseURL
+			}
+		}
+		lctx, lcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		statuses := local.ProbeAll(lctx, customLocal)
+		lcancel()
+		for _, st := range statuses {
+			if st.Reachable {
+				emit("local."+st.Provider, "PASS", fmt.Sprintf("%s (%d model(s))", st.RootURL, len(st.Models)))
+			} else {
+				emit("local."+st.Provider, "PASS", fmt.Sprintf("%s (not running)", st.RootURL))
+			}
+		}
 	}
 
 	failed := false

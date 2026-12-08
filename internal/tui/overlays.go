@@ -11,6 +11,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/checkpoint"
+	"github.com/affer-dev/affer/internal/local"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -517,7 +518,7 @@ func formatModelBadge(c ModelChoice) string {
 	switch {
 	case c.Price.PricingUnknown:
 		parts = append(parts, "rates unknown")
-	case c.Provider == "ollama":
+	case local.IsLocalProvider(c.Provider, ""):
 		parts = append(parts, "Local")
 	case c.Price.Input == 0 && c.Price.Output == 0:
 		if c.Connected {
