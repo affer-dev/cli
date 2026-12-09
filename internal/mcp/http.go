@@ -13,10 +13,16 @@ import (
 	"time"
 )
 
+const maxMCPHTTPBodyBytes = 8 * 1024 * 1024
+
 // startHTTP prepares the Streamable HTTP/SSE transport state.
 func (c *Conn) startHTTP() error {
 	if c.cfg.URL == "" {
 		return fmt.Errorf("http transport needs url")
+	}
+	u, err := url.Parse(c.cfg.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("http transport requires valid http(s) url: %q", c.cfg.URL)
 	}
 	return nil
 }
@@ -89,14 +95,14 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	if !expectReply && resp.StatusCode == http.StatusAccepted {
+	if !expectReply && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 
 	ct := resp.Header.Get("Content-Type")
 	var delivered bool
-	if strings.Contains(ct, "text/event-stream") {
+	if strings.Contains(strings.ToLower(ct), "text/event-stream") {
 		delivered, err = c.readSSEResponse(resp.Body, reqID)
 	} else {
 		delivered, err = c.readJSONResponse(resp.Body, reqID)
@@ -124,24 +130,31 @@ func (c *Conn) deliverPending(id int64, res json.RawMessage, rpcErr *RPCError) b
 }
 
 func (c *Conn) readJSONResponse(r io.Reader, reqID int64) (bool, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, 8*1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(r, maxMCPHTTPBodyBytes+1))
 	if err != nil {
 		return false, err
+	}
+	if len(raw) > maxMCPHTTPBodyBytes {
+		return false, fmt.Errorf("mcp: http response exceeds %d-byte limit", maxMCPHTTPBodyBytes)
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return false, nil
 	}
 	var msg struct {
-		ID     int64           `json:"id"`
+		ID     *int64          `json:"id"`
+		Method string          `json:"method"`
 		Result json.RawMessage `json:"result"`
 		Error  *RPCError       `json:"error"`
 	}
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
 		return false, err
 	}
-	if c.deliverPending(msg.ID, msg.Result, msg.Error) {
-		return msg.ID == reqID, nil
+	if msg.Method != "" || msg.ID == nil {
+		return false, nil
+	}
+	if c.deliverPending(*msg.ID, msg.Result, msg.Error) {
+		return *msg.ID == reqID, nil
 	}
 	return false, nil
 }
@@ -173,8 +186,13 @@ func (c *Conn) readSSEResponse(r io.Reader, reqID int64) (bool, error) {
 		}
 		return false, false
 	}
+	firstLine := true
 	for sc.Scan() {
 		line := strings.TrimRight(sc.Text(), "\r\n")
+		if firstLine {
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			firstLine = false
+		}
 		if line == "" {
 			if matched, done := flush(); done {
 				return matched, nil
@@ -186,6 +204,13 @@ func (c *Conn) readSSEResponse(r io.Reader, reqID int64) (bool, error) {
 		}
 		if strings.HasPrefix(line, "data:") {
 			part := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+			addLen := len(part)
+			if dataBuf.Len() > 0 {
+				addLen++
+			}
+			if dataBuf.Len()+addLen > maxMCPHTTPBodyBytes {
+				return false, fmt.Errorf("mcp: sse event exceeds %d-byte limit", maxMCPHTTPBodyBytes)
+			}
 			if dataBuf.Len() > 0 {
 				dataBuf.WriteByte('\n')
 			}
