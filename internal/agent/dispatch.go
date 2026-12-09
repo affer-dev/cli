@@ -49,7 +49,7 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 
 	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseTool})
 
-	allInvalid := true
+	allInvalid := len(calls) > 0
 	for _, c := range calls {
 		if c.InvalidArgs == "" {
 			allInvalid = false
@@ -393,9 +393,13 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 	var allowedPaths []string
 	if a.opts.Perm != nil {
 		if st.roundDeniedLocked() {
+			cls := "permission_denial"
+			if a.isPlanMode() {
+				cls = "plan_mode_denial"
+			}
 			out := "[permission denied]: another call in this round was denied"
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
+			return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, failClass: cls, failSig: out, hookNotes: notes}
 		}
 		var askFn func(permissions.ToolCall, string) (permissions.Tier, error)
 		if askPerm := st.opts.Hooks.AskPermission; askPerm != nil {
@@ -538,13 +542,34 @@ func enforceRoundToolBudget(results []execResult, contextWindow int, outputDir s
 	if total <= budget {
 		return
 	}
-	perItem := budget / len(results)
-	if perItem < minPerResultCapBytes {
-		perItem = minPerResultCapBytes
-	}
+	// Water-filling allocation: small results keep their exact size and donate
+	// their unused share to larger results so no round budget is wasted.
+	remaining := make([]int, len(results))
 	for i := range results {
-		if len(results[i].output) > perItem {
-			results[i].output = tools.CapToolOutput(outputDir, results[i].tool, results[i].output, perItem)
+		remaining[i] = i
+	}
+	remainingBudget := budget
+	var capPerItem int
+	for len(remaining) > 0 {
+		share := remainingBudget / len(remaining)
+		if share < minPerResultCapBytes {
+			share = minPerResultCapBytes
 		}
+		var next []int
+		for _, idx := range remaining {
+			if len(results[idx].output) <= share {
+				remainingBudget -= len(results[idx].output)
+			} else {
+				next = append(next, idx)
+			}
+		}
+		if len(next) == len(remaining) {
+			capPerItem = share
+			break
+		}
+		remaining = next
+	}
+	for _, idx := range remaining {
+		results[idx].output = tools.CapToolOutput(outputDir, results[idx].tool, results[idx].output, capPerItem)
 	}
 }
