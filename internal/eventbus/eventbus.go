@@ -26,10 +26,16 @@ type Event struct {
 // Handler receives published events; must not block long.
 type Handler func(Event)
 
+type subscription struct {
+	id uint64
+	fn Handler
+}
+
 // Bus is a synchronous, non-blocking pub/sub bus with a retained ring.
 type Bus struct {
 	mu        sync.RWMutex
-	handlers  []Handler
+	handlers  []subscription
+	nextSubID uint64
 	ring      []Event
 	ringSize  int
 	head      int
@@ -38,6 +44,7 @@ type Bus struct {
 	logFile   *os.File
 	logPath   string
 	logMax    int64
+	logBytes  int64
 	closeFile func()
 }
 
@@ -48,9 +55,33 @@ func NewBus() *Bus {
 
 // Subscribe adds a handler (order: publication order of subscription).
 func (b *Bus) Subscribe(h Handler) {
+	_ = b.SubscribeCancel(h)
+}
+
+// SubscribeCancel adds a handler and returns an idempotent cancel function
+// that removes the handler when called.
+func (b *Bus) SubscribeCancel(h Handler) func() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.handlers = append(b.handlers, h)
+	b.nextSubID++
+	id := b.nextSubID
+	b.handlers = append(b.handlers, subscription{id: id, fn: h})
+	b.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			for i, sub := range b.handlers {
+				if sub.id == id {
+					copy(b.handlers[i:], b.handlers[i+1:])
+					b.handlers[len(b.handlers)-1] = subscription{}
+					b.handlers = b.handlers[:len(b.handlers)-1]
+					return
+				}
+			}
+		})
+	}
 }
 
 // Publish delivers an event to every subscriber and retains it in the ring.
@@ -69,7 +100,10 @@ func (b *Bus) Publish(e Event) {
 		b.head = (b.head + 1) % b.ringSize
 		b.dropped++
 	}
-	handlers := append([]Handler(nil), b.handlers...)
+	handlers := make([]Handler, len(b.handlers))
+	for i, sub := range b.handlers {
+		handlers[i] = sub.fn
+	}
 	b.mu.Unlock()
 	for _, h := range handlers {
 		func() {
@@ -90,22 +124,25 @@ func (b *Bus) writeLogLine(line string) {
 	if maxBytes <= 0 {
 		maxBytes = 10 * 1024 * 1024
 	}
-	if b.logPath != "" {
-		if info, err := b.logFile.Stat(); err == nil && info.Size()+int64(len(line)) > maxBytes {
-			_ = b.logFile.Close()
-			_ = os.Remove(b.logPath + ".1")
-			_ = os.Rename(b.logPath, b.logPath+".1")
-			if nf, err := os.OpenFile(b.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-				b.logFile = nf
-				b.closeFile = func() { _ = nf.Close() }
-			} else {
-				b.logFile = nil
-				b.closeFile = nil
-				return
-			}
+	if b.logPath != "" && b.logBytes+int64(len(line)) > maxBytes {
+		_ = b.logFile.Close()
+		_ = os.Remove(b.logPath + ".1")
+		_ = os.Rename(b.logPath, b.logPath+".1")
+		if nf, err := os.OpenFile(b.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			b.logFile = nf
+			b.logBytes = 0
+			b.closeFile = func() { _ = nf.Close() }
+		} else {
+			b.logFile = nil
+			b.logBytes = 0
+			b.closeFile = nil
+			return
 		}
 	}
-	_, _ = io.WriteString(b.logFile, line)
+	n, _ := io.WriteString(b.logFile, line)
+	if n > 0 {
+		b.logBytes += int64(n)
+	}
 }
 
 // PublishInfo is shorthand for an info event.
@@ -151,12 +188,17 @@ func (b *Bus) SetLogFile(path string) error {
 	if err != nil {
 		return err
 	}
+	var initialBytes int64
+	if info, err := f.Stat(); err == nil {
+		initialBytes = info.Size()
+	}
 	b.logMu.Lock()
 	if b.closeFile != nil {
 		b.closeFile()
 	}
 	b.logPath = path
 	b.logFile = f
+	b.logBytes = initialBytes
 	b.closeFile = func() { _ = f.Close() }
 	b.logMu.Unlock()
 	return nil
@@ -168,28 +210,45 @@ func (b *Bus) Close() {
 	if b.closeFile != nil {
 		b.closeFile()
 		b.logFile = nil
+		b.logBytes = 0
 		b.closeFile = nil
 	}
 	b.logMu.Unlock()
 }
 
 var (
-	reOpenAI  = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
-	reGroq    = regexp.MustCompile(`gsk_[A-Za-z0-9_-]{12,}`)
-	reGoogle  = regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`)
-	reBearer  = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._+/=-]{4,}`)
-	reXAPIKey = regexp.MustCompile(`(?i)("?x-api-key"?\s*:\s*)"?[^"\s,}]+`)
-	reGoogAPI = regexp.MustCompile(`(?i)("?x-goog-api-key"?\s*:\s*)"?[^"\s,}]+`)
+	reOpenAI      = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
+	reGroq        = regexp.MustCompile(`gsk_[A-Za-z0-9_-]{12,}`)
+	reGoogle      = regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`)
+	reGitHub      = regexp.MustCompile(`\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}\b`)
+	reAWS         = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reSlack       = regexp.MustCompile(`\b(xox[baprs]-)[0-9A-Za-z-]{10,}\b`)
+	reHuggingFace = regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`)
+	reNPM         = regexp.MustCompile(`\bnpm_[A-Za-z0-9]{20,}\b`)
+	reURLCreds    = regexp.MustCompile(`(?i)(https?://)([^/\s@:]+:)?[^/\s@]+@`)
+	reBearer      = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._+/=-]{4,}`)
+	reBasicAuth   = regexp.MustCompile(`(?i)(authorization\s*:\s*basic\s+)[A-Za-z0-9+/=]{4,}`)
+	reXAPIKey     = regexp.MustCompile(`(?i)("?x-api-key"?\s*:\s*)"?[^"\s,}]+`)
+	reGoogAPI     = regexp.MustCompile(`(?i)("?x-goog-api-key"?\s*:\s*)"?[^"\s,}]+`)
+	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:api_?key|key|token|access_token|auth_token)=)[^&\s"'#]+`)
 )
 
-// ScrubSecrets redacts known API-key formats from text.
+// ScrubSecrets redacts known API-key and credential formats from text.
 func ScrubSecrets(text string) string {
 	out := reOpenAI.ReplaceAllString(text, "sk-***")
 	out = reGroq.ReplaceAllString(out, "gsk_***")
 	out = reGoogle.ReplaceAllString(out, "AIza***")
+	out = reGitHub.ReplaceAllString(out, "${1}***")
+	out = reAWS.ReplaceAllString(out, "AKIA***")
+	out = reSlack.ReplaceAllString(out, "${1}***")
+	out = reHuggingFace.ReplaceAllString(out, "hf_***")
+	out = reNPM.ReplaceAllString(out, "npm_***")
+	out = reURLCreds.ReplaceAllString(out, "${1}***@")
 	out = reBearer.ReplaceAllString(out, "Bearer ***")
+	out = reBasicAuth.ReplaceAllString(out, "${1}***")
 	out = reXAPIKey.ReplaceAllString(out, "${1}***")
 	out = reGoogAPI.ReplaceAllString(out, "${1}***")
+	out = reQuerySecret.ReplaceAllString(out, "${1}***")
 	// collapse accidental double masks
 	out = strings.ReplaceAll(out, "******", "***")
 	return out
