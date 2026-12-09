@@ -39,8 +39,6 @@ func (m model) renderBanner(t Theme) string {
 		Model:   m.app.ModelRef(),
 		Cwd:     m.app.Root,
 	}
-	if ag, ok := m.app.Cfg.Agents["main"]; ok {
-		in.Effort = ag.ReasoningEffort
-	}
+	in.Effort = m.app.EffectiveEffort()
 	return RenderBannerAnimated(in, t, m.width, introPhase(m.introFrame, m.introActive))
 }

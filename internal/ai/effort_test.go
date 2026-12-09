@@ -292,3 +292,69 @@ func TestGeminiUnknownPricingUsage(t *testing.T) {
 		t.Fatalf("usage events=%d, want 2", count)
 	}
 }
+
+func TestSupportedMaxAndEffectiveEffort(t *testing.T) {
+	reason := schema.ModelPrice{CanReason: true}
+	noReason := schema.ModelPrice{CanReason: false}
+
+	// Non-reasoning models return empty SupportedEfforts and "" EffectiveEffort.
+	for _, tc := range []struct {
+		provider, model string
+		price           schema.ModelPrice
+	}{
+		{"openai", "gpt-4o", noReason},
+		{"openai", "gpt-4.1", noReason},
+		{"openai", "gpt-4.1-2025-04-14", reason}, // explicit non-reasoning contract wins
+		{"gemini", "gemini-2.0-flash", noReason},
+		{"openai", "unknown-non-reasoner", noReason},
+		{"openrouter", "openai/gpt-4o", noReason},
+	} {
+		if got := SupportedEfforts(tc.provider, tc.model, tc.price); len(got) != 0 {
+			t.Errorf("%s/%s: SupportedEfforts = %v, want empty", tc.provider, tc.model, got)
+		}
+		if got := MaxEffort(tc.provider, tc.model, tc.price); got != "" {
+			t.Errorf("%s/%s: MaxEffort = %q, want empty", tc.provider, tc.model, got)
+		}
+		if got := EffectiveEffort(tc.provider, tc.model, "high", tc.price); got != "" {
+			t.Errorf("%s/%s: EffectiveEffort(high) = %q, want empty", tc.provider, tc.model, got)
+		}
+		if got := EffectiveEffort(tc.provider, tc.model, "ultra", tc.price); got != "" {
+			t.Errorf("%s/%s: EffectiveEffort(ultra) = %q, want empty", tc.provider, tc.model, got)
+		}
+	}
+
+	// Tiered reasoning models: never advertise "ultra", clamp "ultra" to MaxEffort.
+	for _, tc := range []struct {
+		provider, model string
+		price           schema.ModelPrice
+		wantMax         string
+		req, wantEff    string
+	}{
+		{"openai", "o4-mini", reason, "high", "ultra", "high"},
+		{"openai", "o3-mini", reason, "high", "max", "high"},
+		{"anthropic", "claude-opus-4-5", reason, "high", "ultra", "high"},
+		{"gemini", "gemini-3.8-flash", reason, "high", "xhigh", "high"},
+		{"openai", "gpt-5.2", reason, "xhigh", "ultra", "xhigh"},
+		{"gemini", "gemini-4-hydrogen", reason, "xhigh", "ultra", "xhigh"},
+		{"anthropic", "claude-opus-5", reason, "max", "ultra", "max"},
+		{"openai", "gpt-6.2-astra", reason, "max", "ultra", "max"},
+		{"openrouter", "anthropic/claude-sonnet-5.5", reason, "max", "ultra", "max"},
+		{"anthropic", "claude-opus-4-6", reason, "max", "xhigh", "high"},
+	} {
+		levels := SupportedEfforts(tc.provider, tc.model, tc.price)
+		if len(levels) == 0 {
+			t.Fatalf("%s/%s: expected non-empty SupportedEfforts", tc.provider, tc.model)
+		}
+		for _, lv := range levels {
+			if lv == "ultra" {
+				t.Errorf("%s/%s: SupportedEfforts must never contain ultra: %v", tc.provider, tc.model, levels)
+			}
+		}
+		if got := MaxEffort(tc.provider, tc.model, tc.price); got != tc.wantMax {
+			t.Errorf("%s/%s: MaxEffort = %q, want %q (levels=%v)", tc.provider, tc.model, got, tc.wantMax, levels)
+		}
+		if got := EffectiveEffort(tc.provider, tc.model, tc.req, tc.price); got != tc.wantEff {
+			t.Errorf("%s/%s req=%q: EffectiveEffort = %q, want %q", tc.provider, tc.model, tc.req, got, tc.wantEff)
+		}
+	}
+}

@@ -345,6 +345,7 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 			Pricing             map[string]string `json:"pricing"`
 			ContextLength       int               `json:"context_length"`
 			SupportedParameters []string          `json:"supported_parameters"`
+			Capabilities        []string          `json:"capabilities"`
 			Architecture        struct {
 				InputModalities []string `json:"input_modalities"`
 			} `json:"architecture"`
@@ -406,7 +407,12 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 			}
 		}
 		for _, param := range m.SupportedParameters {
-			if param == "reasoning" || param == "reasoning_effort" {
+			if param == "reasoning" || param == "reasoning_effort" || param == "include_reasoning" {
+				price.CanReason = true
+			}
+		}
+		for _, cap := range m.Capabilities {
+			if strings.EqualFold(cap, "thinking") || strings.EqualFold(cap, "reasoning") {
 				price.CanReason = true
 			}
 		}

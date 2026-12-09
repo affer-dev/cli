@@ -120,10 +120,7 @@ func vmHasRunningTool(vm *ViewModel) bool {
 }
 
 func (m model) currentBodyKey(t Theme, spin string) bodyCacheKey {
-	effort := ""
-	if ag, ok := m.app.Cfg.Agents["main"]; ok {
-		effort = ag.ReasoningEffort
-	}
+	effort := m.app.EffectiveEffort()
 	introFrame := 0
 	if m.introActive {
 		introFrame = m.introFrame

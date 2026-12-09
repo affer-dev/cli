@@ -37,11 +37,55 @@ var validEfforts = map[string]bool{
 	"xhigh": true, "max": true, "ultra": true,
 }
 
-// CurrentEffort returns the session reasoning effort ("" means provider default).
-func (a *App) CurrentEffort() string {
+func (a *App) modelPriceFor(ref string) schema.ModelPrice {
+	if ref == "" {
+		return schema.ModelPrice{}
+	}
+	a.catalogMu.RLock()
+	price, ok := a.catalog[ref]
+	a.catalogMu.RUnlock()
+	if ok {
+		return price
+	}
+	if builtin, ok := ai.AllBuiltinCatalog()[ref]; ok {
+		return builtin
+	}
+	return schema.ModelPrice{}
+}
+
+// SupportedEfforts returns the reasoning effort levels supported by the
+// currently active model, or nil if the model does not support reasoning effort.
+func (a *App) SupportedEfforts() []string {
+	ref := a.ModelRef()
+	if ref == "" {
+		return nil
+	}
+	prov, mod := ai.ParseModelRef(ref)
+	return ai.SupportedEfforts(prov, mod, a.modelPriceFor(ref))
+}
+
+// EffectiveEffort returns the active model's effective reasoning effort,
+// clamping unsupported levels (including "ultra") to the model's real contract.
+func (a *App) EffectiveEffort() string {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.effort
+	eff, ref := a.effort, a.modelRef
+	a.mu.Unlock()
+	if eff == "" {
+		return ""
+	}
+	if ref == "" {
+		if eff == "ultra" {
+			return "max"
+		}
+		return eff
+	}
+	prov, mod := ai.ParseModelRef(ref)
+	return ai.EffectiveEffort(prov, mod, eff, a.modelPriceFor(ref))
+}
+
+// CurrentEffort returns the effective session reasoning effort ("" means provider default or unsupported).
+func (a *App) CurrentEffort() string {
+	return a.EffectiveEffort()
 }
 
 // EffortDefault returns the configured default effort for this workspace.
@@ -51,17 +95,29 @@ func (a *App) EffortDefault() string {
 	return a.effortDefault
 }
 
-// SetEffort applies a session reasoning-effort override. "default"/"auto"/"reset"
-// restore the configured default.
+// SetEffort applies a session reasoning-effort override, clamping to the active
+// model's supported effort contract. "default"/"auto"/"reset" restore the
+// configured default.
 func (a *App) SetEffort(level string) {
 	a.mu.Lock()
 	l := strings.ToLower(strings.TrimSpace(level))
+	var raw string
 	if l == "default" || l == "auto" || l == "reset" || l == "" {
-		a.effort = a.effortDefault
+		raw = a.effortDefault
 	} else {
-		a.effort = l
+		raw = l
 	}
-	cur := a.effort
+	ref := a.modelRef
+	a.mu.Unlock()
+
+	cur := raw
+	if ref != "" && raw != "" {
+		prov, mod := ai.ParseModelRef(ref)
+		cur = ai.EffectiveEffort(prov, mod, raw, a.modelPriceFor(ref))
+	}
+
+	a.mu.Lock()
+	a.effort = cur
 	a.mu.Unlock()
 	if a.Agent != nil {
 		a.Agent.SetReasoningEffort(cur)
@@ -354,8 +410,9 @@ func btwCmd(a *App, question string) func() tea.Msg {
 
 // RecapSummary renders a deterministic one-line session recap.
 func (a *App) RecapSummary() string {
+	effort := a.EffectiveEffort()
 	a.mu.Lock()
-	title, sid, model, effort := a.sessionTitle, a.sessionID, a.modelRef, a.effort
+	title, sid, model := a.sessionTitle, a.sessionID, a.modelRef
 	in, out, cache, cost := a.inTok, a.outTok, a.cacheTok, a.cost
 	unknown := a.pricingUnknown
 	goal, paused := a.goalText, a.goalPaused

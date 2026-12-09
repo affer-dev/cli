@@ -904,9 +904,23 @@ func (a *App) CyclePermMode() string {
 func (a *App) SetModel(ref string) {
 	a.mu.Lock()
 	a.modelRef = ref
+	prevEffort := a.effort
 	a.mu.Unlock()
+	var clampedEffort string
+	if prevEffort != "" {
+		prov, mod := ai.ParseModelRef(ref)
+		clampedEffort = ai.EffectiveEffort(prov, mod, prevEffort, a.modelPriceFor(ref))
+		if clampedEffort != prevEffort {
+			a.mu.Lock()
+			a.effort = clampedEffort
+			a.mu.Unlock()
+		}
+	}
 	if a.Agent != nil {
 		a.Agent.SetModel(ref)
+		if prevEffort != "" {
+			a.Agent.SetReasoningEffort(clampedEffort)
+		}
 	}
 	// Store is optional (headless/tests guard it elsewhere); a deferred
 	// session has no row yet and is created later with modelRef.
@@ -1287,12 +1301,16 @@ func (a *App) AgentSummary() string {
 func (a *App) StatusSummary() string {
 	cost, in, out, cache := a.CostAndTokens()
 	ver := a.harnessVersion()
-	if ver != "" {
-		return fmt.Sprintf("session %s  model %s  mode %s  harness %s  cost $%.4f  tokens in=%s out=%s cache=%s",
-			a.sessionID, a.modelRef, a.PermMode(), ver, cost, humanTokens(in), humanTokens(out), humanTokens(cache))
+	effortPart := ""
+	if eff := a.EffectiveEffort(); eff != "" {
+		effortPart = "  effort " + eff
 	}
-	return fmt.Sprintf("session %s  model %s  mode %s  cost $%.4f  tokens in=%s out=%s cache=%s",
-		a.sessionID, a.modelRef, a.PermMode(), cost, humanTokens(in), humanTokens(out), humanTokens(cache))
+	if ver != "" {
+		return fmt.Sprintf("session %s  model %s%s  mode %s  harness %s  cost $%.4f  tokens in=%s out=%s cache=%s",
+			a.sessionID, a.modelRef, effortPart, a.PermMode(), ver, cost, humanTokens(in), humanTokens(out), humanTokens(cache))
+	}
+	return fmt.Sprintf("session %s  model %s%s  mode %s  cost $%.4f  tokens in=%s out=%s cache=%s",
+		a.sessionID, a.modelRef, effortPart, a.PermMode(), cost, humanTokens(in), humanTokens(out), humanTokens(cache))
 }
 
 func (a *App) TodosSummary() string {

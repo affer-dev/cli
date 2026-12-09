@@ -862,19 +862,30 @@ func init() {
 		},
 		{
 			Name: "effort", Category: "Model", Source: SourceBuiltin,
-			Desc:  "set reasoning effort for this session (minimal|low|medium|high|xhigh|max|ultra|default)",
+			Desc:  "set reasoning effort for this session (minimal|low|medium|high|xhigh|max|default)",
 			Usage: "/effort [level]", ArgHint: "[level]", Busy: BusyAllow,
-			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
-				return FilterArgCandidates([]ArgCandidate{
-					{Value: "minimal", Desc: "least reasoning"},
-					{Value: "low", Desc: "low reasoning"},
-					{Value: "medium", Desc: "medium reasoning"},
-					{Value: "high", Desc: "high reasoning"},
-					{Value: "xhigh", Desc: "extra-high reasoning"},
-					{Value: "max", Desc: "maximum reasoning"},
-					{Value: "ultra", Desc: "ultra (harness preference)"},
-					{Value: "default", Desc: "restore configured default"},
-				}, prefix)
+			CompleteArg: func(prefix string, c Controller) []ArgCandidate {
+				descs := map[string]string{
+					"minimal": "least reasoning",
+					"low":     "low reasoning",
+					"medium":  "medium reasoning",
+					"high":    "high reasoning",
+					"xhigh":   "extra-high reasoning",
+					"max":     "maximum reasoning",
+				}
+				levels := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+				if sc, ok := c.(interface{ SupportedEfforts() []string }); ok {
+					levels = sc.SupportedEfforts()
+					if len(levels) == 0 {
+						return nil
+					}
+				}
+				cands := make([]ArgCandidate, 0, len(levels)+1)
+				for _, lv := range levels {
+					cands = append(cands, ArgCandidate{Value: lv, Desc: descs[lv]})
+				}
+				cands = append(cands, ArgCandidate{Value: "default", Desc: "restore configured default"})
+				return FilterArgCandidates(cands, prefix)
 			},
 			Execute: func(p ParsedInput, c Controller) {
 				ec, ok := c.(interface {
@@ -886,27 +897,59 @@ func init() {
 					c.NotImplemented(p.Name)
 					return
 				}
+				var supported []string
+				hasSupportCheck := false
+				if sc, ok := c.(interface{ SupportedEfforts() []string }); ok {
+					hasSupportCheck = true
+					supported = sc.SupportedEfforts()
+				}
 				arg := strings.ToLower(strings.TrimSpace(p.Args))
+				if hasSupportCheck && len(supported) == 0 {
+					c.Print("effort: current model (" + c.ModelRef() + ") does not support reasoning effort")
+					return
+				}
 				if arg == "" {
 					cur := ec.CurrentEffort()
+					supHint := ""
+					if len(supported) > 0 {
+						supHint = "  (supported: " + strings.Join(supported, "|") + ")"
+					}
 					if cur == "" {
-						c.Print("effort: provider default" + effortHint(ec.EffortDefault()))
+						c.Print("effort: provider default" + effortHint(ec.EffortDefault()) + supHint)
 					} else {
-						c.Print("effort: " + cur + effortHint(ec.EffortDefault()))
+						c.Print("effort: " + cur + effortHint(ec.EffortDefault()) + supHint)
 					}
 					return
 				}
 				if arg == "default" || arg == "auto" || arg == "reset" {
 					ec.SetEffort("")
-					c.Print("effort reset to configured default" + effortHint(ec.EffortDefault()))
+					cur := ec.CurrentEffort()
+					if cur != "" {
+						c.Print("effort reset to " + cur + effortHint(ec.EffortDefault()))
+					} else {
+						c.Print("effort reset to configured default" + effortHint(ec.EffortDefault()))
+					}
 					return
 				}
 				if !validEfforts[arg] {
-					c.Print("unknown effort " + strconv.Quote(arg) + " (want minimal|low|medium|high|xhigh|max|ultra|default)")
+					want := "minimal|low|medium|high|xhigh|max|default"
+					if len(supported) > 0 {
+						want = strings.Join(supported, "|") + "|default"
+					}
+					c.Print("unknown effort " + strconv.Quote(arg) + " (supported: " + want + ")")
 					return
 				}
 				ec.SetEffort(arg)
-				c.Print("effort set to " + arg + " for this session")
+				eff := ec.CurrentEffort()
+				if eff == "" {
+					c.Print("effort: current model (" + c.ModelRef() + ") does not support reasoning effort")
+					return
+				}
+				if eff != arg {
+					c.Print("effort set to " + eff + " (clamped from " + arg + " for " + c.ModelRef() + ")")
+					return
+				}
+				c.Print("effort set to " + eff + " for this session")
 			},
 		},
 		{
