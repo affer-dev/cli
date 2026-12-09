@@ -30,16 +30,7 @@ func ShellInvocations(script string) [][]string {
 	for i := 0; i < len(script); i++ {
 		c := script[i]
 		if quote != '\'' && c == '$' && i+1 < len(script) && script[i+1] == '(' {
-			depth, end := 1, i+2
-			for ; end < len(script) && depth > 0; end++ {
-				if script[end] == '(' {
-					depth++
-				}
-				if script[end] == ')' {
-					depth--
-				}
-			}
-			if depth == 0 {
+			if end, ok := scanCommandSubst(script, i+2, 0); ok {
 				commands = append(commands, ShellInvocations(script[i+2:end-1])...)
 				word.WriteString("$()")
 				started = true
@@ -47,12 +38,12 @@ func ShellInvocations(script string) [][]string {
 				continue
 			}
 		}
-		if quote != '\'' && c == 0x60 {
-			if j := strings.IndexByte(script[i+1:], 0x60); j >= 0 {
-				commands = append(commands, ShellInvocations(script[i+1:i+1+j])...)
+		if quote != '\'' && c == '`' {
+			if end, inner, ok := scanBacktickSubst(script, i+1, quote == '"'); ok {
+				commands = append(commands, ShellInvocations(inner)...)
 				word.WriteString("$()")
 				started = true
-				i += j + 1
+				i = end - 1
 				continue
 			}
 		}
@@ -129,6 +120,125 @@ func ShellInvocations(script string) [][]string {
 		out = append(out, unwrapInvocation(argv, 0)...)
 	}
 	return out
+}
+
+const maxSubstDepth = 64
+
+// scanCommandSubst finds the matching ')' for a $(...) substitution starting at
+// start (the byte immediately after "$("). It respects single quotes, double
+// quotes, backslash escapes, shell comments, nested $(...) and backtick
+// substitutions, and balanced unquoted (...) subshells.
+func scanCommandSubst(script string, start, depth int) (int, bool) {
+	if depth > maxSubstDepth {
+		return 0, false
+	}
+	var quote byte
+	parenDepth := 0
+	wordStart := true
+	for i := start; i < len(script); i++ {
+		c := script[i]
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(script) {
+				n := script[i+1]
+				if n == '"' || n == '\\' || n == '$' || n == '`' || n == '\n' {
+					i++
+				}
+				continue
+			}
+			if c == '$' && i+1 < len(script) && script[i+1] == '(' {
+				if end, ok := scanCommandSubst(script, i+2, depth+1); ok {
+					i = end - 1
+					continue
+				}
+			}
+			if c == '`' {
+				if end, _, ok := scanBacktickSubst(script, i+1, true); ok {
+					i = end - 1
+					continue
+				}
+			}
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		// Unquoted context inside $(...).
+		if c == '\\' && i+1 < len(script) {
+			i++
+			wordStart = false
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			wordStart = false
+			continue
+		}
+		if c == '#' && wordStart {
+			for i < len(script) && script[i] != '\n' {
+				i++
+			}
+			wordStart = true
+			continue
+		}
+		if c == '$' && i+1 < len(script) && script[i+1] == '(' {
+			if end, ok := scanCommandSubst(script, i+2, depth+1); ok {
+				i = end - 1
+				wordStart = false
+				continue
+			}
+		}
+		if c == '`' {
+			if end, _, ok := scanBacktickSubst(script, i+1, false); ok {
+				i = end - 1
+				wordStart = false
+				continue
+			}
+		}
+		if c == '(' {
+			parenDepth++
+			wordStart = true
+			continue
+		}
+		if c == ')' {
+			if parenDepth == 0 {
+				return i + 1, true
+			}
+			parenDepth--
+			wordStart = true
+			continue
+		}
+		wordStart = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '&' || c == '|'
+	}
+	return 0, false
+}
+
+// scanBacktickSubst finds the matching unescaped '`' for a backtick command
+// substitution starting at start (the byte immediately after '`') and returns
+// the end offset and unescaped inner script per POSIX sh rules.
+func scanBacktickSubst(script string, start int, inDoubleQuote bool) (int, string, bool) {
+	var inner strings.Builder
+	for i := start; i < len(script); i++ {
+		c := script[i]
+		if c == '\\' && i+1 < len(script) {
+			n := script[i+1]
+			if n == '$' || n == '`' || n == '\\' || (inDoubleQuote && n == '"') {
+				inner.WriteByte(n)
+				i++
+				continue
+			}
+		}
+		if c == '`' {
+			return i + 1, inner.String(), true
+		}
+		inner.WriteByte(c)
+	}
+	return 0, "", false
 }
 
 func commandBase(word string) string {
