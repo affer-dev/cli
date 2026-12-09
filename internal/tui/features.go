@@ -16,6 +16,7 @@ import (
 	"github.com/affer-dev/affer/internal/ai"
 	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/runtime"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -609,4 +610,64 @@ func (a *App) ProjectMemoryForget(selector string) (string, error) {
 
 func (a *App) ProjectMemoryClear() (int, error) {
 	return a.projectMemoryStore().Clear()
+}
+
+// --- /verify ---
+
+func (a *App) RunVerifyCommand(cmdOverride string) (string, bool, error) {
+	cmdText := strings.TrimSpace(cmdOverride)
+	var timeoutMs int
+	var shellPath string
+	var shellArgs []string
+	if a.Cfg != nil {
+		if cmdText == "" {
+			cmdText = strings.TrimSpace(a.Cfg.Verify.Command)
+		}
+		timeoutMs = a.Cfg.Verify.TimeoutMs
+		shellPath = a.Cfg.Shell.Path
+		shellArgs = a.Cfg.Shell.Args
+	}
+	res, err := runtime.RunVerify(context.Background(), runtime.VerifyOptions{
+		Root:      a.Root,
+		Command:   cmdText,
+		ShellPath: shellPath,
+		ShellArgs: shellArgs,
+		Timeout:   runtime.EffectiveVerifyTimeout(timeoutMs),
+	})
+	if err != nil {
+		return "", false, err
+	}
+	origin := ""
+	if res.AutoDetected {
+		origin = " (auto-detected)"
+	}
+	if res.Passed {
+		a.mu.Lock()
+		a.lastVerifyCmd = ""
+		a.lastVerifyOutput = ""
+		a.mu.Unlock()
+		return fmt.Sprintf("verify PASS%s: `%s` (%s)", origin, res.Command, res.Duration.Round(time.Millisecond)), true, nil
+	}
+	a.mu.Lock()
+	a.lastVerifyCmd = res.Command
+	a.lastVerifyOutput = res.Output
+	a.mu.Unlock()
+	status := fmt.Sprintf("exit %d", res.ExitCode)
+	if res.TimedOut {
+		status = "timed out"
+	}
+	out := res.Output
+	if out == "" {
+		out = "(no output)"
+	}
+	return fmt.Sprintf("verify FAIL%s: `%s` (%s, %s)\n%s", origin, res.Command, status, res.Duration.Round(time.Millisecond), out), false, nil
+}
+
+func (a *App) LastVerifyFailure() (string, string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastVerifyCmd == "" {
+		return "", "", false
+	}
+	return a.lastVerifyCmd, a.lastVerifyOutput, true
 }

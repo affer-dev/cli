@@ -67,6 +67,7 @@ func validateNode(file string, root *schema.Node) []string {
 	v.checkTUI(root)
 	v.checkShell(root)
 	v.checkBash(root)
+	v.checkVerify(root)
 	v.checkSandbox(root)
 	v.checkMCP(root)
 	v.checkLSP(root)
@@ -406,6 +407,24 @@ func (v *validator) checkBash(root *schema.Node) {
 	v.checkPositiveNumber(n, "maxTimeoutMs", "$.bash.maxTimeoutMs")
 }
 
+func (v *validator) checkVerify(root *schema.Node) {
+	n := v.checkObject(root, "verify", "$.verify")
+	if n == nil {
+		return
+	}
+	v.rejectUnknown(n, "$.verify", "command", "timeoutMs")
+	if c, ok := n.Props["command"]; ok && c.Kind != schema.KindString {
+		v.ve.add(v.file, v.keyNode(n, "command"), "$.verify.command", "must be a string")
+	}
+	if t, ok := n.Props["timeoutMs"]; ok {
+		if t.Kind != schema.KindNumber || t.Num <= 0 || t.Num != float64(int(t.Num)) {
+			v.ve.add(v.file, v.keyNode(n, "timeoutMs"), "$.verify.timeoutMs", "must be a positive integer")
+		} else if int(t.Num) > MaxVerifyTimeoutMs {
+			v.ve.add(v.file, v.keyNode(n, "timeoutMs"), "$.verify.timeoutMs", fmt.Sprintf("must be <= %d", MaxVerifyTimeoutMs))
+		}
+	}
+}
+
 func (v *validator) checkSandbox(root *schema.Node) {
 	n := v.checkObject(root, "sandbox", "$.sandbox")
 	if n == nil {
@@ -603,6 +622,11 @@ func decodeConfig(root *schema.Node) *Config {
 			}
 			if t := n.Props["maxTimeoutMs"]; t != nil && t.Kind == schema.KindNumber {
 				cfg.Bash.MaxTimeoutMs = int(t.Num)
+			}
+		case "verify":
+			cfg.Verify.Command = strings.TrimSpace(nodeString(n, "command"))
+			if t := n.Props["timeoutMs"]; t != nil && t.Kind == schema.KindNumber {
+				cfg.Verify.TimeoutMs = int(t.Num)
 			}
 		case "sandbox":
 			cfg.Sandbox.Mode = strings.ToLower(strings.TrimSpace(nodeString(n, "mode")))

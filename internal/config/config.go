@@ -161,6 +161,12 @@ type BashConfig struct {
 	MaxTimeoutMs     int      `json:"maxTimeoutMs,omitempty"`
 }
 
+// VerifyConfig configures /verify and optional post-run verification.
+type VerifyConfig struct {
+	Command   string `json:"command,omitempty"`
+	TimeoutMs int    `json:"timeoutMs,omitempty"`
+}
+
 // MCPServerConfig is one MCP server entry. Recognized fields are typed;
 // anything else lands in Extra and survives file round-trips.
 // LSPServerConfig configures a language server process.
@@ -292,6 +298,7 @@ type Config struct {
 	TUI          TUIConfig                   `json:"tui,omitzero"`
 	Shell        ShellConfig                 `json:"shell,omitzero"`
 	Bash         BashConfig                  `json:"bash,omitzero"`
+	Verify       VerifyConfig                `json:"verify,omitzero"`
 	Sandbox      SandboxConfig               `json:"sandbox,omitzero"`
 	MCPServers   map[string]*MCPServerConfig `json:"mcpServers,omitempty"`
 	LSP          map[string]*LSPServerConfig `json:"lsp,omitempty"`
@@ -308,7 +315,7 @@ type Config struct {
 var TopLevelKeys = map[string]bool{
 	"$schema": true, "model": true, "smallModel": true, "agents": true,
 	"providers": true, "permissions": true, "contextPaths": true, "mapBudget": true, "offline": true,
-	"autoCompact": true, "tui": true, "shell": true, "bash": true, "sandbox": true,
+	"autoCompact": true, "tui": true, "shell": true, "bash": true, "verify": true, "sandbox": true,
 	"mcpServers": true, "lsp": true, "hooks": true, "data": true,
 	"telemetry": true,
 }
@@ -317,8 +324,10 @@ var TopLevelKeys = map[string]bool{
 var DefaultBannedCommands = []string{"curl", "wget", "nc"}
 
 const (
-	DefaultBashTimeoutMs = 120000
-	DefaultBashMaxMs     = 600000
+	DefaultBashTimeoutMs   = 120000
+	DefaultBashMaxMs       = 600000
+	DefaultVerifyTimeoutMs = 60000
+	MaxVerifyTimeoutMs     = 300000
 )
 
 // NewDefault returns the builtin default configuration.

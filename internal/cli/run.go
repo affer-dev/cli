@@ -62,6 +62,7 @@ type RunFlags struct {
 	Last               bool
 	Name               string
 	AllProjects        bool
+	VerifyCmd          string
 }
 
 // parseRunFlags parses `affer run` arguments. Unknown flags are usage errors.
@@ -248,6 +249,12 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 			f.MCPConfig = v
 		case a == "--ephemeral":
 			f.Ephemeral = true
+		case key == "--verify-cmd":
+			v, ok := val("--verify-cmd")
+			if !ok {
+				return nil, bad("--verify-cmd requires a value", nil)
+			}
+			f.VerifyCmd = strings.TrimSpace(v)
 		case a == "--last":
 			f.Last = true
 		case a == "--all" || a == "--all-projects":
@@ -506,6 +513,30 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 	if res.Reason == string(schema.CompleteError) {
 		return res, ExitError
+	}
+	if flags.VerifyCmd != "" {
+		vres, verr := runtime.RunVerify(ctx, runtime.VerifyOptions{
+			Root:      root,
+			Command:   flags.VerifyCmd,
+			ShellPath: cfg.Shell.Path,
+			ShellArgs: cfg.Shell.Args,
+			Timeout:   runtime.EffectiveVerifyTimeout(cfg.Verify.TimeoutMs),
+		})
+		if verr != nil {
+			fmt.Fprintf(c.err(), "affer verify: %v\n", verr)
+			return res, ExitError
+		}
+		if !vres.Passed {
+			if vres.TimedOut {
+				fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (timed out after %s)\n%s\n", vres.Command, vres.Duration.Round(time.Millisecond), vres.Output)
+			} else {
+				fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (exit %d, %s)\n%s\n", vres.Command, vres.ExitCode, vres.Duration.Round(time.Millisecond), vres.Output)
+			}
+			return res, ExitError
+		}
+		if !flags.Quiet && flags.OutputFormat == "text" {
+			fmt.Fprintf(c.out(), "verify PASS: `%s` (%s)\n", vres.Command, vres.Duration.Round(time.Millisecond))
+		}
 	}
 	return res, ExitOK
 }

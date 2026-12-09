@@ -511,6 +511,37 @@ func init() {
 			},
 		},
 		{
+			Name: "verify", Category: "Session", Source: SourceBuiltin, Desc: "run project test/build verification",
+			Usage: "/verify [cmd|fix]", ArgHint: "[cmd|fix]", Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				vc, ok := c.(VerifyController)
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				arg := strings.TrimSpace(p.Args)
+				if strings.EqualFold(arg, "fix") {
+					cmd, out, has := vc.LastVerifyFailure()
+					if !has {
+						c.Print("no recent verification failure to fix — run /verify first")
+						return
+					}
+					prompt := fmt.Sprintf("Verification command `%s` failed with the following output. Diagnose the root cause, fix it, and verify:\n\n```\n%s\n```", cmd, out)
+					submitOrQueue(c, prompt)
+					return
+				}
+				summary, passed, err := vc.RunVerifyCommand(arg)
+				if err != nil {
+					c.Print("verify error: " + err.Error())
+					return
+				}
+				if !passed {
+					summary += "\n\nhint: run /verify fix to ask the agent to diagnose and fix this failure"
+				}
+				c.Print(summary)
+			},
+		},
+		{
 			Name: "config", Category: "System", Source: SourceBuiltin, Desc: "show effective config",
 			Usage: "/config", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
@@ -1361,6 +1392,12 @@ type ProjectMemoryController interface {
 	ProjectMemoryAdd(note string) (int, error)
 	ProjectMemoryForget(selector string) (string, error)
 	ProjectMemoryClear() (int, error)
+}
+
+// VerifyController runs project verification checks and tracks the last failure for /verify fix.
+type VerifyController interface {
+	RunVerifyCommand(cmdOverride string) (summary string, passed bool, err error)
+	LastVerifyFailure() (cmd string, output string, ok bool)
 }
 
 // TelemetryController lets /telemetry inspect and change the live policy.

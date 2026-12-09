@@ -91,40 +91,42 @@ type App struct {
 	// Input is the current input buffer (TUI).
 	Input string
 
-	mu              sync.Mutex
-	cancel          context.CancelFunc
-	runCtx          context.Context // ctx of the in-flight cancellable work; nil when idle
-	running         bool
-	exitReq         bool
-	ephemeral       bool
-	sessionDeferred bool
-	rawMode         bool
-	hideThinking    bool
-	vimMode         bool
-	headless        bool
-	queuedCount     int
-	pendingSubmit   string
-	pendingModal    string
-	pendingEditor   bool
-	pendingBtw      string
-	effort          string
-	effortDefault   string
-	goalText        string
-	goalPaused      bool
-	loopOn          bool
-	loopEvery       time.Duration
-	loopNext        time.Time
-	loopPrompt      string
-	themeName       string
-	sessionTitle    string
-	modelRef        string
-	cost            float64
-	pricingUnknown  bool
-	inTok           int64
-	outTok          int64
-	cacheTok        int64
-	mcpNames        []string
-	resolveProv     func(modelRef string) (ai.Provider, schema.ModelPrice, error)
+	mu               sync.Mutex
+	cancel           context.CancelFunc
+	runCtx           context.Context // ctx of the in-flight cancellable work; nil when idle
+	running          bool
+	exitReq          bool
+	ephemeral        bool
+	sessionDeferred  bool
+	rawMode          bool
+	hideThinking     bool
+	vimMode          bool
+	headless         bool
+	queuedCount      int
+	pendingSubmit    string
+	pendingModal     string
+	pendingEditor    bool
+	pendingBtw       string
+	effort           string
+	effortDefault    string
+	goalText         string
+	goalPaused       bool
+	loopOn           bool
+	loopEvery        time.Duration
+	loopNext         time.Time
+	loopPrompt       string
+	themeName        string
+	sessionTitle     string
+	modelRef         string
+	lastVerifyCmd    string
+	lastVerifyOutput string
+	cost             float64
+	pricingUnknown   bool
+	inTok            int64
+	outTok           int64
+	cacheTok         int64
+	mcpNames         []string
+	resolveProv      func(modelRef string) (ai.Provider, schema.ModelPrice, error)
 
 	// submitAsync, when set (by the Bubble Tea model), routes prompt
 	// submission through the event loop; nil runs synchronously.
