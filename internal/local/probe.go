@@ -14,7 +14,55 @@ import (
 	"time"
 )
 
-const defaultProbeTimeout = 1200 * time.Millisecond
+const (
+	defaultProbeTimeout = 1200 * time.Millisecond
+	probeCacheTTL       = 60 * time.Second
+)
+
+var sharedProbeClient = &http.Client{
+	Timeout: defaultProbeTimeout,
+	Transport: &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	},
+}
+
+type probeCacheKey struct {
+	provider string
+	baseURL  string
+	modelID  string
+}
+
+type probeCacheEntry struct {
+	model     *DiscoveredModel
+	err       error
+	fetchedAt time.Time
+}
+
+var (
+	probeCacheMu sync.Mutex
+	probeCache   = map[probeCacheKey]probeCacheEntry{}
+	probeNowFn   = time.Now
+)
+
+// InvalidateProbeCache clears the in-memory local model probe cache.
+func InvalidateProbeCache() {
+	probeCacheMu.Lock()
+	clear(probeCache)
+	probeCacheMu.Unlock()
+}
+
+func cloneDiscoveredModel(m *DiscoveredModel) *DiscoveredModel {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if len(m.RawCapabilities) > 0 {
+		cp.RawCapabilities = append([]string(nil), m.RawCapabilities...)
+	}
+	return &cp
+}
 
 // DiscoveredModel describes capabilities discovered from a local inference server.
 type DiscoveredModel struct {
@@ -106,7 +154,7 @@ func ProbeServer(ctx context.Context, providerName, kind, baseURL string) Runtim
 		Kind:     kind,
 		RootURL:  root,
 	}
-	client := &http.Client{Timeout: defaultProbeTimeout}
+	client := sharedProbeClient
 
 	switch kind {
 	case "ollama":
@@ -139,14 +187,42 @@ func ProbeServer(ctx context.Context, providerName, kind, baseURL string) Runtim
 	}
 }
 
-// ProbeModel inspects live metadata for one specific model on a local server.
+// ProbeModel inspects live metadata for one specific model on a local server,
+// caching results in memory for 60s to avoid redundant per-turn HTTP probes.
 func ProbeModel(ctx context.Context, providerName, baseURL, modelID string) (*DiscoveredModel, error) {
 	if strings.TrimSpace(modelID) == "" || strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("missing modelID or baseURL")
 	}
-	kind := inferKindFromNameOrURL(providerName, baseURL)
 	root := EndpointRoot(baseURL)
-	client := &http.Client{Timeout: defaultProbeTimeout}
+	key := probeCacheKey{
+		provider: strings.ToLower(strings.TrimSpace(providerName)),
+		baseURL:  root,
+		modelID:  strings.TrimSpace(modelID),
+	}
+	now := probeNowFn()
+
+	probeCacheMu.Lock()
+	if entry, ok := probeCache[key]; ok && now.Sub(entry.fetchedAt) < probeCacheTTL {
+		probeCacheMu.Unlock()
+		return cloneDiscoveredModel(entry.model), entry.err
+	}
+	probeCacheMu.Unlock()
+
+	dm, err := probeModelUncached(ctx, providerName, baseURL, root, modelID)
+
+	probeCacheMu.Lock()
+	probeCache[key] = probeCacheEntry{
+		model:     cloneDiscoveredModel(dm),
+		err:       err,
+		fetchedAt: probeNowFn(),
+	}
+	probeCacheMu.Unlock()
+	return dm, err
+}
+
+func probeModelUncached(ctx context.Context, providerName, baseURL, root, modelID string) (*DiscoveredModel, error) {
+	kind := inferKindFromNameOrURL(providerName, baseURL)
+	client := sharedProbeClient
 
 	switch kind {
 	case "ollama":
@@ -213,23 +289,39 @@ func probeOllama(ctx context.Context, client *http.Client, provider, root string
 		return nil, err
 	}
 	out := make([]DiscoveredModel, 0, len(tags.Models))
+	var showIdxs []int
 	for i, tm := range tags.Models {
 		if tm.Name == "" {
 			continue
 		}
-		dm := DiscoveredModel{
+		pos := len(out)
+		out = append(out, DiscoveredModel{
 			Provider:      provider,
 			ModelID:       tm.Name,
 			Family:        tm.Details.Family,
 			ParameterSize: tm.Details.ParameterSize,
 			Quantization:  tm.Details.QuantizationLevel,
-		}
+		})
 		if i < 6 {
-			if shown, serr := showOllamaModel(ctx, client, provider, root, tm.Name); serr == nil {
-				dm = shown
-			}
+			showIdxs = append(showIdxs, pos)
 		}
-		out = append(out, dm)
+	}
+	if len(showIdxs) > 0 {
+		const maxWorkers = 4
+		sem := make(chan struct{}, maxWorkers)
+		var wg sync.WaitGroup
+		for _, idx := range showIdxs {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(pos int) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if shown, serr := showOllamaModel(ctx, client, provider, root, out[pos].ModelID); serr == nil {
+					out[pos] = shown
+				}
+			}(idx)
+		}
+		wg.Wait()
 	}
 	return out, nil
 }

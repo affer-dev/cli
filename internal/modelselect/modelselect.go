@@ -14,6 +14,7 @@ import (
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
 )
 
 const maxRecentModels = 8
@@ -137,13 +138,19 @@ func IsModelConnected(cfg *config.Config, auth config.AuthStore, modelRef string
 // used model from state/sessions first, then custom config models, then the
 // curated provider starter/catalog model.
 func PickModelForProvider(cfg *config.Config, dataDir, provider string, sessionModels []string) string {
+	st := LoadState(dataDir)
+	var catalog map[string]schema.ModelPrice
+	var catalogLoaded bool
+	return pickModelForProviderCached(cfg, dataDir, provider, sessionModels, st, &catalog, &catalogLoaded)
+}
+
+func pickModelForProviderCached(cfg *config.Config, dataDir, provider string, sessionModels []string, st State, catalog *map[string]schema.ModelPrice, catalogLoaded *bool) string {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
 		return ""
 	}
 	prefix := provider + "/"
 
-	st := LoadState(dataDir)
 	if strings.HasPrefix(st.LastModel, prefix) && hasModelID(st.LastModel) {
 		return st.LastModel
 	}
@@ -165,9 +172,13 @@ func PickModelForProvider(cfg *config.Config, dataDir, provider string, sessionM
 	if def := ai.DefaultModelForProvider(provider); def != "" {
 		return def
 	}
-	if catalog := ai.LoadCatalog(dataDir); len(catalog) > 0 {
+	if !*catalogLoaded {
+		*catalog = ai.LoadCatalog(dataDir)
+		*catalogLoaded = true
+	}
+	if len(*catalog) > 0 {
 		var matches []string
-		for k := range catalog {
+		for k := range *catalog {
 			if strings.HasPrefix(k, prefix) {
 				matches = append(matches, k)
 			}
@@ -201,8 +212,10 @@ func ResolveInitial(opts ResolveOptions) string {
 		}
 	}
 
-	// Prefer recent connected models saved in tui-state.json.
+	// Load tui-state.json once and model-catalog.json lazily at most once per ResolveInitial.
 	st := LoadState(opts.DataDir)
+	var catalog map[string]schema.ModelPrice
+	var catalogLoaded bool
 	if IsModelConnected(cfg, auth, st.LastModel) {
 		return st.LastModel
 	}
@@ -226,7 +239,7 @@ func ResolveInitial(opts ResolveOptions) string {
 		if !IsProviderConnected(cfg, auth, prov) {
 			continue
 		}
-		if chosen := PickModelForProvider(cfg, opts.DataDir, prov, opts.SessionModels); chosen != "" {
+		if chosen := pickModelForProviderCached(cfg, opts.DataDir, prov, opts.SessionModels, st, &catalog, &catalogLoaded); chosen != "" {
 			return chosen
 		}
 	}
@@ -247,14 +260,14 @@ func ResolveInitial(opts ResolveOptions) string {
 		hasKey := config.ResolveKey(name, cfg, auth, paths.AuthPath()).Key != ""
 		hasLocal := pc.BaseURL != "" && (ai.Presets[name].NoAuth || len(pc.Models) > 0)
 		if (hasKey || hasLocal) && len(pc.Models) > 0 {
-			return PickModelForProvider(cfg, opts.DataDir, name, opts.SessionModels)
+			return pickModelForProviderCached(cfg, opts.DataDir, name, opts.SessionModels, st, &catalog, &catalogLoaded)
 		}
 	}
 
 	if cfg != nil && cfg.Offline {
 		for _, prov := range []string{"ollama", "llamacpp", "vllm"} {
 			if IsProviderConnected(cfg, auth, prov) {
-				if chosen := PickModelForProvider(cfg, opts.DataDir, prov, opts.SessionModels); chosen != "" {
+				if chosen := pickModelForProviderCached(cfg, opts.DataDir, prov, opts.SessionModels, st, &catalog, &catalogLoaded); chosen != "" {
 					return chosen
 				}
 			}

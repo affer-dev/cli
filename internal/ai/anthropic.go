@@ -2,11 +2,9 @@ package ai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -327,20 +325,16 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 					blocks = append(blocks, map[string]any{"type": "text", "text": "[Attached file: " + part.Path + "]\n" + part.Text})
 					continue
 				}
-				data, err := os.ReadFile(part.Path)
+				b64, mime, err := readAttachmentBase64(part.Path, part.Mime, "image/png")
 				if err != nil {
 					return nil, fmt.Errorf("read attachment %q: %w", part.Path, err)
-				}
-				mime := part.Mime
-				if mime == "" {
-					mime = "image/png"
 				}
 				blocks = append(blocks, map[string]any{
 					"type": "image",
 					"source": map[string]any{
 						"type":       "base64",
 						"media_type": mime,
-						"data":       base64.StdEncoding.EncodeToString(data),
+						"data":       b64,
 					},
 				})
 			default:

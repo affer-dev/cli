@@ -2,12 +2,10 @@ package ai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -419,18 +417,14 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 						textParts = append(textParts, map[string]any{"type": "text", "text": "[Attached file: " + part.Path + "]\n" + part.Text})
 						continue
 					}
-					data, err := os.ReadFile(part.Path)
+					b64, mime, err := readAttachmentBase64(part.Path, part.Mime, "image/png")
 					if err != nil {
 						return nil, err
-					}
-					mime := part.Mime
-					if mime == "" {
-						mime = "image/png"
 					}
 					hasImage = true
 					textParts = append(textParts, map[string]any{
 						"type":      "image_url",
-						"image_url": map[string]any{"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)},
+						"image_url": map[string]any{"url": "data:" + mime + ";base64," + b64},
 					})
 				}
 			}

@@ -2,12 +2,10 @@ package ai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -331,18 +329,14 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 					parts = append(parts, map[string]any{"text": "[Attached file: " + part.Path + "]\n" + part.Text})
 					continue
 				}
-				data, err := os.ReadFile(part.Path)
+				b64, mime, err := readAttachmentBase64(part.Path, part.Mime, "image/png")
 				if err != nil {
 					return nil, fmt.Errorf("read attachment %q: %w", part.Path, err)
-				}
-				mime := part.Mime
-				if mime == "" {
-					mime = "image/png"
 				}
 				parts = append(parts, map[string]any{
 					"inlineData": map[string]any{
 						"mimeType": mime,
-						"data":     base64.StdEncoding.EncodeToString(data),
+						"data":     b64,
 					},
 				})
 			default:

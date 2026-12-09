@@ -250,6 +250,28 @@ func catalogRate(raw string) (float64, bool) {
 // MergeCatalog returns a new map. Partial discovery records must carry
 // PricingUnknown; they enrich metadata without replacing verified rates.
 // False capability fields in partial records mean "not supplied".
+func mergeModelPrice(price, override schema.ModelPrice) schema.ModelPrice {
+	if !override.PricingUnknown {
+		price.Input, price.Output = override.Input, override.Output
+		price.PricingUnknown = false
+		if override.CacheIn != 0 || override.Input == 0 {
+			price.CacheIn = override.CacheIn
+		}
+		if override.CacheOut != 0 || override.Input == 0 {
+			price.CacheOut = override.CacheOut
+		}
+	}
+	if override.ContextWindow > 0 {
+		price.ContextWindow = override.ContextWindow
+	}
+	if override.DefaultMaxTokens > 0 {
+		price.DefaultMaxTokens = override.DefaultMaxTokens
+	}
+	price.CanReason = price.CanReason || override.CanReason
+	price.SupportsAttachments = price.SupportsAttachments || override.SupportsAttachments
+	return price
+}
+
 func MergeCatalog(base, overrides map[string]schema.ModelPrice) map[string]schema.ModelPrice {
 	out := make(map[string]schema.ModelPrice, len(base)+len(overrides))
 	for ref, price := range base {
@@ -261,25 +283,7 @@ func MergeCatalog(base, overrides map[string]schema.ModelPrice) map[string]schem
 			out[ref] = override
 			continue
 		}
-		if !override.PricingUnknown {
-			price.Input, price.Output = override.Input, override.Output
-			price.PricingUnknown = false
-			if override.CacheIn != 0 || override.Input == 0 {
-				price.CacheIn = override.CacheIn
-			}
-			if override.CacheOut != 0 || override.Input == 0 {
-				price.CacheOut = override.CacheOut
-			}
-		}
-		if override.ContextWindow > 0 {
-			price.ContextWindow = override.ContextWindow
-		}
-		if override.DefaultMaxTokens > 0 {
-			price.DefaultMaxTokens = override.DefaultMaxTokens
-		}
-		price.CanReason = price.CanReason || override.CanReason
-		price.SupportsAttachments = price.SupportsAttachments || override.SupportsAttachments
-		out[ref] = price
+		out[ref] = mergeModelPrice(price, override)
 	}
 	return out
 }
@@ -366,7 +370,12 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 		}
 	}
 	for id, price := range cfg.Models {
-		known = MergeCatalog(known, map[string]schema.ModelPrice{provider + "/" + id: price})
+		ref := provider + "/" + id
+		if base, exists := known[ref]; exists {
+			known[ref] = mergeModelPrice(base, price)
+		} else {
+			known[ref] = price
+		}
 	}
 	addKnownSnapshot := func(id string) {
 		ref := provider + "/" + id
@@ -406,7 +415,11 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 				price.SupportsAttachments = true
 			}
 		}
-		out[ref] = MergeCatalog(known, map[string]schema.ModelPrice{ref: price})[ref]
+		if base, exists := known[ref]; exists {
+			out[ref] = mergeModelPrice(base, price)
+		} else {
+			out[ref] = price
+		}
 	}
 	for _, m := range body.Models {
 		id := strings.TrimPrefix(m.Name, "models/")
@@ -434,7 +447,11 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 				price.DefaultMaxTokens = 65536
 			}
 		}
-		out[ref] = MergeCatalog(known, map[string]schema.ModelPrice{ref: price})[ref]
+		if base, exists := known[ref]; exists {
+			out[ref] = mergeModelPrice(base, price)
+		} else {
+			out[ref] = price
+		}
 	}
 	return out
 }

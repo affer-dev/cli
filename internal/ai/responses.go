@@ -2,11 +2,8 @@ package ai
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -176,15 +173,11 @@ func responsesAttachment(part schema.Part) (map[string]any, error) {
 	if strings.HasPrefix(part.Mime, "text/") {
 		return map[string]any{"type": "input_text", "text": "[Attached file: " + part.Path + "]\n" + part.Text}, nil
 	}
-	data, err := os.ReadFile(part.Path)
+	b64, mime, err := readAttachmentBase64(part.Path, part.Mime, "")
 	if err != nil {
 		return nil, fmt.Errorf("attachment %q: %w", part.Path, err)
 	}
-	mime := part.Mime
-	if mime == "" {
-		mime = http.DetectContentType(data)
-	}
-	encoded := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+	encoded := "data:" + mime + ";base64," + b64
 	if strings.HasPrefix(mime, "image/") {
 		return map[string]any{"type": "input_image", "image_url": encoded}, nil
 	}

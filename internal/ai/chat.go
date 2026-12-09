@@ -139,34 +139,104 @@ func fitMaxTokens(req ChatRequest, price schema.ModelPrice) (int, *schema.AiEven
 	return maxTok, nil
 }
 
-// estimateInputTokens is a coarse character-based estimate.
+// estimateInputTokens is a coarse character-based estimate computed without
+// marshaling tool arguments or tool schemas into temporary JSON buffers.
 func estimateInputTokens(req ChatRequest) int {
 	n := len(req.System)
-	for _, m := range req.Messages {
-		for _, p := range m.Parts {
+	for i := range req.Messages {
+		m := &req.Messages[i]
+		for j := range m.Parts {
+			p := &m.Parts[j]
 			n += len(p.Text) + len(p.InvalidArgs)
 			if p.Type == schema.PartToolResult {
-				n += len(capReplay(p.Output))
+				if len(p.Output) > replayCapChars {
+					n += replayCapChars
+				} else {
+					n += len(p.Output)
+				}
 			} else {
 				n += len(p.Output)
 			}
 			if p.Args != nil {
-				if b, err := json.Marshal(p.Args); err == nil {
-					n += len(b)
-				}
+				n += estimateJSONBytes(p.Args)
 			}
 			if p.Path != "" {
 				n += 512
 			}
 		}
 	}
-	for _, t := range req.Tools {
+	for i := range req.Tools {
+		t := &req.Tools[i]
 		n += len(t.Name) + len(t.Description)
-		if b, err := json.Marshal(t.Parameters); err == nil {
-			n += len(b)
+		if t.Parameters != nil {
+			n += estimateJSONBytes(t.Parameters)
 		}
 	}
 	return n/4 + len(req.Messages)*8
+}
+
+// estimateJSONBytes estimates the JSON-encoded byte length of common Go JSON
+// values (maps, slices, strings, numbers, bools, nil) in-place with zero
+// heap allocations, falling back to json.Marshal only for uncommon types.
+func estimateJSONBytes(v any) int {
+	switch x := v.(type) {
+	case nil:
+		return 4 // null
+	case string:
+		return len(x) + 2
+	case bool:
+		if x {
+			return 4
+		}
+		return 5
+	case int, int64, int32, uint, uint64, uint32, float64, float32:
+		return 8
+	case json.Number:
+		return len(x)
+	case json.RawMessage:
+		return len(x)
+	case map[string]any:
+		if len(x) == 0 {
+			return 2
+		}
+		total := 2 // {}
+		for k, val := range x {
+			total += len(k) + 4 + estimateJSONBytes(val) // "k":val,
+		}
+		return total
+	case map[string]string:
+		if len(x) == 0 {
+			return 2
+		}
+		total := 2
+		for k, val := range x {
+			total += len(k) + len(val) + 6
+		}
+		return total
+	case []any:
+		if len(x) == 0 {
+			return 2
+		}
+		total := 2 // []
+		for _, item := range x {
+			total += estimateJSONBytes(item) + 1
+		}
+		return total
+	case []string:
+		if len(x) == 0 {
+			return 2
+		}
+		total := 2
+		for _, item := range x {
+			total += len(item) + 3
+		}
+		return total
+	default:
+		if b, err := json.Marshal(v); err == nil {
+			return len(b)
+		}
+		return 0
+	}
 }
 
 // capReplay bounds a tool_result output for wire replay only (head+tail with
