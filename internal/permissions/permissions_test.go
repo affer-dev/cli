@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/affer-dev/affer/internal/tools"
@@ -514,5 +515,128 @@ func TestWebSearchAliasAndDomainRules(t *testing.T) {
 	}
 	if d := e2.Evaluate(ToolCall{Tool: "websearch", Args: map[string]any{"domain": "evil.com"}}, ""); d.Tier != TierDeny {
 		t.Fatalf("websearch alias denied domain = %v (%s), want TierDeny", d.Tier, d.Reason)
+	}
+}
+
+func TestDomainPrefixCaseInsensitiveDenyAndAsk(t *testing.T) {
+	eng := &Engine{
+		Cfg: Config{
+			Mode: ModeBypass,
+			Rules: Rules{
+				Deny: []string{"Fetch(DOMAIN:evil.com)", "WebSearch(Domain:evil.com.)"},
+			},
+		},
+	}
+
+	for _, u := range []string{"https://evil.com/path", "https://sub.evil.com/"} {
+		dec := eng.EvaluateNonInteractive(ToolCall{Tool: "fetch", Args: map[string]any{"url": u}}, "")
+		if dec.Tier != TierDeny {
+			t.Fatalf("fetch %s: got tier %v, want TierDeny", u, dec.Tier)
+		}
+		decWS := eng.EvaluateNonInteractive(ToolCall{Tool: "web_search", Args: map[string]any{"url": u}}, "")
+		if decWS.Tier != TierDeny {
+			t.Fatalf("web_search %s: got tier %v, want TierDeny", u, decWS.Tier)
+		}
+	}
+}
+
+func TestGlobAbsolutePatternMatchesReadAndGlobDeny(t *testing.T) {
+	root := t.TempDir()
+	for _, denyRule := range []string{"Read(/etc/**)", "Glob(/etc/**)"} {
+		t.Run(denyRule, func(t *testing.T) {
+			eng := &Engine{
+				Cfg: Config{
+					Root: root,
+					Mode: ModeBypass,
+					Rules: Rules{
+						Deny: []string{denyRule},
+					},
+				},
+			}
+			dec := eng.EvaluateNonInteractive(ToolCall{
+				Tool: "glob",
+				Args: map[string]any{"pattern": "/etc/passwd"},
+			}, "")
+			if dec.Tier != TierDeny {
+				t.Fatalf("denyRule %q failed to deny glob(/etc/passwd): %+v", denyRule, dec)
+			}
+		})
+	}
+}
+
+func TestBashPrefixMatchesNormalizedWhitespace(t *testing.T) {
+	eng := &Engine{
+		Cfg: Config{
+			Rules: Rules{
+				Allow: []string{"Bash(git  status:*)"},
+				Deny:  []string{"Bash(rm  -rf:*)"},
+			},
+		},
+	}
+
+	for _, cmd := range []string{"git\tstatus", "git   status", "git   status   -s"} {
+		dec := eng.EvaluateNonInteractive(ToolCall{Tool: "bash", Args: map[string]any{"command": cmd}}, "")
+		if dec.Tier < TierAllowOnce {
+			t.Fatalf("expected %q to be allowed, got %+v", cmd, dec)
+		}
+	}
+	if dec := eng.EvaluateNonInteractive(ToolCall{Tool: "bash", Args: map[string]any{"command": "rm -rf /tmp/x"}}, ""); dec.Tier != TierDeny {
+		t.Fatalf("expected rm -rf /tmp/x to be denied, got %+v", dec)
+	}
+	if dec := eng.EvaluateNonInteractive(ToolCall{Tool: "bash", Args: map[string]any{"command": "git statusbar"}}, ""); dec.Tier >= TierAllowOnce {
+		t.Fatalf("expected word boundary to block git statusbar, got %+v", dec)
+	}
+}
+
+func TestReadPolicyCachingAndConcurrentAddAdditionalDir(t *testing.T) {
+	root := t.TempDir()
+	extra := t.TempDir()
+	insideFile := filepath.Join(root, "main.go")
+	extraFile := filepath.Join(extra, "lib.go")
+
+	eng := &Engine{
+		Cfg: Config{
+			Root: root,
+			Rules: Rules{
+				Deny: []string{"Read(**/.env)"},
+			},
+		},
+	}
+
+	p1 := eng.CompileReadPolicy()
+	p2 := eng.CompileReadPolicy()
+	if p1 == nil || p1 != p2 {
+		t.Fatalf("expected CompileReadPolicy to reuse cached *paths.PathPolicy pointer")
+	}
+	if !eng.ReadPathAllowed(insideFile) {
+		t.Fatalf("expected insideFile allowed")
+	}
+	if eng.ReadPathAllowed(filepath.Join(root, ".env")) {
+		t.Fatalf("expected .env denied by Read(**/.env)")
+	}
+	if eng.PathWithinWorkspace(extraFile) {
+		t.Fatalf("expected extraFile outside workspace before AddAdditionalDir")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = eng.ReadPathAllowed(insideFile)
+				_ = eng.ReadPathAllowed(extraFile)
+			}
+		}()
+	}
+	eng.AddAdditionalDir(extra)
+	wg.Wait()
+
+	p3 := eng.CompileReadPolicy()
+	if p3 == p1 {
+		t.Fatalf("expected AddAdditionalDir to invalidate cached policy")
+	}
+	if !eng.PathWithinWorkspace(extraFile) {
+		t.Fatalf("expected extraFile inside workspace after AddAdditionalDir")
 	}
 }

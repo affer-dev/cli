@@ -104,9 +104,11 @@ type Session struct {
 
 // Engine evaluates permission requests in strict priority order.
 type Engine struct {
-	mu      sync.RWMutex
-	Cfg     Config
-	Session *Session
+	mu            sync.RWMutex
+	Cfg           Config
+	Session       *Session
+	readPolicyKey string
+	readPolicy    *paths.PathPolicy
 	// AskFn prompts the user; nil means non-interactive (deny).
 	AskFn func(call ToolCall, preview string) (Tier, error)
 }
@@ -199,6 +201,8 @@ func (e *Engine) AddAdditionalDir(absDir string) {
 	}
 	e.mu.Lock()
 	e.Cfg.AdditionalDirs = append(e.Cfg.AdditionalDirs, absDir)
+	e.readPolicy = nil
+	e.readPolicyKey = ""
 	e.mu.Unlock()
 }
 
@@ -405,16 +409,15 @@ func bashPrefixMatches(prefix, cmd string) bool {
 // chain rejection; callers must have split chains already.
 func bashPrefixMatchesWords(prefix, cmd string) bool {
 	prefix = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(prefix, ":*"), "*"))
-	if prefix == "" {
+	pNorm := strings.Join(strings.Fields(strings.ToLower(prefix)), " ")
+	if pNorm == "" {
 		return false
 	}
-	cmdTrim := strings.TrimSpace(cmd)
-	pLow := strings.ToLower(prefix)
-	cLow := strings.ToLower(cmdTrim)
-	if cLow == pLow {
+	cNorm := strings.Join(strings.Fields(strings.ToLower(cmd)), " ")
+	if cNorm == pNorm {
 		return true
 	}
-	return len(cLow) > len(pLow) && strings.HasPrefix(cLow, pLow) && isSpaceOrTab(rune(cLow[len(pLow)]))
+	return len(cNorm) > len(pNorm) && strings.HasPrefix(cNorm, pNorm) && cNorm[len(pNorm)] == ' '
 }
 func patchPathsForCall(call ToolCall) []string {
 	if len(call.PatchPaths) > 0 {
@@ -457,10 +460,10 @@ func specMatches(env matchEnv, tool, spec string, call ToolCall) bool {
 		// any path matching for deny/ask; caller decides allow semantics
 		return env.globAny(spec, patchPathsForCall(call))
 	case tool == "fetch":
-		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
+		domain := normalizeDomainSpec(spec)
 		return hostMatchesDomain(domain, argStr(call.Args, "url"))
 	case tool == "web_search":
-		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
+		domain := normalizeDomainSpec(spec)
 		if domain == "" {
 			return false
 		}
@@ -473,13 +476,31 @@ func specMatches(env matchEnv, tool, spec string, call ToolCall) bool {
 			}
 		}
 		return false
+	case tool == "glob":
+		var raws []string
+		if p := argStr(call.Args, "path"); p != "" {
+			raws = append(raws, p)
+		}
+		if pat := argStr(call.Args, "pattern"); pat != "" {
+			if base, _ := tools.SplitAbsoluteGlob(pat); base != "" {
+				raws = append(raws, base)
+			}
+			if filepath.IsAbs(pat) {
+				raws = append(raws, pat)
+			}
+		}
+		return env.globAny(spec, raws)
 	case tool == "read":
 		return env.globAny(spec, []string{argStr(call.Args, "path")})
 	default:
 		return env.globAny(spec, []string{argStr(call.Args, "path")})
 	}
 }
-func isSpaceOrTab(r rune) bool { return r == ' ' || r == '\t' }
+func normalizeDomainSpec(spec string) string {
+	d := strings.ToLower(strings.TrimSpace(spec))
+	d = strings.TrimPrefix(d, "domain:")
+	return strings.TrimRight(strings.TrimSpace(d), ".")
+}
 
 func argStr(args map[string]any, k string) string {
 	if args == nil {
@@ -597,11 +618,38 @@ func (e *Engine) PathWithinWorkspace(path string) bool {
 // CompileReadPolicy compiles workspace confinement (Root + AdditionalDirs) and
 // all Read(...) deny/ask rules once into an immutable paths.PathPolicy. When no
 // read deny/ask rules exist, the compiled policy takes a zero-cost fast path.
+func readPolicyFingerprint(root string, addDirs, deny, ask []string) string {
+	var b strings.Builder
+	b.WriteString(root)
+	b.WriteByte(0)
+	for _, d := range addDirs {
+		b.WriteString(d)
+		b.WriteByte(1)
+	}
+	b.WriteByte(0)
+	for _, r := range deny {
+		b.WriteString(r)
+		b.WriteByte(1)
+	}
+	b.WriteByte(0)
+	for _, r := range ask {
+		b.WriteString(r)
+		b.WriteByte(1)
+	}
+	return b.String()
+}
+
 func (e *Engine) CompileReadPolicy() *paths.PathPolicy {
 	if e == nil {
 		return nil
 	}
 	e.mu.RLock()
+	key := readPolicyFingerprint(e.Cfg.Root, e.Cfg.AdditionalDirs, e.Cfg.Rules.Deny, e.Cfg.Rules.Ask)
+	if e.readPolicy != nil && e.readPolicyKey == key {
+		pol := e.readPolicy
+		e.mu.RUnlock()
+		return pol
+	}
 	root := e.Cfg.Root
 	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
 	rules := append(append([]string(nil), e.Cfg.Rules.Deny...), e.Cfg.Rules.Ask...)
@@ -614,11 +662,18 @@ func (e *Engine) CompileReadPolicy() *paths.PathPolicy {
 			readSpecs = append(readSpecs, spec)
 		}
 	}
-	return paths.CompilePathPolicy(paths.PathPolicyConfig{
+	pol := paths.CompilePathPolicy(paths.PathPolicyConfig{
 		Root:             root,
 		AdditionalDirs:   addDirs,
 		ReadDenyPatterns: readSpecs,
 	})
+	e.mu.Lock()
+	if readPolicyFingerprint(e.Cfg.Root, e.Cfg.AdditionalDirs, e.Cfg.Rules.Deny, e.Cfg.Rules.Ask) == key {
+		e.readPolicyKey = key
+		e.readPolicy = pol
+	}
+	e.mu.Unlock()
+	return pol
 }
 
 // ReadPathAllowed applies read restrictions to each file selected by a search.
