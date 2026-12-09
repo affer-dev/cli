@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -395,10 +396,17 @@ func splitTableCells(trimmed string) ([]string, bool) {
 	codeTicks := 0
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if ch == '\\' && i+1 < len(s) && s[i+1] == '|' {
-			cur.WriteByte('|')
-			i++
-			continue
+		if ch == '\\' && i+1 < len(s) {
+			if s[i+1] == '\\' {
+				cur.WriteString(`\\`)
+				i++
+				continue
+			}
+			if s[i+1] == '|' {
+				cur.WriteByte('|')
+				i++
+				continue
+			}
 		}
 		if ch == '`' {
 			k := i
@@ -799,7 +807,7 @@ func parseInlineWithBold(s string, inBold bool) []inlineSpan {
 
 		// 4. Strikethrough ~~text~~
 		if strings.HasPrefix(s[i:], "~~") {
-			if end := strings.Index(s[i+2:], "~~"); end > 0 {
+			if end := findClosingMarker(s[i+2:], "~~"); end > 0 {
 				flushPlain()
 				out = append(out, inlineSpan{text: s[i+2 : i+2+end], kind: spanStrike})
 				i += 2 + end + 2
@@ -858,21 +866,29 @@ func parseInlineWithBold(s string, inBold bool) []inlineSpan {
 }
 
 func findClosingMarker(rest, marker string) int {
-	pos := 0
-	for {
-		idx := strings.Index(rest[pos:], marker)
-		if idx < 0 {
-			return -1
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '`' {
+			// Skip inline code spans while scanning for closing markers.
+			k := i
+			for k < len(rest) && rest[k] == '`' {
+				k++
+			}
+			ticks := k - i
+			if end := findClosingBackticks(rest, k, ticks); end >= 0 {
+				i = end + ticks - 1
+				continue
+			}
+			i = k - 1
+			continue
 		}
-		abs := pos + idx
-		if abs > 0 && rest[abs-1] != ' ' && rest[abs-1] != '\t' {
-			return abs
-		}
-		pos = abs + len(marker)
-		if pos >= len(rest) {
-			return -1
+		if strings.HasPrefix(rest[i:], marker) {
+			if i > 0 && rest[i-1] != ' ' && rest[i-1] != '\t' {
+				return i
+			}
+			i += len(marker) - 1
 		}
 	}
+	return -1
 }
 
 // findClosingBackticks finds the index of an exact run of ticks backticks in s
@@ -953,7 +969,7 @@ func isWordBoundaryBefore(s string, idx int) bool {
 	if idx <= 0 {
 		return true
 	}
-	r := rune(s[idx-1])
+	r, _ := utf8.DecodeLastRuneInString(s[:idx])
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
@@ -961,7 +977,7 @@ func isWordBoundaryAfter(s string, idx int) bool {
 	if idx >= len(s) {
 		return true
 	}
-	r := rune(s[idx])
+	r, _ := utf8.DecodeRuneInString(s[idx:])
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 

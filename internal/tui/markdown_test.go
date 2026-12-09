@@ -130,3 +130,78 @@ func TestNarrowTerminalTableStaysWithinWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownUTF8WordBoundaryEmphasis(t *testing.T) {
+	// Accented letter before '_' must not be treated as a word boundary.
+	spans := parseInlineWithBold("café_bar_baz", false)
+	for _, sp := range spans {
+		if sp.kind == spanItalic || sp.kind == spanBold || sp.kind == spanBoldItalic {
+			t.Fatalf("café_bar_baz falsely emphasized: %+v", spans)
+		}
+	}
+
+	// Multi-byte punctuation after closing '_' / '__' must be treated as a word boundary.
+	cases := []struct {
+		in       string
+		wantKind spanKind
+		wantText string
+	}{
+		{"_italic_—", spanItalic, "italic"},
+		{"_italic_”", spanItalic, "italic"},
+		{"__bold__、", spanBold, "bold"},
+	}
+	for _, tc := range cases {
+		got := parseInlineWithBold(tc.in, false)
+		found := false
+		for _, sp := range got {
+			if sp.kind == tc.wantKind && sp.text == tc.wantText {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("parseInline(%q) = %+v, missing span(%v, %q)", tc.in, got, tc.wantKind, tc.wantText)
+		}
+	}
+}
+
+func TestMarkdownClosingMarkersSkipInlineCodeSpans(t *testing.T) {
+	t.Run("bold with code containing **", func(t *testing.T) {
+		spans := parseInlineWithBold("**use `a**b` here**", false)
+		foundCode := false
+		for _, sp := range spans {
+			if sp.kind == spanBoldCode && sp.text == "a**b" {
+				foundCode = true
+			}
+		}
+		if !foundCode {
+			t.Fatalf("expected spanBoldCode 'a**b', got %+v", spans)
+		}
+	})
+
+	t.Run("bold-italic with code containing ***", func(t *testing.T) {
+		spans := parseInlineWithBold("***a `b***c` d***", false)
+		if len(spans) != 1 || spans[0].kind != spanBoldItalic || spans[0].text != "a `b***c` d" {
+			t.Fatalf("unexpected bold-italic spans: %+v", spans)
+		}
+	})
+
+	t.Run("strikethrough with code containing ~~", func(t *testing.T) {
+		spans := parseInlineWithBold("~~old `a~~b` new~~", false)
+		if len(spans) != 1 || spans[0].kind != spanStrike || spans[0].text != "old `a~~b` new" {
+			t.Fatalf("unexpected strikethrough spans: %+v", spans)
+		}
+	})
+}
+
+func TestSplitTableCellsEscapedBackslashBeforePipe(t *testing.T) {
+	cells, ok := splitTableCells(`| a \\| b |`)
+	if !ok || len(cells) != 2 || cells[0] != `a \\` || cells[1] != "b" {
+		t.Fatalf(`splitTableCells("| a \\\\| b |") = (%#v, %v), want (["a \\\\" "b"], true)`, cells, ok)
+	}
+
+	single, ok := splitTableCells(`| a \| b |`)
+	if !ok || len(single) != 1 || single[0] != "a | b" {
+		t.Fatalf(`splitTableCells("| a \\| b |") = (%#v, %v), want (["a | b"], true)`, single, ok)
+	}
+}
