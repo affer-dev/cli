@@ -392,7 +392,7 @@ func splitTableCells(trimmed string) ([]string, bool) {
 
 	var cells []string
 	var cur strings.Builder
-	inCode := false
+	codeTicks := 0
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		if ch == '\\' && i+1 < len(s) && s[i+1] == '|' {
@@ -401,11 +401,23 @@ func splitTableCells(trimmed string) ([]string, bool) {
 			continue
 		}
 		if ch == '`' {
-			inCode = !inCode
-			cur.WriteByte(ch)
+			k := i
+			for k < len(s) && s[k] == '`' {
+				k++
+			}
+			run := k - i
+			cur.WriteString(s[i:k])
+			if codeTicks == 0 {
+				if findClosingBackticks(s, k, run) >= 0 {
+					codeTicks = run
+				}
+			} else if run == codeTicks {
+				codeTicks = 0
+			}
+			i = k - 1
 			continue
 		}
-		if ch == '|' && !inCode {
+		if ch == '|' && codeTicks == 0 {
 			cells = append(cells, strings.TrimSpace(cur.String()))
 			cur.Reset()
 			continue
@@ -587,6 +599,9 @@ func fitTableColumns(natW []int, totalWidth int) []int {
 	if cols > 0 && avail < cols*minCol {
 		minCol = 2
 	}
+	if cols > 0 && avail < cols*2 {
+		minCol = 1
+	}
 	if avail < cols {
 		avail = cols
 	}
@@ -735,40 +750,46 @@ func parseInlineWithBold(s string, inBold bool) []inlineSpan {
 			continue
 		}
 
-		// 2. Inline code (`...` or ``...``)
+		// 2. Inline code (`...`, ``...``, ```...```, ...)
 		if s[i] == '`' {
-			ticks := 1
-			if i+1 < len(s) && s[i+1] == '`' {
-				ticks = 2
+			k := i
+			for k < len(s) && s[k] == '`' {
+				k++
 			}
-			delim := s[i : i+ticks]
-			if end := strings.Index(s[i+ticks:], delim); end >= 0 {
+			ticks := k - i
+			if end := findClosingBackticks(s, k, ticks); end >= 0 {
 				flushPlain()
-				k := spanCode
+				knd := spanCode
 				if inBold {
-					k = spanBoldCode
+					knd = spanBoldCode
 				}
-				code := s[i+ticks : i+ticks+end]
-				out = append(out, inlineSpan{text: code, kind: k})
-				i = i + ticks + end + ticks
+				code := s[k:end]
+				if ticks > 1 && len(code) >= 2 && code[0] == ' ' && code[len(code)-1] == ' ' && strings.Trim(code, " ") != "" {
+					code = code[1 : len(code)-1]
+				}
+				out = append(out, inlineSpan{text: code, kind: knd})
+				i = end + ticks
 				continue
 			}
+			plain.WriteString(s[i:k])
+			i = k
+			continue
 		}
 
-		// 3. Markdown links [label](url)
+		// 3. Markdown links [label](url) with balanced brackets and parentheses
 		if s[i] == '[' {
-			if closeBr := strings.IndexByte(s[i+1:], ']'); closeBr > 0 {
-				afterBr := i + 1 + closeBr + 1
+			if closeBr := findBalancedDelimiter(s, i, '[', ']'); closeBr > i+1 {
+				afterBr := closeBr + 1
 				if afterBr < len(s) && s[afterBr] == '(' {
-					if closePar := strings.IndexByte(s[afterBr+1:], ')'); closePar > 0 {
-						label := s[i+1 : i+1+closeBr]
-						url := s[afterBr+1 : afterBr+1+closePar]
+					if closePar := findBalancedDelimiter(s, afterBr, '(', ')'); closePar > afterBr+1 {
+						label := s[i+1 : closeBr]
+						url := s[afterBr+1 : closePar]
 						if !strings.ContainsAny(label, "\n") && !strings.ContainsAny(url, " \t\n") &&
 							(strings.Contains(url, "://") || strings.HasPrefix(url, "file:") || strings.HasPrefix(url, "/") || strings.HasPrefix(url, "./") || strings.HasPrefix(url, "#")) {
 							flushPlain()
 							out = append(out, inlineSpan{text: label, kind: spanLink})
 							out = append(out, inlineSpan{text: " (" + url + ")", kind: spanDim})
-							i = afterBr + 1 + closePar + 1
+							i = closePar + 1
 							continue
 						}
 					}
@@ -854,14 +875,66 @@ func findClosingMarker(rest, marker string) int {
 	}
 }
 
+// findClosingBackticks finds the index of an exact run of ticks backticks in s
+// starting at or after start (not preceded or followed by another backtick).
+func findClosingBackticks(s string, start, ticks int) int {
+	for j := start; j < len(s); {
+		if s[j] != '`' {
+			j++
+			continue
+		}
+		k := j
+		for k < len(s) && s[k] == '`' {
+			k++
+		}
+		if k-j == ticks {
+			return j
+		}
+		j = k
+	}
+	return -1
+}
+
+// findBalancedDelimiter scans from start (where s[start] == open) for the matching
+// close delimiter with balanced nesting, rejecting newlines and unbalanced spans.
+func findBalancedDelimiter(s string, start int, open, close byte) int {
+	depth := 0
+	for j := start; j < len(s); j++ {
+		ch := s[j]
+		if ch == '\\' && j+1 < len(s) {
+			j++
+			continue
+		}
+		if ch == '\n' {
+			return -1
+		}
+		if ch == open {
+			depth++
+		} else if ch == close {
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
+}
+
 func findClosingSingleMarker(rest string, marker byte) int {
 	for i := 0; i < len(rest); i++ {
 		if rest[i] == '`' {
 			// Skip inline code while scanning for closing * / _
-			if end := strings.IndexByte(rest[i+1:], '`'); end >= 0 {
-				i += 1 + end
+			k := i
+			for k < len(rest) && rest[k] == '`' {
+				k++
+			}
+			ticks := k - i
+			if end := findClosingBackticks(rest, k, ticks); end >= 0 {
+				i = end + ticks - 1
 				continue
 			}
+			i = k - 1
+			continue
 		}
 		if rest[i] == marker {
 			if i+1 < len(rest) && rest[i+1] == marker {
