@@ -19,6 +19,7 @@ func (c *CLI) cmdSessions(args []string) int {
 	offset := 0
 	var beforeTurn, name, turnID, msgText, mode, threadFilter string
 	var positional []string
+flagLoop:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		val := func(flag string) (string, bool) {
@@ -37,6 +38,14 @@ func (c *CLI) cmdSessions(args []string) int {
 			key = k
 		}
 		switch {
+		case a == "--":
+			rest := args[i+1:]
+			if sub == "" && len(rest) > 0 {
+				sub = rest[0]
+				rest = rest[1:]
+			}
+			positional = append(positional, rest...)
+			break flagLoop
 		case a == "--all":
 			all = true
 			includeArchived = true
@@ -314,12 +323,16 @@ func (c *CLI) cmdSessions(args []string) int {
 			fmt.Fprintln(c.err(), "affer sessions rename: usage: affer sessions rename <id|name> <title>")
 			return ExitUsage
 		}
+		title := strings.TrimSpace(strings.Join(positional[1:], " "))
+		if title == "" {
+			fmt.Fprintln(c.err(), "affer sessions rename: title cannot be empty")
+			return ExitUsage
+		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}
-		title := strings.Join(positional[1:], " ")
 		if err := st.SetTitle(sess.ID, title, time.Now().UnixMilli()); err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
@@ -412,6 +425,10 @@ func (c *CLI) cmdSessions(args []string) int {
 				fmt.Fprintf(c.err(), "affer: %v\n", err)
 				return ExitError
 			}
+			if asJSON {
+				_ = json.NewEncoder(c.out()).Encode(map[string]any{"sessionID": sess.ID, "cleared": n})
+				return ExitOK
+			}
 			fmt.Fprintf(c.out(), "cleared %d queued item(s)\n", n)
 			return ExitOK
 		}
@@ -488,7 +505,12 @@ func (c *CLI) cmdSessions(args []string) int {
 			fmt.Fprintln(c.err(), "affer sessions delete: refusing to delete without --force")
 			return ExitError
 		}
-		if err := st.DeleteSession(positional[0]); err != nil {
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if err := st.DeleteSession(sess.ID); err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}

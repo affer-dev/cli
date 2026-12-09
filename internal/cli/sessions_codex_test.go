@@ -160,3 +160,90 @@ func TestCodexCLISubcommandsLifecycle(t *testing.T) {
 		t.Fatalf("delete --force failed code=%d err=%s", code, errS)
 	}
 }
+
+func TestSessionsErgonomicsAndConsistency(t *testing.T) {
+	dataDir := t.TempDir()
+	db := filepath.Join(dataDir, "state.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	sid := "01999999-aaaa-7bbb-cccc-1234567890ab"
+	root := projectDir()
+	if _, err := st.CreateSession(&schema.Session{
+		ID:          sid,
+		Title:       "Initial Title",
+		ProjectDir:  root,
+		Model:       "gemini/gemini-2.5-flash",
+		TimeCreated: now,
+		TimeUpdated: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Blank rename title must return ExitUsage.
+	if code, _, errS := runCLIForTest(t, dataDir, "sessions", "rename", sid, "   "); code != ExitUsage {
+		t.Fatalf("blank rename code=%d want %d (err=%q)", code, ExitUsage, errS)
+	}
+
+	// Rename with -- end-of-flags terminator allows leading dash in title.
+	if code, _, errS := runCLIForTest(t, dataDir, "sessions", "rename", sid, "--", "-wip"); code != ExitOK {
+		t.Fatalf("rename -- -wip code=%d err=%q", code, errS)
+	}
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := st.GetSession(sid)
+	st.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Title != "-wip" {
+		t.Fatalf("renamed title = %q, want %q", sess.Title, "-wip")
+	}
+
+	// queue --clear --json emits valid JSON with sessionID and cleared count.
+	if code, _, errS := runCLIForTest(t, dataDir, "sessions", "queue", sid, "--message", "item one"); code != ExitOK {
+		t.Fatalf("queue enqueue 1 code=%d err=%q", code, errS)
+	}
+	if code, _, errS := runCLIForTest(t, dataDir, "sessions", "queue", sid, "--message", "item two"); code != ExitOK {
+		t.Fatalf("queue enqueue 2 code=%d err=%q", code, errS)
+	}
+	code, clearOut, errS := runCLIForTest(t, dataDir, "sessions", "queue", sid, "--clear", "--json")
+	if code != ExitOK {
+		t.Fatalf("queue --clear --json code=%d err=%q", code, errS)
+	}
+	var clearResp struct {
+		SessionID string `json:"sessionID"`
+		Cleared   int    `json:"cleared"`
+	}
+	if err := json.Unmarshal([]byte(clearOut), &clearResp); err != nil {
+		t.Fatalf("invalid JSON from queue --clear --json: %v (raw=%q)", err, clearOut)
+	}
+	if clearResp.SessionID != sid || clearResp.Cleared != 2 {
+		t.Fatalf("clearResp = %+v, want sessionID=%q cleared=2", clearResp, sid)
+	}
+
+	// delete with unknown prefix returns ExitError.
+	if code, _, _ := runCLIForTest(t, dataDir, "sessions", "delete", "does-not-exist-prefix", "--force"); code != ExitError {
+		t.Fatalf("delete unknown prefix code=%d want %d", code, ExitError)
+	}
+
+	// delete by ID prefix with --force resolves and removes the session.
+	prefix := sid[:12]
+	if code, _, errS := runCLIForTest(t, dataDir, "sessions", "delete", prefix, "--force"); code != ExitOK {
+		t.Fatalf("delete by prefix code=%d err=%q", code, errS)
+	}
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, getErr := st.GetSession(sid)
+	st.Close()
+	if getErr == nil {
+		t.Fatalf("expected session %q to be deleted", sid)
+	}
+}
