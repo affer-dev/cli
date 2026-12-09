@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/mcp"
@@ -67,6 +68,10 @@ func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig
 }
 
 func (c *CLI) mcpList(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintf(c.err(), "affer mcp list: unexpected argument %q\n", args[0])
+		return ExitUsage
+	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
@@ -109,51 +114,65 @@ func (c *CLI) mcpAdd(args []string) int {
 	commandStarted := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if commandStarted {
+			positional = append(positional, a)
+			continue
+		}
+		key := a
+		if k, _, ok := strings.Cut(a, "="); ok {
+			key = k
+		}
+		val := func(flag string) (string, bool) {
+			if _, after, ok := strings.Cut(a, "="); ok {
+				return after, true
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintf(c.err(), "affer mcp add: %s requires a value\n", flag)
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
 		switch {
-		case a == "--transport":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer mcp add: --transport requires a value")
-				return ExitUsage
-			}
-			i++
-			transport = args[i]
-		case a == "--url":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer mcp add: --url requires a value")
-				return ExitUsage
-			}
-			i++
-			url = args[i]
-		case a == "--env":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer mcp add: --env requires KEY=val")
-				return ExitUsage
-			}
-			i++
-			k, v, ok := strings.Cut(args[i], "=")
+		case key == "--transport":
+			v, ok := val("--transport")
 			if !ok {
-				fmt.Fprintf(c.err(), "affer mcp add: invalid --env %q (want KEY=val)\n", args[i])
 				return ExitUsage
 			}
-			env[k] = v
-		case a == "--header":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer mcp add: --header requires KEY=val")
-				return ExitUsage
-			}
-			i++
-			k, v, ok := strings.Cut(args[i], "=")
+			transport = v
+		case key == "--url":
+			v, ok := val("--url")
 			if !ok {
-				fmt.Fprintf(c.err(), "affer mcp add: invalid --header %q (want KEY=val)\n", args[i])
 				return ExitUsage
 			}
-			headers[k] = v
+			url = v
+		case key == "--env":
+			v, ok := val("--env")
+			if !ok {
+				return ExitUsage
+			}
+			k, ev, ok := strings.Cut(v, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				fmt.Fprintf(c.err(), "affer mcp add: invalid --env %q (want KEY=val)\n", v)
+				return ExitUsage
+			}
+			env[k] = ev
+		case key == "--header":
+			v, ok := val("--header")
+			if !ok {
+				return ExitUsage
+			}
+			k, hv, ok := strings.Cut(v, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				fmt.Fprintf(c.err(), "affer mcp add: invalid --header %q (want KEY=val)\n", v)
+				return ExitUsage
+			}
+			headers[k] = hv
 		case a == "--":
-			i++
-			positional = append(positional, args[i:]...)
+			positional = append(positional, args[i+1:]...)
 			i = len(args)
 		default:
-			if strings.HasPrefix(a, "-") && len(a) > 1 && !commandStarted {
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
 				fmt.Fprintf(c.err(), "affer mcp add: unknown flag %q (use -- before command flags)\n", a)
 				return ExitUsage
 			}
@@ -165,7 +184,15 @@ func (c *CLI) mcpAdd(args []string) int {
 			}
 		}
 	}
-	if name == "" || (len(positional) == 0 && url == "") {
+	if transport != "" && transport != "stdio" && transport != "http" && transport != "sse" {
+		fmt.Fprintf(c.err(), "affer mcp add: invalid --transport %q (want stdio|http|sse)\n", transport)
+		return ExitUsage
+	}
+	if (transport == "http" || transport == "sse") && strings.TrimSpace(url) == "" {
+		fmt.Fprintf(c.err(), "affer mcp add: --url is required for --transport %s\n", transport)
+		return ExitUsage
+	}
+	if name == "" || (len(positional) == 0 && strings.TrimSpace(url) == "") {
 		fmt.Fprintln(c.err(), "usage: affer mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
 		return ExitUsage
 	}
@@ -174,10 +201,6 @@ func (c *CLI) mcpAdd(args []string) int {
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
-	}
-	if transport != "" && transport != "stdio" && transport != "http" && transport != "sse" {
-		fmt.Fprintf(c.err(), "affer mcp add: invalid --transport %q (want stdio|http|sse)\n", transport)
-		return ExitUsage
 	}
 	entry := map[string]any{}
 	if transport != "" {
@@ -210,7 +233,7 @@ func (c *CLI) mcpAdd(args []string) int {
 }
 
 func (c *CLI) mcpGet(args []string) int {
-	if len(args) != 1 {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(c.err(), "usage: affer mcp get <name>")
 		return ExitUsage
 	}
@@ -234,7 +257,7 @@ func (c *CLI) mcpGet(args []string) int {
 }
 
 func (c *CLI) mcpRemove(args []string) int {
-	if len(args) == 0 {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(c.err(), "usage: affer mcp remove <name>")
 		return ExitUsage
 	}
@@ -316,7 +339,10 @@ func removeKeyInFile(path string, segs []string) error {
 			between = ""
 		}
 		out := src[:start] + between + src[cut:]
-		return os.WriteFile(path, []byte(out), fileModePreserve(path))
+		if _, err := schema.ParseJSONC(out); err != nil {
+			return fmt.Errorf("%s: edited JSONC invalid: %w", path, err)
+		}
+		return writeFileAtomicPreserve(path, []byte(out), fileModePreserve(path))
 	}
 	// Check if there is a trailing comma before `start` (when removing last entry).
 	trimStart := strings.TrimRight(src[:start], " \t\r\n")
@@ -324,7 +350,49 @@ func removeKeyInFile(path string, segs []string) error {
 		start = len(trimStart) - 1
 	}
 	out := src[:start] + src[end:]
-	return os.WriteFile(path, []byte(out), fileModePreserve(path))
+	if _, err := schema.ParseJSONC(out); err != nil {
+		return fmt.Errorf("%s: edited JSONC invalid: %w", path, err)
+	}
+	return writeFileAtomicPreserve(path, []byte(out), fileModePreserve(path))
+}
+
+func writeFileAtomicPreserve(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".affer-mcp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	_ = f.Chmod(mode)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(path)
+			if err2 := os.Rename(tmpPath, path); err2 == nil {
+				cleanup = false
+				return nil
+			}
+		}
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func fileModePreserve(path string) os.FileMode {
@@ -349,14 +417,17 @@ func offsetAtLineCol(src string, line, col int) (int, bool) {
 		off += nl + 1
 		curLine++
 	}
-	// col counts runes
-	runes := []rune(src[off:])
-	if col-1 >= len(runes) {
-		return 0, false
-	}
+	// col counts 1-based runes
 	byteOff := 0
 	for i := 0; i < col-1; i++ {
-		byteOff += len(string(runes[i]))
+		if off+byteOff >= len(src) {
+			return 0, false
+		}
+		_, size := utf8.DecodeRuneInString(src[off+byteOff:])
+		byteOff += size
+	}
+	if off+byteOff >= len(src) {
+		return 0, false
 	}
 	return off + byteOff, true
 }
@@ -589,5 +660,3 @@ func mapToAnyMap(m map[string]string) map[string]any {
 	}
 	return out
 }
-
-var _ = bufio.NewScanner

@@ -227,3 +227,80 @@ func TestMCPRemovePositionsAndComments(t *testing.T) {
 	}
 	runRemove("first", []string{"middle", "last"})
 }
+
+func TestMCPFlagValidationAndOffsetAtLineCol(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "affer.json")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	t.Setenv("NO_COLOR", "1")
+
+	runMCP := func(args ...string) (int, string, string) {
+		var outBuf, errBuf strings.Builder
+		full := append([]string{"--config", cfgPath, "mcp"}, args...)
+		c := New(IO{Stdout: &outBuf, Stderr: &errBuf, Stdin: strings.NewReader("")}, full)
+		return c.Run(), outBuf.String(), errBuf.String()
+	}
+
+	// --flag=value syntax succeeds for transport, url, header, env.
+	if code, _, errS := runMCP("add", "srv", "--transport=http", "--url=https://example.com", "--header=Authorization=Bearer tok", "--env=A=1"); code != ExitOK {
+		t.Fatalf("mcp add --flag=value failed code=%d err=%q", code, errS)
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, want := range []string{`"transport": "http"`, `"url": "https://example.com"`, `"Authorization": "Bearer tok"`, `"A": "1"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("cfg missing %q:\n%s", want, text)
+		}
+	}
+
+	// --transport=http without --url must fail with ExitUsage.
+	if code, _, _ := runMCP("add", "badhttp", "--transport=http", "somecmd"); code != ExitUsage {
+		t.Fatalf("mcp add --transport=http without --url code=%d want %d", code, ExitUsage)
+	}
+
+	// --env==val (empty key) and --header==val must fail with ExitUsage.
+	if code, _, _ := runMCP("add", "badenv", "--env==val", "echo"); code != ExitUsage {
+		t.Fatalf("mcp add --env==val code=%d want %d", code, ExitUsage)
+	}
+	if code, _, _ := runMCP("add", "badhdr", "--header==val", "--url=https://example.com"); code != ExitUsage {
+		t.Fatalf("mcp add --header==val code=%d want %d", code, ExitUsage)
+	}
+
+	// list/remove/get reject unknown flags and wrong arg counts.
+	if code, _, _ := runMCP("list", "--bogus"); code != ExitUsage {
+		t.Fatalf("mcp list --bogus code=%d want %d", code, ExitUsage)
+	}
+	if code, _, _ := runMCP("remove", "--bogus"); code != ExitUsage {
+		t.Fatalf("mcp remove --bogus code=%d want %d", code, ExitUsage)
+	}
+	if code, _, _ := runMCP("remove", "srv", "extra"); code != ExitUsage {
+		t.Fatalf("mcp remove extra arg code=%d want %d", code, ExitUsage)
+	}
+	if code, _, _ := runMCP("get", "--bogus"); code != ExitUsage {
+		t.Fatalf("mcp get --bogus code=%d want %d", code, ExitUsage)
+	}
+
+	// offsetAtLineCol handles multi-byte UTF-8 lines accurately.
+	utf8Src := "{\n  // 日本語 🚀 comment\n  \"café\": \"val\"\n}\n"
+	// Line 2: ' ' (1), ' ' (2), '/' (3), '/' (4), ' ' (5), '日' (6), '本' (7), '語' (8), ' ' (9), '🚀' (10)
+	off, ok := offsetAtLineCol(utf8Src, 2, 10)
+	if !ok || !strings.HasPrefix(utf8Src[off:], "🚀") {
+		t.Fatalf("offsetAtLineCol(line 2, col 10) = (%d, %v), rest=%q", off, ok, utf8Src[off:])
+	}
+	// Line 3: ' ' (1), ' ' (2), '"' (3), 'c' (4), 'a' (5), 'f' (6), 'é' (7), '"' (8)
+	off3, ok := offsetAtLineCol(utf8Src, 3, 8)
+	if !ok || utf8Src[off3] != '"' {
+		t.Fatalf("offsetAtLineCol(line 3, col 8) = (%d, %v), byte=%q", off3, ok, utf8Src[off3])
+	}
+	if _, ok := offsetAtLineCol(utf8Src, 3, 100); ok {
+		t.Fatalf("expected out-of-bounds col to return ok=false")
+	}
+}
