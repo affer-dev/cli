@@ -126,9 +126,16 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 // crashing server wrote just before exiting is included.
 func (t *tailBuffer) String(wait bool) string {
 	if wait && t.done != nil {
+		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-t.done:
-		case <-time.After(250 * time.Millisecond):
+		case <-timer.C:
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 	}
 	t.mu.Lock()
@@ -210,9 +217,13 @@ type serverRestartState struct {
 	recentRestarts []time.Time
 }
 
+var connectServer = Connect
+
 // Client manages all MCP servers.
 type Client struct {
 	mu          sync.Mutex
+	closed      bool
+	closeGen    uint64
 	conns       map[string]*Conn
 	cfgs        map[string]ServerConfig
 	restarts    map[string]*serverRestartState
@@ -241,7 +252,12 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 		}
 	}
 	c.mu.Lock()
+	c.closed = false
+	gen := c.closeGen
 	c.initBudget = initBudget
+	if c.conns == nil {
+		c.conns = map[string]*Conn{}
+	}
 	if c.cfgs == nil {
 		c.cfgs = map[string]ServerConfig{}
 	}
@@ -269,18 +285,27 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(ctx, initBudget)
 			defer cancel()
-			conn, err := Connect(cctx, cfg)
-			mu.Lock()
+			conn, err := connectServer(cctx, cfg)
 			if err != nil {
+				mu.Lock()
 				errs[cfg.Name] = err
-			} else {
-				c.mu.Lock()
-				c.conns[cfg.Name] = conn
-				c.cachedIndex = nil
-				c.indexGen++
-				c.mu.Unlock()
+				mu.Unlock()
+				return
 			}
-			mu.Unlock()
+			c.mu.Lock()
+			if c.closed || c.closeGen != gen {
+				c.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			prev := c.conns[cfg.Name]
+			c.conns[cfg.Name] = conn
+			c.cachedIndex = nil
+			c.indexGen++
+			c.mu.Unlock()
+			if prev != nil && prev != conn {
+				_ = prev.Close()
+			}
 		}(cfg)
 	}
 	wg.Wait()
@@ -293,6 +318,8 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 // Close closes all server connections managed by Client.
 func (c *Client) Close() map[string]error {
 	c.mu.Lock()
+	c.closed = true
+	c.closeGen++
 	conns := make(map[string]*Conn, len(c.conns))
 	for k, v := range c.conns {
 		conns[k] = v
@@ -408,8 +435,13 @@ func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *C
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
-	// Double-check if another goroutine already replaced deadConn with a live one.
+	// Double-check if client was closed or another goroutine already replaced deadConn.
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("mcp: client closed")
+	}
+	gen := c.closeGen
 	if cur := c.conns[server]; cur != nil && cur != deadConn && cur.Alive() {
 		c.mu.Unlock()
 		return cur, nil
@@ -448,7 +480,7 @@ func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *C
 
 	cctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	fresh, err := Connect(cctx, cfg)
+	fresh, err := connectServer(cctx, cfg)
 	if err != nil {
 		c.mu.Lock()
 		if c.conns[server] == deadConn {
@@ -461,10 +493,19 @@ func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *C
 	}
 
 	c.mu.Lock()
+	if c.closed || c.closeGen != gen {
+		c.mu.Unlock()
+		_ = fresh.Close()
+		return nil, fmt.Errorf("mcp: client closed")
+	}
+	prev := c.conns[server]
 	c.conns[server] = fresh
 	c.cachedIndex = nil
 	c.indexGen++
 	c.mu.Unlock()
+	if prev != nil && prev != deadConn && prev != fresh {
+		_ = prev.Close()
+	}
 	return fresh, nil
 }
 
@@ -723,18 +764,37 @@ func (c *Conn) readLoop() {
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" {
 			var msg struct {
-				ID     *int64          `json:"id"`
+				ID     json.RawMessage `json:"id"`
 				Method string          `json:"method"`
 				Result json.RawMessage `json:"result"`
 				Error  *RPCError       `json:"error"`
 			}
-			if json.Unmarshal([]byte(trimmed), &msg) == nil && msg.Method == "" && msg.ID != nil {
-				c.pendMu.Lock()
-				ch, ok := c.pending[*msg.ID]
-				delete(c.pending, *msg.ID)
-				c.pendMu.Unlock()
-				if ok {
-					ch <- rpcResult{result: msg.Result, err: msg.Error}
+			if json.Unmarshal([]byte(trimmed), &msg) == nil {
+				rawID := strings.TrimSpace(string(msg.ID))
+				hasID := len(rawID) > 0 && rawID != "null"
+				if msg.Method == "ping" && hasID {
+					reply, rerr := json.Marshal(struct {
+						JSONRPC string          `json:"jsonrpc"`
+						ID      json.RawMessage `json:"id"`
+						Result  map[string]any  `json:"result"`
+					}{
+						JSONRPC: "2.0",
+						ID:      json.RawMessage(rawID),
+						Result:  map[string]any{},
+					})
+					if rerr == nil {
+						c.sendPingReplyAsync(reply)
+					}
+				} else if msg.Method == "" && hasID {
+					if id, perr := strconv.ParseInt(rawID, 10, 64); perr == nil {
+						c.pendMu.Lock()
+						ch, ok := c.pending[id]
+						delete(c.pending, id)
+						c.pendMu.Unlock()
+						if ok {
+							ch <- rpcResult{result: msg.Result, err: msg.Error}
+						}
+					}
 				}
 			}
 		}
@@ -747,6 +807,25 @@ func (c *Conn) readLoop() {
 			return
 		}
 	}
+}
+
+func (c *Conn) sendPingReplyAsync(reply []byte) {
+	go func() {
+		if c.closedCh != nil {
+			select {
+			case <-c.closedCh:
+				return
+			default:
+			}
+		}
+		c.pendMu.Lock()
+		closed := c.closed
+		c.pendMu.Unlock()
+		if closed {
+			return
+		}
+		_ = c.write(context.Background(), 0, reply, false)
+	}()
 }
 
 // Bound a single stdio frame before JSON decoding, including base64 payloads.
@@ -858,7 +937,13 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := c.stdin.Write(append(body, '\n'))
+		if c.stdin == nil {
+			return fmt.Errorf("connection closed")
+		}
+		if _, err := c.stdin.Write(body); err != nil {
+			return err
+		}
+		_, err := c.stdin.Write([]byte("\n"))
 		return err
 	}
 	return c.httpWrite(ctx, reqID, body, expectReply)
@@ -993,20 +1078,30 @@ func (c *Conn) Close() error {
 	if c.closedCh != nil {
 		close(c.closedCh)
 	}
+	c.writeMu.Lock()
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+		c.stdin = nil
+	}
+	c.writeMu.Unlock()
 	var err error
 	if c.cmd != nil {
-		if c.stdin != nil {
-			_ = c.stdin.Close()
-		}
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- c.cmd.Wait() }()
+		timer := time.NewTimer(150 * time.Millisecond)
 		select {
 		case err = <-waitDone:
-		case <-time.After(150 * time.Millisecond):
+		case <-timer.C:
 			if c.cmd.Process != nil {
 				procenv.KillTree(c.cmd)
 			}
 			err = <-waitDone
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 	}
 	return err

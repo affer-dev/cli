@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -515,4 +516,196 @@ func TestHTTPTransportPromptsDiscoveryAndGet(t *testing.T) {
 	if err != nil || txt != "Summarize: auth" {
 		t.Fatalf("GetPrompt got %q err=%v", txt, err)
 	}
+}
+
+func newMockMCPConn(name string) *Conn {
+	return &Conn{
+		cfg:      ServerConfig{Name: name, Transport: "stdio"},
+		pending:  map[int64]chan rpcResult{},
+		closedCh: make(chan struct{}),
+	}
+}
+
+func TestClientCloseRacingWithConnectAllAndReconnect(t *testing.T) {
+	origConnect := connectServer
+	t.Cleanup(func() { connectServer = origConnect })
+
+	// Part 1: Close() racing with in-flight ConnectAll.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var created []*Conn
+	var mu sync.Mutex
+	connectServer = func(ctx context.Context, cfg ServerConfig) (*Conn, error) {
+		c := newMockMCPConn(cfg.Name)
+		mu.Lock()
+		created = append(created, c)
+		mu.Unlock()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return c, nil
+	}
+
+	cli := NewClient()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		cli.ConnectAll(context.Background(), []ServerConfig{{Name: "srv1", Command: "fake"}}, 5*time.Second)
+	}()
+	<-started
+	cli.Close()
+	close(release)
+	wg.Wait()
+
+	if cli.Conn("srv1") != nil {
+		t.Fatal("Client still holds srv1 after Close raced ConnectAll")
+	}
+	mu.Lock()
+	if len(created) != 1 || created[0].Alive() {
+		t.Fatalf("in-flight ConnectAll conn leaked (len=%d, alive=%v)", len(created), len(created) > 0 && created[0].Alive())
+	}
+	mu.Unlock()
+
+	// Part 2: reconnectServer after Close must fail without respawning.
+	if _, err := cli.reconnectServer(context.Background(), "srv1", nil); err == nil {
+		t.Fatal("reconnectServer after Close succeeded, want error")
+	}
+
+	// Part 3: Close() racing with in-flight reconnectServer.
+	started2 := make(chan struct{}, 1)
+	release2 := make(chan struct{})
+	var reconnected *Conn
+	connectServer = func(ctx context.Context, cfg ServerConfig) (*Conn, error) {
+		c := newMockMCPConn(cfg.Name)
+		mu.Lock()
+		reconnected = c
+		mu.Unlock()
+		select {
+		case started2 <- struct{}{}:
+		default:
+		}
+		<-release2
+		return c, nil
+	}
+	cli2 := NewClient()
+	dead := newMockMCPConn("srv2")
+	_ = dead.Close()
+	cli2.mu.Lock()
+	cli2.cfgs["srv2"] = ServerConfig{Name: "srv2", Command: "fake"}
+	cli2.conns["srv2"] = dead
+	cli2.mu.Unlock()
+
+	var reconErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, reconErr = cli2.reconnectServer(context.Background(), "srv2", dead)
+	}()
+	<-started2
+	cli2.Close()
+	close(release2)
+	wg.Wait()
+
+	if reconErr == nil {
+		t.Fatal("reconnectServer racing with Close succeeded, want error")
+	}
+	if cli2.Conn("srv2") != nil {
+		t.Fatal("Client still holds srv2 after Close raced reconnectServer")
+	}
+	mu.Lock()
+	if reconnected == nil || reconnected.Alive() {
+		t.Fatal("in-flight reconnectServer conn was not closed after racing with Client.Close")
+	}
+	mu.Unlock()
+}
+
+func TestConnCloseRacingWithConcurrentWritesAndCanceledRPC(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, pr) }()
+	defer pr.Close()
+
+	c := &Conn{
+		cfg:      ServerConfig{Name: "race", Transport: "stdio"},
+		stdin:    pw,
+		pending:  map[int64]chan rpcResult{},
+		closedCh: make(chan struct{}),
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			payload := []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`)
+			for j := 0; j < 20; j++ {
+				_ = c.write(context.Background(), 0, payload, false)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _ = c.rpc(ctx, "tools/call", map[string]any{"name": "x"})
+	}()
+
+	time.Sleep(2 * time.Millisecond)
+	_ = c.Close()
+	wg.Wait()
+}
+
+func TestStdioReadLoopHandlesServerPingWithStringID(t *testing.T) {
+	// Pipe for server -> client stdout, and client -> server stdin.
+	stdoutR, stdoutW := io.Pipe()
+	stdinR, stdinW := io.Pipe()
+	defer stdoutR.Close()
+	defer stdinR.Close()
+
+	pendCh := make(chan rpcResult, 1)
+	c := &Conn{
+		cfg:      ServerConfig{Name: "ping-srv", Transport: "stdio"},
+		stdin:    stdinW,
+		stdout:   bufio.NewReader(stdoutR),
+		pending:  map[int64]chan rpcResult{5: pendCh},
+		closedCh: make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.readLoop()
+	}()
+
+	// Send server-to-client ping with string ID, followed by response to client RPC 5.
+	_, _ = io.WriteString(stdoutW, `{"jsonrpc":"2.0","id":"ping-1","method":"ping"}`+"\n")
+	_, _ = io.WriteString(stdoutW, `{"jsonrpc":"2.0","id":5,"result":{"ok":true}}`+"\n")
+	_ = stdoutW.Close()
+
+	// Verify ping reply arrives on stdinW without blocking RPC 5.
+	replyLine, err := bufio.NewReader(stdinR).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read ping reply: %v", err)
+	}
+	var got struct {
+		JSONRPC string         `json:"jsonrpc"`
+		ID      string         `json:"id"`
+		Result  map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(replyLine)), &got); err != nil {
+		t.Fatalf("unmarshal ping reply %q: %v", replyLine, err)
+	}
+	if got.JSONRPC != "2.0" || got.ID != "ping-1" || got.Result == nil {
+		t.Fatalf("unexpected ping reply: %s", replyLine)
+	}
+
+	res := <-pendCh
+	if string(res.result) != `{"ok":true}` {
+		t.Fatalf("pending RPC 5 result = %s, want {\"ok\":true}", res.result)
+	}
+
+	<-done
+	_ = c.Close()
 }
