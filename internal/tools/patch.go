@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -24,6 +25,8 @@ type PatchOp struct {
 type PatchChunk struct {
 	Old    string
 	New    string
+	HasOld bool
+	HasNew bool
 	Anchor string
 	AtEnd  bool
 }
@@ -52,6 +55,8 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			cur.Chunks = append(cur.Chunks, PatchChunk{
 				Old:    strings.Join(oldLines, "\n"),
 				New:    strings.Join(newLines, "\n"),
+				HasOld: len(oldLines) > 0,
+				HasNew: len(newLines) > 0,
 				Anchor: anchor,
 				AtEnd:  atEnd,
 			})
@@ -105,6 +110,9 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			}
 			if cur.Kind != "update" {
 				return nil, fmt.Errorf("move-to is only valid after *** Update File: header, got %s", cur.Kind)
+			}
+			if cur.MoveTo != "" {
+				return nil, fmt.Errorf("duplicate *** Move to: header for %s", cur.Path)
 			}
 			p := strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to:"))
 			if p == "" {
@@ -220,6 +228,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	for _, path := range PatchPaths(ops) {
 		abs := absPath(ctx, path)
 		key := canonFor(abs)
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
 		if seenPaths[key] {
 			return "", fmt.Errorf("patch touches %s more than once; combine its changes in one file operation", path)
 		}
@@ -233,7 +244,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		}
 		switch op.Kind {
 		case "add":
-			if _, err := os.Stat(abs); err == nil {
+			if _, err := os.Lstat(abs); err == nil {
 				return "", fmt.Errorf("add file: %s already exists", op.Path)
 			}
 			content := op.Content
@@ -275,7 +286,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			if err := ctx.CheckWorkspace(dst); err != nil {
 				return "", err
 			}
-			if _, err := os.Stat(dst); err == nil {
+			if _, err := os.Lstat(dst); err == nil {
 				return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 			}
 			plan = append(plan, pending{path: dst, content: string(data), write: true, moveSrc: abs})
@@ -301,13 +312,15 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				if err := ctx.CheckWorkspace(dst); err != nil {
 					return "", err
 				}
-				if _, err := os.Stat(dst); err == nil {
+				if _, err := os.Lstat(dst); err == nil {
 					return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 				}
 				moveSrc = abs
 			}
 			updated := orig
 			for hunkIdx, ch := range op.Chunks {
+				hasOld := ch.HasOld || ch.Old != ""
+				hasNew := ch.HasNew || ch.New != ""
 				oldNeedle := ch.Old
 				searchStart := 0
 				if ch.Anchor != "" {
@@ -325,15 +338,25 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 						searchStart++
 					}
 				}
-				if oldNeedle == "" && ch.AtEnd {
-					searchStart = len(updated)
-				}
-				matches := findPatchMatches(updated[searchStart:], oldNeedle, ch.AtEnd)
-				if len(matches) == 0 {
-					// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
-					matches = findFuzzedPatchMatches(updated[searchStart:], ch.Old, ch.AtEnd)
+				var matches []textMatch
+				if !hasOld {
+					if ch.AtEnd {
+						searchStart = len(updated)
+					}
+					matches = []textMatch{{start: 0, end: 0}}
+				} else if oldNeedle == "" {
+					matches = findBlankLineMatches(updated[searchStart:], ch.AtEnd)
 					if len(matches) == 0 {
 						return "", fmt.Errorf("%s", diagnosePatchMismatch(updated, searchStart, ch.Old, hunkIdx+1, op.Path))
+					}
+				} else {
+					matches = findPatchMatches(updated[searchStart:], oldNeedle, ch.AtEnd)
+					if len(matches) == 0 {
+						// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
+						matches = findFuzzedPatchMatches(updated[searchStart:], ch.Old, ch.AtEnd)
+						if len(matches) == 0 {
+							return "", fmt.Errorf("%s", diagnosePatchMismatch(updated, searchStart, ch.Old, hunkIdx+1, op.Path))
+						}
 					}
 				}
 				if len(matches) > 1 {
@@ -348,7 +371,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				}
 				start, end := matches[0].start+searchStart, matches[0].end+searchStart
 				repl := replacementEndings(updated, start, end, ch.New)
-				if ch.New == "" && oldNeedle != "" {
+				if hasOld && !hasNew {
 					// A deletion removes whole lines, including the final EOL
 					// of the removed block, instead of leaving a blank line.
 					if strings.HasPrefix(updated[end:], "\r\n") {
@@ -356,7 +379,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					} else if strings.HasPrefix(updated[end:], "\n") {
 						end++
 					}
-				} else if oldNeedle == "" && ch.New != "" {
+				} else if !hasOld && hasNew {
 					eol := replacementEndings(updated, start, start, "\n")
 					if start > 0 && updated[start-1] != '\n' {
 						repl = eol + repl
@@ -503,6 +526,34 @@ func findPatchMatches(doc, needle string, atEnd ...bool) []textMatch {
 		if lineStart && lineEnd && patchAtEnd(tail, atEnd) {
 			matches = append(matches, m)
 		}
+	}
+	return matches
+}
+
+func findBlankLineMatches(doc string, atEnd bool) []textMatch {
+	if len(doc) == 0 {
+		return nil
+	}
+	var matches []textMatch
+	pos := 0
+	for pos < len(doc) {
+		idx := strings.IndexByte(doc[pos:], '\n')
+		var rawEnd, nextPos int
+		if idx < 0 {
+			rawEnd = len(doc)
+			nextPos = len(doc)
+		} else {
+			rawEnd = pos + idx
+			nextPos = rawEnd + 1
+		}
+		contentEnd := rawEnd
+		if contentEnd > pos && doc[contentEnd-1] == '\r' {
+			contentEnd--
+		}
+		if contentEnd == pos && patchAtEnd(doc[contentEnd:], []bool{atEnd}) {
+			matches = append(matches, textMatch{start: pos, end: pos})
+		}
+		pos = nextPos
 	}
 	return matches
 }
