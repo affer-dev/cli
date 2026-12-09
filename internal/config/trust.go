@@ -53,9 +53,12 @@ func ProjectConfigHash(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+const maxTrustFileBytes = 2 << 20 // 2 MiB
+
+// readTrustLedger reads the trust ledger from disk. Callers must hold trustLedgerMu.
 func readTrustLedger() (trustLedger, error) {
 	var l trustLedger
-	data, err := os.ReadFile(TrustLedgerPath())
+	data, err := readBoundedRegularFile(TrustLedgerPath(), maxTrustFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return trustLedger{Projects: map[string]string{}}, nil
@@ -89,7 +92,9 @@ func writeTrustLedger(l trustLedger) error {
 // was explicitly approved for its directory. Any ledger read error fails
 // closed (untrusted).
 func IsProjectConfigTrusted(projectConfig string, data []byte) bool {
+	trustLedgerMu.Lock()
 	l, err := readTrustLedger()
+	trustLedgerMu.Unlock()
 	if err != nil {
 		return false
 	}
@@ -100,7 +105,7 @@ func IsProjectConfigTrusted(projectConfig string, data []byte) bool {
 // TrustProjectConfig records the current affer.json of the project as
 // trusted. Re-running after the file changes approves the new content.
 func TrustProjectConfig(projectConfig string) error {
-	data, err := os.ReadFile(projectConfig)
+	data, err := readBoundedRegularFile(projectConfig, maxTrustFileBytes)
 	if err != nil {
 		return err
 	}
@@ -125,7 +130,7 @@ func trustConfigBytes(projectConfig string, data []byte) error {
 // invalidates an earlier folder approval.
 func IsProjectDirTrusted(dir string) bool {
 	if cfg := paths.FindProjectConfig(dir); cfg != "" {
-		data, err := os.ReadFile(cfg)
+		data, err := readBoundedRegularFile(cfg, maxTrustFileBytes)
 		if err != nil {
 			return false
 		}
