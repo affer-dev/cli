@@ -537,3 +537,108 @@ func TestRSIRemovedCompatibilityContract(t *testing.T) {
 		}
 	}
 }
+
+func TestCoerceScalarStrictParsing(t *testing.T) {
+	strCases := []string{"1.2.3", "2026-12-09", "1_000", "NaN", "Inf", "-Inf", "-", "0x10"}
+	for _, raw := range strCases {
+		got := coerceScalar(raw)
+		s, ok := got.(string)
+		if !ok || s != raw {
+			t.Errorf("coerceScalar(%q) = %#v (%T), want string %q", raw, got, got, raw)
+		}
+	}
+
+	numCases := map[string]float64{
+		"42":   42,
+		"-3.5": -3.5,
+		"1e5":  1e5,
+	}
+	for raw, want := range numCases {
+		got := coerceScalar(raw)
+		f, ok := got.(float64)
+		if !ok || f != want {
+			t.Errorf("coerceScalar(%q) = %#v (%T), want float64(%v)", raw, got, got, want)
+		}
+	}
+
+	if got := coerceScalar("true"); got != true {
+		t.Errorf("coerceScalar(true) = %#v", got)
+	}
+	if got := coerceScalar("false"); got != false {
+		t.Errorf("coerceScalar(false) = %#v", got)
+	}
+	if got := coerceScalar("null"); got != nil {
+		t.Errorf("coerceScalar(null) = %#v", got)
+	}
+	arr, ok := coerceScalar("[1,2]").([]any)
+	if !ok || len(arr) != 2 {
+		t.Errorf("coerceScalar([1,2]) = %#v", coerceScalar("[1,2]"))
+	}
+}
+
+func TestConfigSetValidationRollbackAndEndOfFlags(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	t.Setenv("NO_COLOR", "1")
+
+	// 1. Existing valid config must be restored byte-for-byte on validation failure.
+	existingPath := filepath.Join(tmp, "existing.json")
+	origBytes := []byte("{\n  // keep comment\n  \"autoCompact\": true\n}\n")
+	if err := os.WriteFile(existingPath, origBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--config", existingPath, "config", "set", "autoCompact", "notabool",
+	})
+	if code := c.Run(); code != ExitError {
+		t.Fatalf("expected ExitError on invalid config set, got %d (out=%q err=%q)", code, out.String(), errOut.String())
+	}
+	afterBytes, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatalf("read existingPath after rollback: %v", err)
+	}
+	if string(afterBytes) != string(origBytes) {
+		t.Fatalf("config file not rolled back:\ngot:  %q\nwant: %q", string(afterBytes), string(origBytes))
+	}
+
+	// 2. Newly created config file must be removed on validation failure.
+	globalPath := paths.GlobalConfigPath()
+	out.Reset()
+	errOut.Reset()
+	c2 := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"config", "set", "autoCompact", "notabool", "--global",
+	})
+	if code := c2.Run(); code != ExitError {
+		t.Fatalf("expected ExitError on invalid new config set, got %d", code)
+	}
+	if !strings.Contains(errOut.String(), "no longer valid") {
+		t.Fatalf("expected validation error, got %q", errOut.String())
+	}
+	if _, err := os.Stat(globalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created invalid config %s to be removed, stat err=%v", globalPath, err)
+	}
+
+	// 3. -- end-of-flags terminator allows setting dash-prefixed value.
+	dashPath := filepath.Join(tmp, "dash.json")
+	if err := os.WriteFile(dashPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	c3 := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--config", dashPath, "config", "set", "data.directory", "--", "-bar",
+	})
+	if code := c3.Run(); code != ExitOK {
+		t.Fatalf("config set with -- failed code=%d err=%q", code, errOut.String())
+	}
+	dashBytes, err := os.ReadFile(dashPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dashBytes), `"-bar"`) {
+		t.Fatalf("expected -bar in %s, got %q", dashPath, string(dashBytes))
+	}
+}

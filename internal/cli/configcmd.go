@@ -2,7 +2,11 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/config"
@@ -21,8 +25,13 @@ func (c *CLI) cmdConfig(args []string) int {
 	}
 	global := false
 	var positional []string
-	for _, a := range rest {
+flagLoop:
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
 		switch {
+		case a == "--":
+			positional = append(positional, rest[i+1:]...)
+			break flagLoop
 		case a == "--global":
 			global = true
 		case strings.HasPrefix(a, "-") && len(a) > 1:
@@ -129,10 +138,29 @@ func (c *CLI) resolveWritableConfigPath(global bool) string {
 }
 
 func (c *CLI) writeConfigKey(path, dotPath string, value any) error {
+	var origData []byte
+	var origMode os.FileMode
+	existed := false
+	if info, err := os.Stat(path); err == nil {
+		existed = true
+		origMode = info.Mode().Perm()
+		origData, err = os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read existing config %s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat config %s: %w", path, err)
+	}
+
 	if err := config.WriteKey(path, dotPath, value); err != nil {
 		return err
 	}
 	if _, err := config.Load(config.Options{ExtraPath: path}); err != nil {
+		if existed {
+			_ = os.WriteFile(path, origData, origMode)
+		} else {
+			_ = os.Remove(path)
+		}
 		return fmt.Errorf("config file no longer valid: %w", err)
 	}
 	return nil
@@ -158,18 +186,10 @@ func coerceScalar(raw string) any {
 		}
 		return raw
 	}
-	var num float64
-	if _, err := fmt.Sscanf(raw, "%g", &num); err == nil && isNumeric(raw) {
-		return num
-	}
-	return raw
-}
-
-func isNumeric(s string) bool {
-	for _, r := range s {
-		if (r < '0' || r > '9') && r != '.' && r != '-' && r != '+' && r != 'e' && r != 'E' {
-			return false
+	if !strings.ContainsAny(raw, "_xXiInN") {
+		if num, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(num) && !math.IsInf(num, 0) {
+			return num
 		}
 	}
-	return strings.TrimSpace(s) != ""
+	return raw
 }
