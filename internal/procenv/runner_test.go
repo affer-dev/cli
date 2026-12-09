@@ -153,3 +153,41 @@ func TestRunnerReusesProbedSandbox(t *testing.T) {
 	}
 	_ = shared
 }
+
+func TestRunnerCommandFlagForShell(t *testing.T) {
+	r := &Runner{}
+	cases := []struct {
+		name      string
+		shellPath string
+		wantFlag  string
+	}{
+		{name: "windows cmd.exe full path", shellPath: `C:\Windows\System32\cmd.exe`, wantFlag: "/c"},
+		{name: "cmd uppercase", shellPath: `CMD.EXE`, wantFlag: "/c"},
+		{name: "cmd bare", shellPath: `cmd`, wantFlag: "/c"},
+		{name: "bash", shellPath: `/bin/bash`, wantFlag: "-c"},
+		{name: "sh", shellPath: `/bin/sh`, wantFlag: "-c"},
+		{name: "pwsh", shellPath: `C:\Program Files\PowerShell\7\pwsh.exe`, wantFlag: "-c"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prep, err := r.Prepare(context.Background(), Spec{
+				ShellPath: tc.shellPath,
+				Command:   "echo hi",
+				BaseEnv:   []string{"PATH=/bin"},
+			})
+			if err != nil {
+				t.Fatalf("Prepare failed: %v", err)
+			}
+			defer prep.Cleanup()
+
+			if len(prep.Cmd.Args) < 3 {
+				t.Fatalf("unexpected Cmd.Args: %v", prep.Cmd.Args)
+			}
+			got := prep.Cmd.Args[1:]
+			if len(got) != 2 || got[0] != tc.wantFlag || got[1] != "echo hi" {
+				t.Fatalf("Cmd.Args[1:] = %v, want [%q %q]", got, tc.wantFlag, "echo hi")
+			}
+		})
+	}
+}

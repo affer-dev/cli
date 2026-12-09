@@ -5,6 +5,7 @@ package procenv
 
 import (
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -52,10 +53,9 @@ func Merge(base []string, explicit map[string]string) []string {
 }
 
 // MergePairs overlays KEY=VALUE pairs onto base without re-scrubbing overrides.
+// Repeated keys in base are deduplicated (keeping the last value per key) while
+// preserving order.
 func MergePairs(base, overrides []string) []string {
-	if len(overrides) == 0 {
-		return append([]string(nil), base...)
-	}
 	out := make([]string, 0, len(base)+len(overrides))
 	idx := make(map[string]int, len(base))
 	normKey := func(k string) string {
@@ -64,32 +64,35 @@ func MergePairs(base, overrides []string) []string {
 		}
 		return k
 	}
-	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
-		nk := normKey(k)
-		idx[nk] = len(out)
-		out = append(out, kv)
-	}
-	for _, kv := range overrides {
-		k, _, _ := strings.Cut(kv, "=")
-		nk := normKey(k)
-		if pos, ok := idx[nk]; ok {
-			out[pos] = kv
-		} else {
-			idx[nk] = len(out)
-			out = append(out, kv)
+	apply := func(entries []string) {
+		for _, kv := range entries {
+			k, _, _ := strings.Cut(kv, "=")
+			nk := normKey(k)
+			if pos, ok := idx[nk]; ok {
+				out[pos] = kv
+			} else {
+				idx[nk] = len(out)
+				out = append(out, kv)
+			}
 		}
 	}
+	apply(base)
+	apply(overrides)
 	return out
 }
 
 func overlayEnv(base []string, explicit map[string]string) []string {
 	if len(explicit) == 0 {
-		return base
+		return MergePairs(base, nil)
 	}
-	pairs := make([]string, 0, len(explicit))
-	for k, v := range explicit {
-		pairs = append(pairs, k+"="+v)
+	keys := make([]string, 0, len(explicit))
+	for k := range explicit {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pairs = append(pairs, k+"="+explicit[k])
 	}
 	return MergePairs(base, pairs)
 }

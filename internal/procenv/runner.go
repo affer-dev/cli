@@ -83,7 +83,7 @@ func (r *Runner) Prepare(ctx context.Context, spec Spec) (*Prepared, error) {
 
 	args := append([]string(nil), spec.ShellArgs...)
 	if spec.Command != "" {
-		args = append(args, "-c", spec.Command)
+		args = append(args, commandFlagForShell(bin), spec.Command)
 	}
 
 	base := spec.BaseEnv
@@ -150,4 +150,17 @@ func (r *Runner) Prepare(ctx context.Context, spec Spec) (*Prepared, error) {
 		Warning: execSpec.Warning,
 		Cleanup: cleanup,
 	}, nil
+}
+
+// commandFlagForShell returns "/c" for Windows cmd.exe and "-c" for POSIX/pwsh shells.
+func commandFlagForShell(bin string) string {
+	base := strings.TrimSpace(bin)
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
+	if base == "cmd" {
+		return "/c"
+	}
+	return "-c"
 }
