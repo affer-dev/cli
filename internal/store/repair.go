@@ -79,6 +79,9 @@ func (s *Store) SetLastInputTokens(sessionID string, n int64) error {
 	if s == nil || s.db == nil || sessionID == "" {
 		return nil
 	}
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
 	_, err := s.db.Exec(`UPDATE sessions SET last_input_tokens = ? WHERE id = ?`, n, sessionID)
 	return err
 }
@@ -148,6 +151,9 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 	}
 	for _, p := range parts {
 		if p.Type == schema.PartToolCall && !answered[p.CallID] {
+			if p.CallID != "" {
+				answered[p.CallID] = true
+			}
 			calls = append(calls, p)
 		}
 	}
@@ -155,7 +161,7 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 		return nil
 	}
 	msg := &schema.Message{
-		ID:          fmt.Sprintf("repair_%s_%d", sessionID, now),
+		ID:          fmt.Sprintf("repair_%s_%s", sessionID, lastID),
 		SessionID:   sessionID,
 		Role:        schema.RoleUser,
 		TimeCreated: now,
@@ -163,7 +169,7 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 	}
 	for i, c := range calls {
 		msg.Parts = append(msg.Parts, schema.Part{
-			ID:      fmt.Sprintf("repair_part_%s_%d_%d", sessionID, now, i),
+			ID:      fmt.Sprintf("repair_part_%s_%s_%d", sessionID, lastID, i),
 			Type:    schema.PartToolResult,
 			CallID:  c.CallID,
 			Tool:    c.Tool,
