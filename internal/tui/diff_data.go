@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DiffLineKind discriminates lines inside a parsed DiffFile.
@@ -89,7 +90,28 @@ func gitCmdOutput(ctx context.Context, root string, args ...string) ([]byte, boo
 	buf := &diffOutput{limit: 2 * 1024 * 1024}
 	cmd.Stdout = buf
 	err := cmd.Run()
-	return buf.Bytes(), buf.truncated, err
+	out := buf.Bytes()
+	if buf.truncated {
+		out = trimIncompleteTrailingUTF8(out)
+	}
+	return out, buf.truncated, err
+}
+
+// trimIncompleteTrailingUTF8 removes an incomplete trailing UTF-8 sequence
+// (at most 3 bytes) left behind when valid UTF-8 is truncated at a byte cap.
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if r, size := utf8.DecodeRune(b[start:]); r == utf8.RuneError && size == 1 && !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
 }
 
 // CollectDiff inspects git status, unified diffs, and untracked file contents for root.
@@ -282,7 +304,11 @@ func (r DiffReport) FormatSummary() string {
 		const maxBytes = 8000
 		diffStr := r.RawDiff
 		if len(diffStr) > maxBytes {
-			diffStr = strings.ToValidUTF8(diffStr[:maxBytes], "�") + "\n... [diff truncated] ..."
+			cut := maxBytes
+			for cut > 0 && !utf8.RuneStart(diffStr[cut]) {
+				cut--
+			}
+			diffStr = strings.ToValidUTF8(diffStr[:cut], "�") + "\n... [diff truncated] ..."
 		}
 		if b.Len() > 0 {
 			b.WriteString("\n")
@@ -303,11 +329,11 @@ type statusEntry struct {
 }
 
 func parseStatusLine(ln string) (statusEntry, bool) {
-	if len(ln) < 3 {
+	if len(ln) < 4 || ln[2] != ' ' {
 		return statusEntry{}, false
 	}
 	code := ln[:2]
-	rest := strings.TrimSpace(ln[2:])
+	rest := ln[3:]
 	if rest == "" {
 		return statusEntry{}, false
 	}
@@ -316,9 +342,13 @@ func parseStatusLine(ln string) (statusEntry, bool) {
 	}
 	oldPath := ""
 	curPath := rest
-	if idx := strings.Index(rest, " -> "); idx >= 0 {
-		oldPath = unquoteGitPath(rest[:idx])
-		curPath = unquoteGitPath(rest[idx+4:])
+	if strings.ContainsAny(code, "RC") {
+		if idx := strings.Index(rest, " -> "); idx >= 0 {
+			oldPath = unquoteGitPath(rest[:idx])
+			curPath = unquoteGitPath(rest[idx+4:])
+		} else {
+			curPath = unquoteGitPath(rest)
+		}
 	} else {
 		curPath = unquoteGitPath(rest)
 	}
@@ -335,7 +365,6 @@ func parseStatusLine(ln string) (statusEntry, bool) {
 }
 
 func unquoteGitPath(p string) string {
-	p = strings.TrimSpace(p)
 	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
 		if u, err := strconv.Unquote(p); err == nil {
 			p = u
