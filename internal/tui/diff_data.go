@@ -76,8 +76,13 @@ func (b *diffOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func gitDiffOutput(root string, args ...string) ([]byte, bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+const gitCmdTimeout = 15 * time.Second
+
+func gitCmdOutput(ctx context.Context, root string, args ...string) ([]byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, gitCmdTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
 	cmd.WaitDelay = time.Second
@@ -89,14 +94,16 @@ func gitDiffOutput(root string, args ...string) ([]byte, bool, error) {
 
 // CollectDiff inspects git status, unified diffs, and untracked file contents for root.
 func CollectDiff(root, homeDir string) DiffReport {
+	ctx := context.Background()
 	rep := DiffReport{Root: root}
-	topOut, err := exec.Command("git", "-C", root, "rev-parse", "--show-toplevel").Output()
+	topOut, _, err := gitCmdOutput(ctx, root, "rev-parse", "--show-toplevel")
 	if err != nil {
 		rep.StatusMsg = "diff unavailable (not a git repository or git not installed)"
 		return rep
 	}
 	topLevel := strings.TrimSpace(string(topOut))
-	hasHEAD := exec.Command("git", "-C", root, "rev-parse", "--verify", "HEAD").Run() == nil
+	_, _, headErr := gitCmdOutput(ctx, root, "rev-parse", "--verify", "HEAD")
+	hasHEAD := headErr == nil
 
 	isHomeRoot := sameDirPath(topLevel, homeDir)
 	if isHomeRoot && !hasHEAD {
@@ -106,7 +113,7 @@ func CollectDiff(root, homeDir string) DiffReport {
 
 	if hasHEAD {
 		rep.BaseLabel = "HEAD"
-		if bOut, berr := exec.Command("git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD").Output(); berr == nil {
+		if bOut, _, berr := gitCmdOutput(ctx, root, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
 			if br := strings.TrimSpace(string(bOut)); br != "" && br != "HEAD" {
 				rep.Branch = br
 			}
@@ -115,17 +122,18 @@ func CollectDiff(root, homeDir string) DiffReport {
 		rep.BaseLabel = "unborn"
 	}
 
-	statusArgs := []string{"-C", root, "status", "--short"}
+	statusArgs := []string{"-c", "core.quotePath=false", "status", "--short"}
 	if isHomeRoot {
 		statusArgs = append(statusArgs, "--untracked-files=no")
 	} else {
 		statusArgs = append(statusArgs, "--untracked-files=all")
 	}
-	stOut, stErr := exec.Command("git", statusArgs...).Output()
+	stOut, stTrunc, stErr := gitCmdOutput(ctx, topLevel, statusArgs...)
 	if stErr != nil {
 		rep.StatusMsg = "diff unavailable (not a git repository or git not installed)"
 		return rep
 	}
+	rep.Truncated = rep.Truncated || stTrunc
 
 	var trackedEntries, untrackedPaths []statusEntry
 	rawStatus := strings.TrimRight(string(stOut), "\r\n")
@@ -149,20 +157,20 @@ func CollectDiff(root, homeDir string) DiffReport {
 
 	var diffParts []string
 	if hasHEAD {
-		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"); derr == nil {
+		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"); derr == nil {
 			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
 			}
 		}
 	} else {
-		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"); derr == nil {
+		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"); derr == nil {
 			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
 			}
 		}
-		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color"); derr == nil {
+		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color"); derr == nil {
 			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
@@ -225,7 +233,7 @@ func CollectDiff(root, homeDir string) DiffReport {
 			continue
 		}
 		seen[ent.Path] = true
-		rep.Files = append(rep.Files, buildUntrackedDiffFile(root, ent.Path))
+		rep.Files = append(rep.Files, buildUntrackedDiffFile(topLevel, ent.Path))
 	}
 
 	for _, f := range rep.Files {
