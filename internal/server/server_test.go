@@ -545,3 +545,15 @@ func TestPostBodyTooLargeErrorCode(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadTokenRejectsOversizedFile(t *testing.T) {
+	tmp := t.TempDir()
+	tokPath := filepath.Join(tmp, "server.token")
+	if err := os.WriteFile(tokPath, []byte(strings.Repeat("a", maxTokenFileBytes+64)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(ServerDeps{TokenPath: tokPath})
+	if _, err := s.loadToken(); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("loadToken oversized err = %v, want exceeds error", err)
+	}
+}

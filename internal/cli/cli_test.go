@@ -906,3 +906,23 @@ func TestModelsFlagsAndCustomProviders(t *testing.T) {
 		}
 	}
 }
+
+func TestServeFlagsAndHelp(t *testing.T) {
+	for _, flag := range []string{"--port=0", "--port=70000", "--port=abc", "--port="} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"serve", flag})
+		if code := c.Run(); code != ExitUsage {
+			t.Fatalf("serve %s code=%d want %d (err=%q)", flag, code, ExitUsage, errOut.String())
+		}
+	}
+	for _, helpFlag := range []string{"--help", "-h"} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"serve", helpFlag})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("serve %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
+		}
+		if !strings.Contains(out.String(), "usage: affer serve") {
+			t.Fatalf("serve %s missing usage text: %q", helpFlag, out.String())
+		}
+	}
+}

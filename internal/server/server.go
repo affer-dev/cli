@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -94,6 +95,8 @@ func (s *Server) TokenPath() string {
 	return defaultTokenPath()
 }
 
+const maxTokenFileBytes = 4 << 10 // 4 KiB
+
 // loadToken reads (or creates with 0600) the bearer token file atomically.
 func (s *Server) loadToken() (string, error) {
 	s.tokenMu.Lock()
@@ -102,24 +105,47 @@ func (s *Server) loadToken() (string, error) {
 		return cur, nil
 	}
 	path := s.TokenPath()
-	readExisting := func() (string, bool) {
-		if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0o600 {
+	readExisting := func() (string, bool, error) {
+		info, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		if info.Size() > maxTokenFileBytes {
+			return "", false, fmt.Errorf("server token file %s exceeds %d bytes", path, maxTokenFileBytes)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 			if err := os.Chmod(path, 0o600); err != nil {
-				return "", false
+				return "", false, err
 			}
 		}
-		data, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
-			return "", false
+			if errors.Is(err, os.ErrNotExist) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+		if err != nil {
+			return "", false, err
+		}
+		if len(data) > maxTokenFileBytes {
+			return "", false, fmt.Errorf("server token file %s exceeds %d bytes", path, maxTokenFileBytes)
 		}
 		tok := strings.TrimSpace(string(data))
 		if tok == "" {
-			return "", false
+			return "", false, nil
 		}
 		s.token.Store(tok)
-		return tok, true
+		return tok, true, nil
 	}
-	if tok, ok := readExisting(); ok {
+	if tok, ok, err := readExisting(); err != nil {
+		return "", err
+	} else if ok {
 		return tok, nil
 	}
 	tok, err := newToken()
@@ -132,7 +158,9 @@ func (s *Server) loadToken() (string, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			if existing, ok := readExisting(); ok {
+			if existing, ok, rerr := readExisting(); rerr != nil {
+				return "", rerr
+			} else if ok {
 				return existing, nil
 			}
 			// Empty/corrupt existing token file: overwrite safely.

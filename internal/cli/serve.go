@@ -22,15 +22,19 @@ func (c *CLI) cmdServe(args []string) int {
 		a := args[i]
 		key, after, hasEq := strings.Cut(a, "=")
 		switch {
-		case a == "--port":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer serve: --port requires a value")
-				return ExitUsage
+		case key == "--port":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintln(c.err(), "affer serve: --port requires a value")
+					return ExitUsage
+				}
+				i++
+				val = args[i]
 			}
-			i++
-			n, err := strconv.Atoi(args[i])
+			n, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || n <= 0 || n > 65535 {
-				fmt.Fprintf(c.err(), "affer serve: invalid --port %q\n", args[i])
+				fmt.Fprintf(c.err(), "affer serve: invalid --port %q\n", val)
 				return ExitUsage
 			}
 			port = n
@@ -69,6 +73,9 @@ func (c *CLI) cmdServe(args []string) int {
 			mapBudgetSet = true
 		case a == "--offline":
 			c.Offline = true
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer serve [--port N] [--sandbox <mode>] [--map-budget <n>] [--offline]")
+			return ExitOK
 		default:
 			fmt.Fprintf(c.err(), "affer serve: unknown flag %q\n", a)
 			return ExitUsage
