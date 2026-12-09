@@ -524,3 +524,162 @@ func TestSortToolDefsDeterministicAndTransportTuning(t *testing.T) {
 			tr.ForceAttemptHTTP2, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
 	}
 }
+
+func TestDoWithRetryMaxTotalRetryWaitBudget(t *testing.T) {
+	t.Run("retry_after_exceeding_total_budget_fails_fast", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "55")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"slow down 55s"}`))
+		}))
+		defer srv.Close()
+
+		bp := &baseProvider{}
+		var retries int
+		resp, err := bp.doWithRetry(context.Background(), srv.Client(), srv.URL, nil, []byte(`{}`), func(RetryInfo) {
+			retries++
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if attempts.Load() != 1 || retries != 0 {
+			t.Fatalf("expected 1 attempt and 0 retries, got attempts=%d retries=%d", attempts.Load(), retries)
+		}
+		if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(body), "slow down 55s") {
+			t.Fatalf("expected preserved 429 response, got status=%d body=%q", resp.StatusCode, string(body))
+		}
+	})
+
+	t.Run("backoff_clamped_to_remaining_total_budget", func(t *testing.T) {
+		oldBase := retryBaseDelay
+		oldMax := maxTotalRetryWait
+		retryBaseDelay = 20 * time.Millisecond
+		maxTotalRetryWait = 35 * time.Millisecond
+		t.Cleanup(func() {
+			retryBaseDelay = oldBase
+			maxTotalRetryWait = oldMax
+		})
+
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limit"}`))
+		}))
+		defer srv.Close()
+
+		bp := &baseProvider{}
+		var waits []time.Duration
+		resp, err := bp.doWithRetry(context.Background(), srv.Client(), srv.URL, nil, []byte(`{}`), func(info RetryInfo) {
+			waits = append(waits, info.Wait)
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		defer resp.Body.Close()
+		if len(waits) == 0 {
+			t.Fatal("expected at least one retry before budget exhaustion")
+		}
+		var sum time.Duration
+		for _, w := range waits {
+			sum += w
+		}
+		if sum > maxTotalRetryWait {
+			t.Fatalf("total retry wait %v exceeded maxTotalRetryWait %v (waits=%v)", sum, maxTotalRetryWait, waits)
+		}
+		if attempts.Load() >= int32(maxRetryAttempts) {
+			t.Fatalf("expected budget exhaustion before maxRetryAttempts=%d, got attempts=%d", maxRetryAttempts, attempts.Load())
+		}
+	})
+}
+
+func TestParseOverflowTokens(t *testing.T) {
+	cases := []struct {
+		name   string
+		body   string
+		wantN  int
+		wantOK bool
+	}{
+		{
+			name:   "openai_you_requested",
+			body:   "This model's maximum context length is 128000 tokens. However, you requested 129500 tokens",
+			wantN:  129500,
+			wantOK: true,
+		},
+		{
+			name:   "openai_resulted_in",
+			body:   "This model's maximum context length is 128000 tokens. However, your messages resulted in 125000 tokens",
+			wantN:  125000,
+			wantOK: true,
+		},
+		{
+			name:   "limit_only_returns_false",
+			body:   "This model's maximum context length is 128000 tokens",
+			wantN:  0,
+			wantOK: false,
+		},
+		{
+			name:   "json_prompt_tokens",
+			body:   `{"error":{"message":"overflow","prompt_tokens": 50000}}`,
+			wantN:  50000,
+			wantOK: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotN, gotOK := parseOverflowTokens(tc.body)
+			if gotN != tc.wantN || gotOK != tc.wantOK {
+				t.Fatalf("parseOverflowTokens(%q) = (%d, %v), want (%d, %v)", tc.body, gotN, gotOK, tc.wantN, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestExecuteChatLoopOnHTTPErrorRetryCap(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"unsupported feature"}`))
+	}))
+	defer srv.Close()
+
+	var hookCalls atomic.Int32
+	bp := &baseProvider{}
+	ch := make(chan schema.AiEvent, 8)
+	tr := chatTransport{
+		Name:     "test-cap",
+		Endpoint: srv.URL,
+		BuildBody: func([]schema.Message, int) ([]byte, error) {
+			return []byte(`{}`), nil
+		},
+		OnHTTPError: func(status int, body string) bool {
+			hookCalls.Add(1)
+			return true
+		},
+	}
+
+	bp.executeChatLoop(context.Background(), ChatRequest{}, nil, schema.ModelPrice{}, 4096, tr, ch)
+	close(ch)
+
+	if hookCalls.Load() != 2 {
+		t.Fatalf("expected OnHTTPError invoked 2 times (maxHTTPErrorRetries), got %d", hookCalls.Load())
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("expected 3 total HTTP requests (1 initial + 2 retries), got %d", requests.Load())
+	}
+	var gotErr *schema.AiEvent
+	for ev := range ch {
+		if ev.Type == "error" {
+			e := ev
+			gotErr = &e
+		}
+	}
+	if gotErr == nil || gotErr.Status != http.StatusBadRequest {
+		t.Fatalf("expected 400 AiError after OnHTTPError retry cap, got %+v", gotErr)
+	}
+}

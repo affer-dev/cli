@@ -103,8 +103,10 @@ func (b *baseProvider) executeChatLoop(
 	tr chatTransport,
 	ch chan schema.AiEvent,
 ) {
+	const maxHTTPErrorRetries = 2
 	client := newHTTPClient()
 	streamRetries := 0
+	httpErrRetries := 0
 	for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
 		body, err := tr.BuildBody(msgs, maxTok)
 		if err != nil {
@@ -119,7 +121,8 @@ func (b *baseProvider) executeChatLoop(
 		if resp.StatusCode != http.StatusOK {
 			text := readJSONBody(resp.Body)
 			resp.Body.Close()
-			if tr.OnHTTPError != nil && tr.OnHTTPError(resp.StatusCode, text) {
+			if tr.OnHTTPError != nil && httpErrRetries < maxHTTPErrorRetries && tr.OnHTTPError(resp.StatusCode, text) {
+				httpErrRetries++
 				adapt--
 				continue
 			}

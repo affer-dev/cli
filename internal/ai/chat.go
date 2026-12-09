@@ -31,13 +31,13 @@ const (
 	replayCapChars     = 12000
 	replayHeadShare    = 0.65
 	retryCapDelay      = 60 * time.Second
-	maxTotalRetryWait  = 45 * time.Second
 	maxStreamEventSize = 64
 )
 
 // Tunable delays/timeouts; tests lower these for fast deterministic execution.
 var (
 	retryBaseDelay          = 2000 * time.Millisecond
+	maxTotalRetryWait       = 45 * time.Second
 	streamFirstEventTimeout = 45 * time.Second
 	streamIdleTimeout       = 60 * time.Second
 	streamWaitNoticeAfter   = 4 * time.Second
@@ -504,10 +504,14 @@ func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, end
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			if attempt == maxRetryAttempts || !isRetryableNetErr(err) || time.Since(reqStart) >= 45*time.Second || totalWait >= maxTotalRetryWait {
+			remaining := maxTotalRetryWait - totalWait
+			if attempt == maxRetryAttempts || !isRetryableNetErr(err) || time.Since(reqStart) >= 45*time.Second || remaining <= 0 {
 				return nil, err
 			}
 			wait = backoffDelay(attempt, 0)
+			if wait > remaining {
+				wait = remaining
+			}
 			if onRetry != nil {
 				onRetry(RetryInfo{
 					Attempt:     attempt,
@@ -529,11 +533,15 @@ func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, end
 				retry = isRateLimitBody(bodyText)
 			}
 			serverDelay := parseServerRetryDelay(resp.Header.Get("Retry-After"), bodyText)
-			if !retry || isNonRetryableQuotaBody(bodyText) || serverDelay > retryCapDelay || attempt == maxRetryAttempts || totalWait >= maxTotalRetryWait {
+			remaining := maxTotalRetryWait - totalWait
+			if !retry || isNonRetryableQuotaBody(bodyText) || serverDelay > retryCapDelay || serverDelay > remaining || attempt == maxRetryAttempts || remaining <= 0 {
 				resp.Body = io.NopCloser(bytes.NewReader(rb))
 				return resp, nil
 			}
 			wait = backoffDelay(attempt, serverDelay)
+			if serverDelay == 0 && wait > remaining {
+				wait = remaining
+			}
 			if onRetry != nil {
 				onRetry(RetryInfo{
 					Attempt:     attempt,
@@ -619,7 +627,7 @@ var overflowTokenPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(\d{3,9})\s*(?:input\s+|prompt\s+)?tokens[^0-9]{0,20}(?:exceed|too many|maximum)`),
 	regexp.MustCompile(`(?i)"prompt_tokens"\s*:\s*(\d{1,9})`),
 	regexp.MustCompile(`(?i)"input_tokens"\s*:\s*(\d{1,9})`),
-	regexp.MustCompile(`(?i)maximum[^0-9]{0,40}?(\d{3,9})\s*tokens`),
+	regexp.MustCompile(`(?i)(?:you\s+requested|resulted\s+in)\s+(\d{3,9})\s*tokens`),
 }
 
 // parseOverflowTokens extracts the reported input/prompt token count from an
