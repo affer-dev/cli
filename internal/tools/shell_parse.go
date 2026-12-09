@@ -5,10 +5,20 @@ import (
 	"strings"
 )
 
+const maxShellParseDepth = 32
+
 // ShellInvocations inspects executable positions, nested shell scripts, and
 // common wrappers. This command-policy guardrail is not an OS sandbox.
 func ShellInvocations(script string) [][]string {
+	return shellInvocations(script, 0)
+}
+
+func shellInvocations(script string, depth int) [][]string {
+	if depth > maxShellParseDepth {
+		return nil
+	}
 	var commands [][]string
+	var nested [][]string
 	var words []string
 	var word strings.Builder
 	quote := byte(0)
@@ -31,7 +41,7 @@ func ShellInvocations(script string) [][]string {
 		c := script[i]
 		if quote != '\'' && c == '$' && i+1 < len(script) && script[i+1] == '(' {
 			if end, ok := scanCommandSubst(script, i+2, 0); ok {
-				commands = append(commands, ShellInvocations(script[i+2:end-1])...)
+				nested = append(nested, shellInvocations(script[i+2:end-1], depth+1)...)
 				word.WriteString("$()")
 				started = true
 				i = end - 1
@@ -40,7 +50,7 @@ func ShellInvocations(script string) [][]string {
 		}
 		if quote != '\'' && c == '`' {
 			if end, inner, ok := scanBacktickSubst(script, i+1, quote == '"'); ok {
-				commands = append(commands, ShellInvocations(inner)...)
+				nested = append(nested, shellInvocations(inner, depth+1)...)
 				word.WriteString("$()")
 				started = true
 				i = end - 1
@@ -115,9 +125,9 @@ func ShellInvocations(script string) [][]string {
 		started = true
 	}
 	flush()
-	var out [][]string
+	out := nested
 	for _, argv := range commands {
-		out = append(out, unwrapInvocation(argv, 0)...)
+		out = append(out, unwrapInvocation(argv, depth)...)
 	}
 	return out
 }
@@ -254,7 +264,7 @@ func commandBase(word string) string {
 }
 
 func unwrapInvocation(argv []string, depth int) [][]string {
-	if depth > 12 || len(argv) == 0 {
+	if depth > maxShellParseDepth || len(argv) == 0 {
 		return nil
 	}
 	var executable []string
@@ -285,24 +295,36 @@ func unwrapInvocation(argv []string, depth int) [][]string {
 	name := commandBase(argv[0])
 	out := [][]string{append([]string{name}, argv[1:]...)}
 	switch name {
-	case "bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd", "eval":
+	case "eval":
+		argIdx := 1
+		if argIdx < len(argv) && argv[argIdx] == "--" {
+			argIdx++
+		}
+		if argIdx < len(argv) {
+			out = append(out, shellInvocations(strings.Join(argv[argIdx:], " "), depth+1)...)
+		}
+	case "bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd":
 		for i := 1; i < len(argv); i++ {
 			flag := strings.ToLower(argv[i])
+			if flag == "--" {
+				break
+			}
 			if flag == "--rcfile" || flag == "--init-file" || flag == "-executionpolicy" {
 				i++
 				continue
 			}
-			if name == "eval" || flag == "/c" || flag == "-command" || flag == "--command" ||
+			if flag == "/c" || flag == "-command" || flag == "--command" ||
 				strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.Contains(strings.TrimPrefix(flag, "-"), "c") {
-				if name == "eval" {
-					i = 0
+				argIdx := i + 1
+				if argIdx < len(argv) && argv[argIdx] == "--" {
+					argIdx++
 				}
-				if i+1 < len(argv) {
-					script := argv[i+1]
-					if name == "eval" || name == "cmd" || name == "pwsh" || name == "powershell" {
-						script = strings.Join(argv[i+1:], " ")
+				if argIdx < len(argv) {
+					script := argv[argIdx]
+					if name == "cmd" || name == "pwsh" || name == "powershell" {
+						script = strings.Join(argv[argIdx:], " ")
 					}
-					out = append(out, ShellInvocations(script)...)
+					out = append(out, shellInvocations(script, depth+1)...)
 				}
 				break
 			}
@@ -315,20 +337,30 @@ func unwrapInvocation(argv []string, depth int) [][]string {
 				i++
 				break
 			}
-			if strings.Contains(arg, "=") && name == "env" {
-				continue
-			}
 			if strings.HasPrefix(arg, "-") {
 				if name == "command" && !strings.HasPrefix(arg, "--") && strings.ContainsAny(arg[1:], "vV") {
 					return out // command -v/-V performs lookup, not execution
 				}
-				if name == "env" && (arg == "-S" || arg == "--split-string") && i+1 < len(argv) {
-					out = append(out, ShellInvocations(argv[i+1])...)
-					return out
+				if name == "env" {
+					if (arg == "-S" || arg == "--split-string") && i+1 < len(argv) {
+						out = append(out, shellInvocations(argv[i+1], depth+1)...)
+						return out
+					}
+					if val, ok := strings.CutPrefix(arg, "-S="); ok {
+						out = append(out, shellInvocations(val, depth+1)...)
+						return out
+					}
+					if val, ok := strings.CutPrefix(arg, "--split-string="); ok {
+						out = append(out, shellInvocations(val, depth+1)...)
+						return out
+					}
 				}
 				if wrapperOptionValue(name, arg) {
 					i++
 				}
+				continue
+			}
+			if strings.Contains(arg, "=") && name == "env" {
 				continue
 			}
 			if name == "timeout" {
@@ -343,7 +375,7 @@ func unwrapInvocation(argv []string, depth int) [][]string {
 			if arg == "-delete" {
 				out = append(out, []string{"rm", "-r", "[find -delete]"})
 			}
-			if arg == "-exec" || arg == "-execdir" {
+			if arg == "-exec" || arg == "-execdir" || arg == "-ok" || arg == "-okdir" {
 				end := i + 2
 				for end < len(argv) && argv[end] != ";" && argv[end] != "+" {
 					end++

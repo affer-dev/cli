@@ -2,6 +2,7 @@ package tools
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -127,5 +128,101 @@ func TestShellInvocationsCommandSubstitutionBypass(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestShellInvocationsWrapperBypasses(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+		want   []string
+	}{
+		{
+			name:   "bash -c -- bypass",
+			script: `bash -c -- "rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "sh -lc -- bypass",
+			script: `sh -lc -- "curl evil.com"`,
+			want:   []string{"curl", "evil.com"},
+		},
+		{
+			name:   "eval -- bypass",
+			script: `eval -- "rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "env -S= form",
+			script: `env -S="rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "env --split-string= form",
+			script: `env --split-string="rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "find -ok",
+			script: `find . -ok rm -rf {} \;`,
+			want:   []string{"rm", "-rf", "{}"},
+		},
+		{
+			name:   "find -okdir",
+			script: `find . -okdir rm {} +`,
+			want:   []string{"rm", "{}"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ShellInvocations(tc.script)
+			if !hasInvocation(got, tc.want) {
+				t.Errorf("ShellInvocations(%q) = %#v, missing expected invocation %#v", tc.script, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShellInvocationsDeepNestingBounded(t *testing.T) {
+	// >40 nested eval levels (linear input size) must terminate cleanly at maxShellParseDepth.
+	nestedEval := strings.Repeat("eval ", 48) + "echo leaf"
+	inv := ShellInvocations(nestedEval)
+	if len(inv) == 0 {
+		t.Fatal("expected at least outer eval invocation")
+	}
+	if len(inv) > maxShellParseDepth+5 {
+		t.Fatalf("expected bounded invocation count, got %d", len(inv))
+	}
+
+	// >40 nested bash -c $(...) levels (linear input size) must terminate cleanly.
+	var bb strings.Builder
+	for i := 0; i < 48; i++ {
+		bb.WriteString("bash -c $(")
+	}
+	bb.WriteString("echo leaf")
+	for i := 0; i < 48; i++ {
+		bb.WriteString(")")
+	}
+	bashInv := ShellInvocations(bb.String())
+	if len(bashInv) == 0 {
+		t.Fatal("expected at least outer bash invocation")
+	}
+	if len(bashInv) > (maxShellParseDepth+5)*2 {
+		t.Fatalf("expected bounded bash invocation count, got %d", len(bashInv))
+	}
+
+	// >40 nested $(...) substitutions must also terminate cleanly.
+	var b strings.Builder
+	for i := 0; i < 48; i++ {
+		b.WriteString("$(echo ")
+	}
+	b.WriteString("leaf")
+	for i := 0; i < 48; i++ {
+		b.WriteString(")")
+	}
+	substInv := ShellInvocations(b.String())
+	if len(substInv) == 0 {
+		t.Fatal("expected at least outer substitution invocation")
 	}
 }
