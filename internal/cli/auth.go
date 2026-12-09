@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/config"
@@ -36,7 +37,13 @@ func (c *CLI) authLogin(args []string) int {
 	provider := ""
 	key := ""
 	var positional []string
-	for _, a := range args {
+flagLoop:
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break flagLoop
+		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			fmt.Fprintf(c.err(), "affer auth login: unknown flag %q\n", a)
 			return ExitUsage
@@ -54,7 +61,11 @@ func (c *CLI) authLogin(args []string) int {
 		return ExitUsage
 	}
 	// CI: key may be piped on stdin.
-	if key == "" && !isTTY(os.Stdin) {
+	inIsTTY := false
+	if f, ok := c.in().(*os.File); ok && isTTY(f) {
+		inIsTTY = true
+	}
+	if key == "" && !inIsTTY {
 		sc := bufio.NewScanner(c.in())
 		if sc.Scan() {
 			key = strings.TrimSpace(sc.Text())
@@ -96,7 +107,7 @@ func (c *CLI) authLogout(args []string) int {
 	path := paths.AuthPath()
 	store_, err := config.LoadAuth(path)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: no saved keys\n")
+		fmt.Fprintf(c.err(), "affer: cannot read %s: %v\n", path, err)
 		return ExitError
 	}
 	if _, ok := store_[args[0]]; !ok {
@@ -118,14 +129,21 @@ func (c *CLI) authStatus(args []string) int {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
-	auth, _ := config.LoadAuth(paths.AuthPath())
+	authPath := paths.AuthPath()
+	auth, _ := config.LoadAuth(authPath)
+	if auth == nil {
+		auth = config.AuthStore{}
+	}
 	providers := sortedKeys(aiPresetsNames())
 	if cfg != nil {
+		var custom []string
 		for name := range cfg.Providers {
 			if !contains(providers, name) {
-				providers = append(providers, name)
+				custom = append(custom, name)
 			}
 		}
+		sort.Strings(custom)
+		providers = append(providers, custom...)
 	}
 	status := 0
 	for _, name := range providers {
@@ -141,7 +159,7 @@ func (c *CLI) authStatus(args []string) int {
 			fmt.Fprintf(c.out(), "%-12s no-auth (local)\n", name)
 			continue
 		}
-		rr := config.ResolveKey(name, cfg, auth, paths.AuthPath())
+		rr := config.ResolveKey(name, cfg, auth, authPath)
 		switch {
 		case rr.Key == "":
 			fmt.Fprintf(c.out(), "%-12s MISSING (set %s or `affer auth login %s`)\n", name, envHint(cfg, name), name)

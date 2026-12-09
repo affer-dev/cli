@@ -642,3 +642,97 @@ func TestConfigSetValidationRollbackAndEndOfFlags(t *testing.T) {
 		t.Fatalf("expected -bar in %s, got %q", dashPath, string(dashBytes))
 	}
 }
+
+func TestAuthHardening(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	t.Setenv("NO_COLOR", "1")
+
+	// 1. authLogin reads piped key from c.In regardless of os.Stdin.
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("sk-piped-test\n")}, []string{
+		"auth", "login", "openai",
+	})
+	if code := c.Run(); code != ExitOK {
+		t.Fatalf("auth login piped code=%d err=%q", code, errOut.String())
+	}
+	authStore, err := config.LoadAuth(paths.AuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authStore["openai"] != "sk-piped-test" {
+		t.Fatalf("piped openai key = %q, want sk-piped-test", authStore["openai"])
+	}
+
+	// 2. authLogin supports -- end-of-flags terminator for dash-prefixed keys.
+	out.Reset()
+	errOut.Reset()
+	c2 := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"auth", "login", "anthropic", "--", "-dash-key",
+	})
+	if code := c2.Run(); code != ExitOK {
+		t.Fatalf("auth login -- -dash-key code=%d err=%q", code, errOut.String())
+	}
+	authStore, err = config.LoadAuth(paths.AuthPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authStore["anthropic"] != "-dash-key" {
+		t.Fatalf("dash anthropic key = %q, want -dash-key", authStore["anthropic"])
+	}
+
+	// 3. authLogout surfaces corrupt auth.json error rather than "no saved keys".
+	if err := os.WriteFile(paths.AuthPath(), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	c3 := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"auth", "logout", "openai",
+	})
+	if code := c3.Run(); code != ExitError {
+		t.Fatalf("auth logout corrupt code=%d want %d", code, ExitError)
+	}
+	if strings.Contains(errOut.String(), "no saved keys") || !strings.Contains(errOut.String(), "cannot read") {
+		t.Fatalf("expected cannot read error on corrupt auth.json, got %q", errOut.String())
+	}
+
+	// 4. authStatus lists custom providers in deterministic sorted order across repeated runs.
+	cfgPath := filepath.Join(tmp, "providers.json")
+	cfgJSON := `{
+  "providers": {
+    "zeta-custom": {"type": "openai-compatible", "baseURL": "https://zeta.example/v1"},
+    "alpha-custom": {"type": "openai-compatible", "baseURL": "https://alpha.example/v1"},
+    "mid-custom": {"type": "openai-compatible", "baseURL": "https://mid.example/v1"}
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var firstOut string
+	for i := 0; i < 10; i++ {
+		out.Reset()
+		errOut.Reset()
+		cs := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+			"--config", cfgPath, "auth", "status",
+		})
+		if code := cs.Run(); code != ExitOK {
+			t.Fatalf("auth status code=%d err=%q", code, errOut.String())
+		}
+		got := out.String()
+		if i == 0 {
+			firstOut = got
+			idxA := strings.Index(got, "alpha-custom")
+			idxM := strings.Index(got, "mid-custom")
+			idxZ := strings.Index(got, "zeta-custom")
+			if !(idxA >= 0 && idxA < idxM && idxM < idxZ) {
+				t.Fatalf("custom providers not sorted:\n%s", got)
+			}
+		} else if got != firstOut {
+			t.Fatalf("auth status output not deterministic on run %d:\ngot:\n%s\nwant:\n%s", i, got, firstOut)
+		}
+	}
+}
