@@ -205,6 +205,7 @@ func stripBalancedQuotes(s string) string {
 }
 
 func splitFrontmatter(raw string) (map[string]string, string) {
+	raw = strings.TrimPrefix(raw, "\xef\xbb\xbf")
 	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(norm, "\n")
 	meta := map[string]string{}

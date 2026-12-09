@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DefaultMaxRounds leaves enough room for substantial research while keeping
@@ -83,7 +84,7 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 // Keys are normalized to lower case and at most one balanced pair of outer
 // quotes is stripped from values.
 func parseFrontmatter(text string) (map[string]string, string) {
-	norm := normalizeLineEndings(text)
+	norm := normalizeLineEndings(strings.TrimPrefix(text, "\xef\xbb\xbf"))
 	lines := strings.Split(norm, "\n")
 	meta := map[string]string{}
 	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
@@ -128,11 +129,17 @@ func sanitizeTools(tools []string) []string {
 	}
 	builtinName := Builtin().Name
 	out := make([]string, 0, len(tools))
+	seen := make(map[string]struct{}, len(tools))
 	for _, t := range tools {
 		t = strings.TrimSpace(t)
 		if t == "" || strings.EqualFold(t, builtinName) {
 			continue
 		}
+		key := strings.ToLower(t)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		out = append(out, t)
 	}
 	if len(out) == 0 {
@@ -148,7 +155,8 @@ func parseFile(path, source string) (*Definition, error) {
 	}
 	d := parseContent(string(data), source)
 	if d.Name == "" {
-		d.Name = strings.TrimSuffix(filepath.Base(path), ".md")
+		base := filepath.Base(path)
+		d.Name = strings.TrimSuffix(base, filepath.Ext(base))
 	}
 	d.Path = path
 	return d, nil
@@ -200,7 +208,7 @@ func LoadAll(userDir, projectDir string) []Definition {
 			return
 		}
 		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".md") {
 				continue
 			}
 			d, err := parseFile(filepath.Join(dir, e.Name()), source)
@@ -283,8 +291,17 @@ func Save(dir string, d Definition) error {
 		return err
 	}
 	tmp := tmpFile.Name()
-	defer os.Remove(tmp)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := tmpFile.WriteString(b.String()); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		return err
 	}
@@ -294,13 +311,20 @@ func Save(dir string, d Definition) error {
 	if err := os.Rename(tmp, path); err != nil {
 		if runtime.GOOS == "windows" {
 			_ = os.Chmod(path, 0o600)
-			_ = os.Remove(path)
-			if err2 := os.Rename(tmp, path); err2 == nil {
+			bak := fmt.Sprintf("%s.affer-save-%d.bak", path, time.Now().UnixNano())
+			if bakErr := os.Rename(path, bak); bakErr == nil {
+				if err2 := os.Rename(tmp, path); err2 != nil {
+					_ = os.Rename(bak, path)
+					return err2
+				}
+				_ = os.Remove(bak)
+				cleanup = false
 				return nil
 			}
 		}
 		return err
 	}
+	cleanup = false
 	return nil
 }
 

@@ -167,3 +167,11 @@ func TestSkillFrontmatterDisableKeyVariantsAndLineEndings(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitFrontmatterStripsUTF8BOM(t *testing.T) {
+	raw := "\xef\xbb\xbf---\r\nname: bom-skill\r\ndescription: Saved on Windows\r\ndisable-model-invocation: true\r\n---\r\nFollow steps."
+	sk := parseSkillContent("fallback-id", raw, "", "project")
+	if sk.Name != "bom-skill" || sk.Description != "Saved on Windows" || !sk.DisableModelInvocation || sk.Body != "Follow steps." {
+		t.Fatalf("BOM skill frontmatter parsed incorrectly: %+v", sk)
+	}
+}
