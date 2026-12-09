@@ -296,117 +296,17 @@ func registerGrep(r *Registry) {
 			}
 			searchErr = scanFileContextPre(searchCtx, root, re, litBytes, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
 		} else {
-			includePattern := ""
-			if include != "" {
-				inc := filepath.ToSlash(include)
-				if strings.Contains(inc, "/") {
-					includePattern = inc
-				} else {
-					includePattern = "**/" + inc
-				}
-			}
-			// Bounded parallel file scanning preserving deterministic walk order.
-			// Early-stop ceilings (for non-count modes) keep exact totals up to
-			// 1000 matching lines / 500 matching files while stopping huge-repo
-			// walks promptly once display limits are well exceeded.
-			earlyLineCap := max(headLimit*2+250, 1000)
-			earlyFileCap := max(headLimit+100, 500)
-			workers := runtime.NumCPU()
-			if workers < 2 {
-				workers = 2
-			}
-			if workers > 8 {
-				workers = 8
-			}
-
-			batchCtx, cancelBatch := context.WithCancel(searchCtx)
-			defer cancelBatch()
-
-			type scanFuture struct {
-				path string
-				done chan struct{}
-				res  fileMatchResult
-			}
-			sem := make(chan struct{}, workers)
-			queue := make(chan *scanFuture, workers*4)
-			var scanWG sync.WaitGroup
-
-			consumeDone := make(chan struct{})
-			var consumeErr error
-			go func() {
-				defer close(consumeDone)
-				for fut := range queue {
-					<-fut.done
-					if earlyStopped {
-						continue
-					}
-					if fut.res.err != nil {
-						if errors.Is(fut.res.err, fs.ErrPermission) || errors.Is(fut.res.err, fs.ErrNotExist) {
-							continue
-						}
-						if consumeErr == nil {
-							consumeErr = fut.res.err
-						}
-						cancelBatch()
-						continue
-					}
-					if !fut.res.matched {
-						continue
-					}
-					applyFileMatchResult(fut.path, fut.res, re, mode, &out, &count, &lines, headLimit, files, &displayFull, before, after)
-					if mode == "files" && len(files) >= earlyFileCap {
-						earlyStopped = true
-						cancelBatch()
-					} else if mode == "content" && (lines >= headLimit || displayFull) && count >= earlyLineCap {
-						earlyStopped = true
-						cancelBatch()
-					}
-				}
-			}()
-
-			searchErr = ctx.walker().Walk(batchCtx, paths.WalkRequest{
-				Root:           root,
-				Policy:         ctx.compilePathPolicy(),
-				Pattern:        includePattern,
-				IncludeIgnored: argBool(args, "include_ignored"),
-				MaxEntries:     maxWalkEntries,
-			}, func(e paths.WalkEntry) error {
-				if e.DirEntry.IsDir() {
-					return nil
-				}
-				if include != "" && !matchInclude(include, e.Rel) {
-					return nil
-				}
-				fut := &scanFuture{path: e.Abs, done: make(chan struct{})}
-				select {
-				case queue <- fut:
-				case <-batchCtx.Done():
-					return batchCtx.Err()
-				}
-				select {
-				case sem <- struct{}{}:
-					scanWG.Add(1)
-					go func(f *scanFuture) {
-						defer scanWG.Done()
-						defer func() { <-sem }()
-						defer close(f.done)
-						f.res = scanFileForGrep(batchCtx, f.path, re, litBytes, mode)
-					}(fut)
-				case <-batchCtx.Done():
-					close(fut.done)
-					return batchCtx.Err()
-				}
-				return nil
-			})
-			close(queue)
-			scanWG.Wait()
-			<-consumeDone
-			if earlyStopped && errors.Is(searchErr, context.Canceled) && searchCtx.Err() == nil {
-				searchErr = nil
-			}
-			if consumeErr != nil && searchErr == nil {
-				searchErr = consumeErr
-			}
+			earlyStopped, searchErr = grepDirectory(ctx, searchCtx, grepDirOpts{
+				root:           root,
+				include:        include,
+				includeIgnored: argBool(args, "include_ignored"),
+				re:             re,
+				litBytes:       litBytes,
+				mode:           mode,
+				headLimit:      headLimit,
+				before:         before,
+				after:          after,
+			}, &out, &count, &lines, files, &displayFull)
 		}
 		if searchErr != nil && !walkPartial(searchErr) {
 			return Result{IsErr: true, Output: out.String() + walkNote(searchErr)}
@@ -724,33 +624,7 @@ func registerLs(r *Registry) {
 			MaxMatches:       1001,
 			IncludeEmptyDirs: true,
 		}, func(e paths.WalkEntry) error {
-			slashRel := filepath.ToSlash(e.Rel)
-			parts := strings.Split(slashRel, "/")
-			for _, part := range parts {
-				if part == "" || part == "." || ignore[part] || skipDirs[part] {
-					return nil
-				}
-			}
-			cur := tree
-			limit := min(len(parts), maxDepth)
-			for i := 0; i < limit; i++ {
-				part := parts[i]
-				isLast := i == len(parts)-1
-				isDir := !isLast || e.DirEntry.IsDir()
-				child := cur.children[part]
-				if child == nil {
-					child = &lsNode{name: part, isDir: isDir, children: map[string]*lsNode{}}
-					if !isDir {
-						if fi, err := e.DirEntry.Info(); err == nil {
-							child.size = fi.Size()
-						}
-					}
-					cur.children[part] = child
-				} else if isDir {
-					child.isDir = true
-				}
-				cur = child
-			}
+			insertLsEntry(tree, e, maxDepth, ignore)
 			return nil
 		})
 		if errors.Is(walkErr, paths.ErrWalkMatchCap) {
@@ -827,5 +701,165 @@ func formatFileSize(size int64) string {
 		return fmt.Sprintf("%.1f MB", float64(size)/(1024*1024))
 	default:
 		return fmt.Sprintf("%.1f GB", float64(size)/(1024*1024*1024))
+	}
+}
+
+type grepDirOpts struct {
+	root           string
+	include        string
+	includeIgnored bool
+	re             *regexp.Regexp
+	litBytes       []byte
+	mode           string
+	headLimit      int
+	before         int
+	after          int
+}
+
+func grepDirectory(
+	ctx *Context,
+	searchCtx context.Context,
+	opts grepDirOpts,
+	out *strings.Builder,
+	count *int,
+	lines *int,
+	files map[string]bool,
+	displayFull *bool,
+) (bool, error) {
+	includePattern := ""
+	if opts.include != "" {
+		inc := filepath.ToSlash(opts.include)
+		if strings.Contains(inc, "/") {
+			includePattern = inc
+		} else {
+			includePattern = "**/" + inc
+		}
+	}
+	// Bounded parallel file scanning preserving deterministic walk order.
+	// Early-stop ceilings (for non-count modes) keep exact totals up to
+	// 1000 matching lines / 500 matching files while stopping huge-repo
+	// walks promptly once display limits are well exceeded.
+	earlyLineCap := max(opts.headLimit*2+250, 1000)
+	earlyFileCap := max(opts.headLimit+100, 500)
+	workers := min(8, max(2, runtime.NumCPU()))
+
+	batchCtx, cancelBatch := context.WithCancel(searchCtx)
+	defer cancelBatch()
+
+	type scanFuture struct {
+		path string
+		done chan struct{}
+		res  fileMatchResult
+	}
+	sem := make(chan struct{}, workers)
+	queue := make(chan *scanFuture, workers*4)
+	var scanWG sync.WaitGroup
+
+	earlyStopped := false
+	consumeDone := make(chan struct{})
+	var consumeErr error
+	go func() {
+		defer close(consumeDone)
+		for fut := range queue {
+			<-fut.done
+			if earlyStopped {
+				continue
+			}
+			if fut.res.err != nil {
+				if errors.Is(fut.res.err, fs.ErrPermission) || errors.Is(fut.res.err, fs.ErrNotExist) {
+					continue
+				}
+				if consumeErr == nil {
+					consumeErr = fut.res.err
+				}
+				cancelBatch()
+				continue
+			}
+			if !fut.res.matched {
+				continue
+			}
+			applyFileMatchResult(fut.path, fut.res, opts.re, opts.mode, out, count, lines, opts.headLimit, files, displayFull, opts.before, opts.after)
+			if opts.mode == "files" && len(files) >= earlyFileCap {
+				earlyStopped = true
+				cancelBatch()
+			} else if opts.mode == "content" && (*lines >= opts.headLimit || *displayFull) && *count >= earlyLineCap {
+				earlyStopped = true
+				cancelBatch()
+			}
+		}
+	}()
+
+	searchErr := ctx.walker().Walk(batchCtx, paths.WalkRequest{
+		Root:           opts.root,
+		Policy:         ctx.compilePathPolicy(),
+		Pattern:        includePattern,
+		IncludeIgnored: opts.includeIgnored,
+		MaxEntries:     maxWalkEntries,
+	}, func(e paths.WalkEntry) error {
+		if e.DirEntry.IsDir() {
+			return nil
+		}
+		if opts.include != "" && !matchInclude(opts.include, e.Rel) {
+			return nil
+		}
+		fut := &scanFuture{path: e.Abs, done: make(chan struct{})}
+		select {
+		case queue <- fut:
+		case <-batchCtx.Done():
+			return batchCtx.Err()
+		}
+		select {
+		case sem <- struct{}{}:
+			scanWG.Add(1)
+			go func(f *scanFuture) {
+				defer scanWG.Done()
+				defer func() { <-sem }()
+				defer close(f.done)
+				f.res = scanFileForGrep(batchCtx, f.path, opts.re, opts.litBytes, opts.mode)
+			}(fut)
+		case <-batchCtx.Done():
+			close(fut.done)
+			return batchCtx.Err()
+		}
+		return nil
+	})
+	close(queue)
+	scanWG.Wait()
+	<-consumeDone
+	if earlyStopped && errors.Is(searchErr, context.Canceled) && searchCtx.Err() == nil {
+		searchErr = nil
+	}
+	if consumeErr != nil && searchErr == nil {
+		searchErr = consumeErr
+	}
+	return earlyStopped, searchErr
+}
+
+func insertLsEntry(tree *lsNode, e paths.WalkEntry, maxDepth int, ignore map[string]bool) {
+	parts := strings.Split(filepath.ToSlash(e.Rel), "/")
+	for _, part := range parts {
+		if part == "" || part == "." || ignore[part] || skipDirs[part] {
+			return
+		}
+	}
+	cur := tree
+	limit := min(len(parts), maxDepth)
+	for i := 0; i < limit; i++ {
+		part := parts[i]
+		isLast := i == len(parts)-1
+		isDir := !isLast || e.DirEntry.IsDir()
+		child := cur.children[part]
+		if child == nil {
+			child = &lsNode{name: part, isDir: isDir, children: map[string]*lsNode{}}
+			if !isDir {
+				if fi, err := e.DirEntry.Info(); err == nil {
+					child.size = fi.Size()
+				}
+			}
+			cur.children[part] = child
+		} else if isDir {
+			child.isDir = true
+		}
+		cur = child
 	}
 }

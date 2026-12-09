@@ -673,6 +673,45 @@ func (e *Engine) EvaluateNonInteractive(call ToolCall, preview string) Decision 
 	return e.evaluate(call, preview, false, nil)
 }
 
+type evalAskFunc func(call ToolCall, preview string) (Tier, error)
+
+type evalPolicy struct {
+	mode           Mode
+	rules          Rules
+	bashAllow      []string
+	toolModes      map[string]Mode
+	root           string
+	sessionAllowed bool
+	askFn          evalAskFunc
+	env            matchEnv
+}
+
+func (e *Engine) snapshotPolicy(call ToolCall, allowAsk bool, askOverride evalAskFunc) evalPolicy {
+	e.mu.RLock()
+	pol := evalPolicy{
+		mode:      normalizeMode(e.Cfg.Mode),
+		rules:     e.Cfg.Rules,
+		bashAllow: e.Cfg.BashAllow,
+		toolModes: e.Cfg.ToolModes,
+		root:      e.Cfg.Root,
+		askFn:     e.AskFn,
+	}
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
+	if e.Session != nil {
+		pol.sessionAllowed = e.Session.Allowed[sessionCallKey(call)]
+	}
+	e.mu.RUnlock()
+
+	if askOverride != nil {
+		pol.askFn = askOverride
+	}
+	if !allowAsk {
+		pol.askFn = nil
+	}
+	pol.env = newMatchEnv(pol.root, addDirs)
+	return pol
+}
+
 func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverride func(call ToolCall, preview string) (Tier, error)) (decision Decision) {
 	call.Tool = canonicalTool(call.Tool)
 	var allowedPaths []string
@@ -681,95 +720,31 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverr
 			decision.AllowedPaths = allowedPaths
 		}
 	}()
-	e.mu.RLock()
-	mode := normalizeMode(e.Cfg.Mode)
-	rules := e.Cfg.Rules
-	bashAllow := e.Cfg.BashAllow
-	toolModes := e.Cfg.ToolModes
-	root := e.Cfg.Root
-	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
-	sessionAllowed := false
-	if e.Session != nil {
-		sessionAllowed = e.Session.Allowed[sessionCallKey(call)]
-	}
-	askFn := e.AskFn
-	e.mu.RUnlock()
-	if askOverride != nil {
-		askFn = askOverride
-	}
-	if !allowAsk {
-		askFn = nil
-	}
-	env := newMatchEnv(root, addDirs)
+	pol := e.snapshotPolicy(call, allowAsk, askOverride)
 
 	// 1. Explicit deny rules always apply, including bypassPermissions.
-	// Bypass removes prompts and sandbox friction; it must not silently
-	// override a user's explicit prohibition.
-	for _, r := range rules.Deny {
-		rt, rs := parseRule(r)
-		rt = restrictedTool(rt, call.Tool)
-		if applies, _ := matchRule(env, rt, "", call); !applies {
-			continue
-		}
-		if rs == "" {
-			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
-		}
-		// Bash deny rules inspect every segment of a chained command; path
-		// deny rules match canonical relative and absolute forms.
-		if rt == "bash" || rt == "run_shell" {
-			if bashDenyMatches(rs, argStr(call.Args, "command")) {
-				return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
-			}
-			continue
-		}
-		if specMatches(env, rt, rs, call) {
-			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
-		}
+	if dec, ok := matchDenyRules(pol.env, pol.rules.Deny, call); ok {
+		return dec
 	}
 	// A boundary prompt must never turn a plan-mode mutation into an allow.
-	if mode == ModePlan && !readOnly(call.Tool) {
+	if pol.mode == ModePlan && !readOnly(call.Tool) {
 		return Decision{Tier: TierDeny, Reason: "plan mode denies mutating tools"}
 	}
 
-	// 1b. Workspace boundary: a resolved path outside Root (and outside any
-	// additional directory) needs explicit approval; without a prompt it is
-	// denied. This runs before bypassPermissions: bypass removes prompts, it
-	// does not widen the workspace.
-	if outside := e.outsidePaths(call, env); len(outside) > 0 {
-		allGranted := true
-		e.mu.RLock()
-		for _, path := range outside {
-			if e.Session == nil || !e.Session.Allowed[outsidePathKey(call.Tool, path)] {
-				allGranted = false
-				break
-			}
-		}
-		e.mu.RUnlock()
-		if allGranted {
-			allowedPaths = outside
-		} else {
-			if askFn != nil {
-				if tier, err := askFn(call, preview); err == nil && tier >= TierAllowOnce {
-					allowedPaths = outside
-					if tier == TierAllowSession {
-						for _, path := range outside {
-							e.AddSessionAllow(outsidePathKey(call.Tool, path))
-						}
-						e.AllowSessionCall(call)
-					}
-					return Decision{Tier: tier, Reason: "outside workspace (approved for this call): " + outside[0]}
-				}
-			}
-			return Decision{Tier: TierDeny, Reason: "path outside workspace: " + outside[0]}
-		}
+	// 1b. Workspace boundary runs before bypassPermissions: bypass removes
+	// prompts, it does not widen the workspace.
+	if pathsOut, dec, decided := e.checkWorkspaceBoundary(call, preview, pol.env, pol.askFn); decided {
+		allowedPaths = pathsOut
+		return dec
+	} else if len(pathsOut) > 0 {
+		allowedPaths = pathsOut
 	}
 
-	// 2. bypass
-	if mode == ModeBypass {
+	// 2. Mode short-circuits (bypass and plan).
+	if pol.mode == ModeBypass {
 		return Decision{Tier: TierAllowUser, Reason: "bypassPermissions mode"}
 	}
-	// 2. plan mode: only read-only tools
-	if mode == ModePlan {
+	if pol.mode == ModePlan {
 		if readOnly(call.Tool) {
 			return Decision{Tier: TierAllowSession, Reason: "plan mode read-only"}
 		}
@@ -778,8 +753,105 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverr
 
 	injection := call.Tool == "bash" && tools.HasBashInjection(argStr(call.Args, "command"))
 
-	// 4. Explicit ask rules (deny was handled above).
-	for _, r := range rules.Ask {
+	// 3. Explicit ask rules and saved tool-output fast path.
+	if dec, ok := e.matchAskRules(pol.env, pol.rules.Ask, call, preview, injection, pol.askFn); ok {
+		return dec
+	}
+	if call.Tool == "read" && tools.IsToolOutputFile(tools.ResolvePath(pol.root, argStr(call.Args, "path"))) {
+		return Decision{Tier: TierAllowOnce, Reason: "saved tool output"}
+	}
+	if dec, ok := matchAllowRules(pol.env, pol.rules.Allow, call, injection); ok {
+		return dec
+	}
+
+	// 4. Shell injection forces interactive prompt or denial.
+	if injection {
+		if pol.askFn == nil {
+			return Decision{Tier: TierDeny, Reason: "shell injection detected and non-interactive"}
+		}
+		return e.askInteractive(pol.askFn, call, preview, "injection prompt")
+	}
+
+	// 5. Session allow, mode fallbacks, per-tool mode, and bashAllow patterns.
+	if dec, ok := matchFallbackPolicy(pol, call); ok {
+		return dec
+	}
+
+	// 6. Interactive ask.
+	if pol.askFn == nil {
+		return Decision{Tier: TierDeny, Reason: "non-interactive: no AskFn"}
+	}
+	return e.askInteractive(pol.askFn, call, preview, "user decision")
+}
+
+func matchDenyRules(env matchEnv, denyRules []string, call ToolCall) (Decision, bool) {
+	for _, r := range denyRules {
+		rt, rs := parseRule(r)
+		rt = restrictedTool(rt, call.Tool)
+		if applies, _ := matchRule(env, rt, "", call); !applies {
+			continue
+		}
+		if rs == "" {
+			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}, true
+		}
+		// Bash deny rules inspect every segment of a chained command; path
+		// deny rules match canonical relative and absolute forms.
+		if rt == "bash" || rt == "run_shell" {
+			if bashDenyMatches(rs, argStr(call.Args, "command")) {
+				return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}, true
+			}
+			continue
+		}
+		if specMatches(env, rt, rs, call) {
+			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}, true
+		}
+	}
+	return Decision{}, false
+}
+
+func (e *Engine) allOutsidePathsGranted(tool string, outside []string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.Session == nil {
+		return false
+	}
+	for _, path := range outside {
+		if !e.Session.Allowed[outsidePathKey(tool, path)] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) checkWorkspaceBoundary(call ToolCall, preview string, env matchEnv, askFn evalAskFunc) (allowedPaths []string, dec Decision, decided bool) {
+	outside := e.outsidePaths(call, env)
+	if len(outside) == 0 {
+		return nil, Decision{}, false
+	}
+	if e.allOutsidePathsGranted(call.Tool, outside) {
+		return outside, Decision{}, false
+	}
+	if askFn == nil {
+		return nil, Decision{Tier: TierDeny, Reason: "path outside workspace: " + outside[0]}, true
+	}
+	tier, err := askFn(call, preview)
+	if err != nil || tier < TierAllowOnce {
+		return nil, Decision{Tier: TierDeny, Reason: "path outside workspace: " + outside[0]}, true
+	}
+	if tier == TierAllowSession {
+		for _, path := range outside {
+			e.AddSessionAllow(outsidePathKey(call.Tool, path))
+		}
+		e.AllowSessionCall(call)
+	}
+	return outside, Decision{Tier: tier, Reason: "outside workspace (approved for this call): " + outside[0]}, true
+}
+
+func (e *Engine) matchAskRules(env matchEnv, askRules []string, call ToolCall, preview string, injection bool, askFn evalAskFunc) (Decision, bool) {
+	if injection {
+		return Decision{}, false
+	}
+	for _, r := range askRules {
 		rt, rs := parseRule(r)
 		rt = restrictedTool(rt, call.Tool)
 		applies, matched := matchRule(env, rt, rs, call)
@@ -788,75 +860,62 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverr
 			// in a chain ("echo ok && rm x"); only allow rules refuse chains.
 			matched = bashDenyMatches(rs, argStr(call.Args, "command"))
 		}
-		if applies && (rs == "" || matched) && !injection {
-			if askFn != nil {
-				return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
-			}
-			return Decision{Tier: TierAsk, Reason: "matched ask rule: " + r}
+		if !applies || (rs != "" && !matched) {
+			continue
 		}
+		if askFn != nil {
+			return e.askInteractive(askFn, call, preview, "matched ask rule: "+r), true
+		}
+		return Decision{Tier: TierAsk, Reason: "matched ask rule: " + r}, true
 	}
-	if call.Tool == "read" && tools.IsToolOutputFile(tools.ResolvePath(root, argStr(call.Args, "path"))) {
-		return Decision{Tier: TierAllowOnce, Reason: "saved tool output"}
+	return Decision{}, false
+}
+
+func matchAllowRules(env matchEnv, allowRules []string, call ToolCall, injection bool) (Decision, bool) {
+	if injection {
+		return Decision{}, false // injection forces a prompt, bypassing allow rules
 	}
-	// allow rules: for patch, require ALL paths matched; injection bypasses allow
-	for _, r := range rules.Allow {
+	for _, r := range allowRules {
 		rt, rs := parseRule(r)
 		applies, matched := matchRule(env, rt, rs, call)
 		if !applies || (rs != "" && !matched) {
 			continue
 		}
-		if injection {
-			continue // injection forces a prompt, bypassing allow rules
-		}
 		if rt == "patch" && len(patchPathsForCall(call)) > 0 {
 			if allPatchPathsAllowed(env, r, call) {
-				return Decision{Tier: TierAllowOnce, Reason: "matched allow rule (all paths): " + r}
+				return Decision{Tier: TierAllowOnce, Reason: "matched allow rule (all paths): " + r}, true
 			}
 			continue
 		}
-		return Decision{Tier: TierAllowOnce, Reason: "matched allow rule: " + r}
+		return Decision{Tier: TierAllowOnce, Reason: "matched allow rule: " + r}, true
 	}
+	return Decision{}, false
+}
 
-	// 4. injection forces interactive prompt or denial
-	if injection {
-		if askFn == nil {
-			return Decision{Tier: TierDeny, Reason: "shell injection detected and non-interactive"}
-		}
-		return e.askInteractive(askFn, call, preview, "injection prompt")
+func matchFallbackPolicy(pol evalPolicy, call ToolCall) (Decision, bool) {
+	if pol.sessionAllowed {
+		return Decision{Tier: TierAllowSession, Reason: "session-allowed tool"}, true
 	}
-
-	// 5. session allow set
-	if sessionAllowed {
-		return Decision{Tier: TierAllowSession, Reason: "session-allowed tool"}
+	if pol.mode == ModeAcceptEdits && acceptEditTool(call.Tool) {
+		return Decision{Tier: TierAllowSession, Reason: "acceptEdits mode"}, true
 	}
-	// acceptEdits auto-allows safe editing tools
-	if mode == ModeAcceptEdits && acceptEditTool(call.Tool) {
-		return Decision{Tier: TierAllowSession, Reason: "acceptEdits mode"}
-	}
-	// per-tool mode fallback
-	if m, ok := toolModes[strings.ToLower(call.Tool)]; ok {
+	if m, ok := pol.toolModes[strings.ToLower(call.Tool)]; ok {
 		switch normalizeMode(m) {
 		case ModeBypass, ModeAcceptEdits:
-			return Decision{Tier: TierAllowSession, Reason: "per-tool mode " + string(m)}
+			return Decision{Tier: TierAllowSession, Reason: "per-tool mode " + string(m)}, true
 		case ModePlan:
-			return Decision{Tier: TierDeny, Reason: "per-tool plan mode"}
+			return Decision{Tier: TierDeny, Reason: "per-tool plan mode"}, true
 		}
 	}
-	// bashAllow patterns
 	if call.Tool == "bash" {
 		cmd := argStr(call.Args, "command")
-		for _, pat := range bashAllow {
+		for _, pat := range pol.bashAllow {
 			if bashPrefixMatches(pat, cmd) {
-				return Decision{Tier: TierAllowSession, Reason: "bashAllow pattern " + pat}
+				return Decision{Tier: TierAllowSession, Reason: "bashAllow pattern " + pat}, true
 			}
 		}
 	}
-
-	// 6. interactive ask
-	if askFn == nil {
-		return Decision{Tier: TierDeny, Reason: "non-interactive: no AskFn"}
-	}
-	return e.askInteractive(askFn, call, preview, "user decision")
+	return Decision{}, false
 }
 
 // Restrictive capability rules cover alternate tools for the same operation.

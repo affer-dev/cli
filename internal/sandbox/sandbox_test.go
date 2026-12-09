@@ -44,6 +44,13 @@ func TestParseMode(t *testing.T) {
 }
 
 func TestBuildBwrapArgsTable(t *testing.T) {
+	// BuildBwrapArgs skips non-existent ExtraWritable paths on Linux so bwrap
+	// does not fail mounting missing optional cache dirs; use a real temp dir
+	// so the --bind assertion is portable across Linux and macOS.
+	extraCache := filepath.Join(t.TempDir(), "go-build")
+	if err := os.MkdirAll(extraCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name      string
 		spec      Spec
@@ -57,7 +64,7 @@ func TestBuildBwrapArgsTable(t *testing.T) {
 				WorkspaceRoot: "/home/dev/repo",
 				Mode:          ModeWorkspaceWrite,
 				AllowNetwork:  false,
-				ExtraWritable: []string{"/home/dev/.cache/go-build"},
+				ExtraWritable: []string{extraCache},
 				Command:       "bash",
 				Args:          []string{"-c", "go test ./..."},
 			},
@@ -70,7 +77,7 @@ func TestBuildBwrapArgsTable(t *testing.T) {
 				"--new-session",
 				"--unshare-net",
 				"--bind /home/dev/repo /home/dev/repo",
-				"--bind /home/dev/.cache/go-build /home/dev/.cache/go-build",
+				"--bind " + extraCache + " " + extraCache,
 				"-- bash -c go test ./...",
 			},
 		},
