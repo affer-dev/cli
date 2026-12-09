@@ -228,7 +228,7 @@ func Assemble(ctx context.Context, opts Options) (*Runtime, error) {
 	spec := loadHarness()
 	loadedSkills := LoadSkills(root)
 
-	memLoader := MemoryLoader(cfg, opts.AdditionalDirs...)
+	memLoader := MemoryLoaderWithDataDir(cfg, dataDir, opts.AdditionalDirs...)
 
 	lspWrite := LSPOnWriteFn(lspMgr)
 	diagFn := LSPDiagnosticsFn(lspMgr)
@@ -1008,16 +1008,24 @@ func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, strin
 
 // MemoryLoader returns the shared AFFER.md/CLAUDE.md memory loader for cfg.
 func MemoryLoader(cfg *config.Config, extraDirs ...string) func(string) ([]afercontext.MemoryFile, error) {
+	return MemoryLoaderWithDataDir(cfg, EffectiveDataDir("", cfg), extraDirs...)
+}
+
+// MemoryLoaderWithDataDir returns the shared memory loader bound to a specific dataDir
+// for persistent cross-session project memories.
+func MemoryLoaderWithDataDir(cfg *config.Config, dataDir string, extraDirs ...string) func(string) ([]afercontext.MemoryFile, error) {
 	var ctxPaths, addDirs []string
 	if cfg != nil {
 		ctxPaths = cfg.ContextPaths
 		addDirs = append(addDirs, cfg.Permissions.AdditionalDirectories...)
 	}
 	addDirs = append(addDirs, extraDirs...)
+	effDataDir := EffectiveDataDir(dataDir, cfg)
 	return func(r string) ([]afercontext.MemoryFile, error) {
 		return afercontext.Load(afercontext.Options{
 			Root:           r,
 			Home:           paths.GlobalConfigDir(),
+			DataDir:        effDataDir,
 			ContextPaths:   ctxPaths,
 			AdditionalDirs: addDirs,
 		})

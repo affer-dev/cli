@@ -433,14 +433,81 @@ func init() {
 			},
 		},
 		{
-			Name: "memory", Category: "Context", Source: SourceBuiltin, Desc: "show loaded memory files",
-			Usage: "/memory", Busy: BusyAllow,
+			Name: "memory", Aliases: []string{"remember"}, Category: "Context", Source: SourceBuiltin, Desc: "show loaded memory files",
+			Usage: "/memory [list|add <note>|forget <index|text>|clear]", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
-				if mc, ok := asModal(c); ok && p.Args == "" {
-					mc.OpenModal("info:memory")
+				args := strings.TrimSpace(p.Args)
+				if p.Name == "remember" {
+					pmc, ok := c.(ProjectMemoryController)
+					if !ok {
+						c.NotImplemented(p.Name)
+						return
+					}
+					if args == "" {
+						c.Print("usage: /remember <note>")
+						return
+					}
+					idx, err := pmc.ProjectMemoryAdd(args)
+					if err != nil {
+						c.Print("memory error: " + err.Error())
+						return
+					}
+					c.Print(fmt.Sprintf("saved project memory #%d: %s", idx, args))
 					return
 				}
-				c.Print(c.MemorySummary())
+				if args == "" {
+					if mc, ok := asModal(c); ok {
+						mc.OpenModal("info:memory")
+						return
+					}
+					c.Print(c.MemorySummary())
+					return
+				}
+				fields := strings.Fields(args)
+				sub := strings.ToLower(fields[0])
+				rest := strings.TrimSpace(strings.TrimPrefix(args, fields[0]))
+				if sub == "list" {
+					c.Print(c.MemorySummary())
+					return
+				}
+				pmc, ok := c.(ProjectMemoryController)
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				switch sub {
+				case "add":
+					if rest == "" {
+						c.Print("usage: /memory add <note>")
+						return
+					}
+					idx, err := pmc.ProjectMemoryAdd(rest)
+					if err != nil {
+						c.Print("memory error: " + err.Error())
+						return
+					}
+					c.Print(fmt.Sprintf("saved project memory #%d: %s", idx, rest))
+				case "forget", "rm", "remove", "delete":
+					if rest == "" {
+						c.Print("usage: /memory forget <index|substring>")
+						return
+					}
+					removed, err := pmc.ProjectMemoryForget(rest)
+					if err != nil {
+						c.Print("memory error: " + err.Error())
+						return
+					}
+					c.Print("forgot project memory: " + removed)
+				case "clear":
+					n, err := pmc.ProjectMemoryClear()
+					if err != nil {
+						c.Print("memory error: " + err.Error())
+						return
+					}
+					c.Print(fmt.Sprintf("cleared %d project memory entry(s)", n))
+				default:
+					c.Print("usage: /memory [list|add <note>|forget <index|substring>|clear]")
+				}
 			},
 		},
 		{
@@ -1286,6 +1353,14 @@ func cacheHitSuffix(c Controller, cache int64) string {
 		s += fmt.Sprintf(", saved $%.4f", saved)
 	}
 	return s + ")"
+}
+
+// ProjectMemoryController lets /memory and /remember manage durable project notes.
+type ProjectMemoryController interface {
+	ProjectMemoryList() ([]string, string, error)
+	ProjectMemoryAdd(note string) (int, error)
+	ProjectMemoryForget(selector string) (string, error)
+	ProjectMemoryClear() (int, error)
 }
 
 // TelemetryController lets /telemetry inspect and change the live policy.

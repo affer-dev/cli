@@ -23,11 +23,12 @@ type MemoryFile struct {
 
 // Options configure loading.
 type Options struct {
-	Root            string
-	Home            string // user config dir (e.g. ~/.config/affer)
-	AdditionalDirs  []string
-	ContextPaths    []string
-	MaxImportDepth  int
+	Root           string
+	Home           string // user config dir (e.g. ~/.config/affer)
+	DataDir        string // persistent data dir for project-scoped cross-session memory
+	AdditionalDirs []string
+	ContextPaths   []string
+	MaxImportDepth int
 }
 
 // Load builds the memory hierarchy deduplicated by resolved path.
@@ -96,6 +97,17 @@ func Load(opts Options) ([]MemoryFile, error) {
 	// 4. additional dirs
 	for _, d := range opts.AdditionalDirs {
 		add(filepath.Join(d, "AFFER.md"), "additional")
+	}
+	// 5. persistent cross-session project memory (stored under DataDir so git status stays clean)
+	if opts.Root != "" && strings.TrimSpace(opts.DataDir) != "" {
+		pm := NewProjectMemoryStore(opts.DataDir, opts.Root)
+		if rendered := pm.Render(); rendered != "" {
+			out = append(out, MemoryFile{
+				Path:    pm.Path(),
+				Content: rendered,
+				Source:  "project-memory",
+			})
+		}
 	}
 	return out, nil
 }

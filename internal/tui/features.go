@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
+	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
@@ -584,4 +585,28 @@ func (a *App) BuildReviewPrompt(target string) (string, error) {
 	}
 	b.WriteString("\n```")
 	return b.String(), nil
+}
+
+// --- /memory & /remember ---
+
+func (a *App) projectMemoryStore() *afercontext.ProjectMemoryStore {
+	return afercontext.NewProjectMemoryStore(a.dataDir, a.Root)
+}
+
+func (a *App) ProjectMemoryList() ([]string, string, error) {
+	st := a.projectMemoryStore()
+	items, err := st.List()
+	return items, st.Path(), err
+}
+
+func (a *App) ProjectMemoryAdd(note string) (int, error) {
+	return a.projectMemoryStore().Add(note)
+}
+
+func (a *App) ProjectMemoryForget(selector string) (string, error) {
+	return a.projectMemoryStore().Forget(selector)
+}
+
+func (a *App) ProjectMemoryClear() (int, error) {
+	return a.projectMemoryStore().Clear()
 }

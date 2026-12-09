@@ -469,7 +469,7 @@ func (a *App) askFn() func([]tools.AskQuestion) ([]tools.AskAnswer, error) {
 // --- memory / hooks / mcp ---
 
 func (a *App) memoryLoader() func(string) ([]afercontext.MemoryFile, error) {
-	return runtime.MemoryLoader(a.Cfg)
+	return runtime.MemoryLoaderWithDataDir(a.Cfg, a.dataDir)
 }
 
 func parseConfigHooks(raw map[string]any) []hooks.Hook {
@@ -1361,13 +1361,25 @@ func (a *App) AddDir(dir string) error {
 
 func (a *App) MemorySummary() string {
 	files, err := a.memoryLoader()(a.Root)
-	if err != nil || len(files) == 0 {
+	notes, _, _ := a.ProjectMemoryList()
+	if (err != nil || len(files) == 0) && len(notes) == 0 {
 		return "no memory files loaded"
 	}
 	var b strings.Builder
-	b.WriteString("memory files:\n")
-	for _, f := range files {
-		fmt.Fprintf(&b, "  [%s] %s\n", f.Source, f.Path)
+	if err == nil && len(files) > 0 {
+		b.WriteString("memory files:\n")
+		for _, f := range files {
+			fmt.Fprintf(&b, "  [%s] %s\n", f.Source, f.Path)
+		}
+	}
+	if len(notes) > 0 {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("saved project memories:\n")
+		for i, n := range notes {
+			fmt.Fprintf(&b, "  %d. %s\n", i+1, n)
+		}
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
