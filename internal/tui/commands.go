@@ -217,6 +217,39 @@ func init() {
 			},
 		},
 		{
+			Name: "review", Category: "Project", Source: SourceBuiltin,
+			Desc:  "review git changes for bugs, races, security, and missing tests",
+			Usage: "/review [staged|unstaged|<base-ref>]", ArgHint: "[staged|unstaged|<base-ref>]",
+			Busy: BusyQueue,
+			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
+				return FilterArgCandidates([]ArgCandidate{
+					{Value: "staged", Desc: "review staged changes (git diff --cached)"},
+					{Value: "unstaged", Desc: "review unstaged working-tree changes"},
+					{Value: "HEAD~1", Desc: "review commits since HEAD~1"},
+					{Value: "main", Desc: "review branch diff against main"},
+				}, prefix)
+			},
+			Execute: func(p ParsedInput, c Controller) {
+				rc, ok := c.(interface {
+					BuildReviewPrompt(target string) (string, error)
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				prompt, err := rc.BuildReviewPrompt(strings.TrimSpace(p.Args))
+				if err != nil {
+					c.Print("review failed: " + err.Error())
+					return
+				}
+				if prompt == "" {
+					c.Print("nothing to review (no matching git changes)")
+					return
+				}
+				submitOrQueue(c, prompt)
+			},
+		},
+		{
 			Name: "diff", Category: "Project", Source: SourceBuiltin, Desc: "show git diff or workspace changes",
 			Usage: "/diff", Busy: BusyAllow,
 			Execute: func(_ ParsedInput, c Controller) {

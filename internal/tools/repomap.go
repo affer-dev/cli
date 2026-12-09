@@ -18,6 +18,7 @@ func registerRepoMap(r *Registry) {
 		Params: objSchema(map[string]any{
 			"path":   strP("Optional subdirectory relative to project root to scope the map"),
 			"query":  strP("Optional keyword or symbol name to prioritize matching files"),
+			"symbol": strP("Optional symbol name or substring to look up definitions and referencing files from the cached index"),
 			"budget": map[string]any{"type": "integer", "description": "Token budget (default 1500, range 50..8000)"},
 		}),
 	}, func(ctx *Context, args map[string]any) Result {
@@ -59,7 +60,7 @@ func registerRepoMap(r *Registry) {
 			dataDir = defaultDataDirFallback()
 		}
 
-		rm, err := index.Build(ctx.GoContext(), index.Options{
+		idxOpts := index.Options{
 			Root:         ctx.Root,
 			DataDir:      dataDir,
 			BudgetTokens: budget,
@@ -68,7 +69,22 @@ func registerRepoMap(r *Registry) {
 			Query:        argStr(args, "query"),
 			Policy:       ctx.compilePathPolicy(),
 			Walker:       ctx.walker(),
-		})
+		}
+		if sym := strings.TrimSpace(argStr(args, "symbol")); sym != "" {
+			res, err := index.LookupSymbol(ctx.GoContext(), idxOpts, sym)
+			if err != nil {
+				return Result{IsErr: true, Output: "repomap: " + err.Error()}
+			}
+			if res.Rendered == "" {
+				return Result{Output: fmt.Sprintf("no symbols matching %q found in index (%d files scanned)", sym, res.TotalFiles)}
+			}
+			return Result{
+				Output: fmt.Sprintf("%s\n\n[repomap symbol: %d match(es) across %d files, cache hits=%d misses=%d]",
+					res.Rendered, len(res.Matches), res.TotalFiles, res.CacheHits, res.CacheMisses),
+			}
+		}
+
+		rm, err := index.Build(ctx.GoContext(), idxOpts)
 		if err != nil {
 			return Result{IsErr: true, Output: "repomap: " + err.Error()}
 		}

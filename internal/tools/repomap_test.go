@@ -116,3 +116,45 @@ func TestRepoMapDefaultDataDirFallbackPopulatesCache(t *testing.T) {
 		t.Fatalf("expected at least one cache file in %s", cacheDir)
 	}
 }
+
+func TestRepoMapSymbolTool(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/symtool\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "engine.go"), []byte("package main\ntype Engine struct{}\nfunc StartEngine() *Engine { return &Engine{} }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "caller.go"), []byte("package main\nfunc Run() { _ = StartEngine() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := &Context{
+		Root:      root,
+		DataDir:   dataDir,
+		MapBudget: 1000,
+	}
+	reg := NewRegistry()
+
+	// Exact symbol lookup.
+	res := reg.Run(ctx, "repomap", `{"symbol":"StartEngine"}`)
+	if res.IsErr {
+		t.Fatalf("repomap symbol lookup failed: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "StartEngine") || !strings.Contains(res.Output, "engine.go") {
+		t.Fatalf("expected StartEngine definition in output:\n%s", res.Output)
+	}
+	if !strings.Contains(res.Output, "[repomap symbol:") {
+		t.Fatalf("expected symbol lookup footer in output:\n%s", res.Output)
+	}
+
+	// Missing symbol returns clean non-error message.
+	miss := reg.Run(ctx, "repomap", `{"symbol":"DoesNotExistSymbolXYZ"}`)
+	if miss.IsErr {
+		t.Fatalf("missing symbol should not error: %s", miss.Output)
+	}
+	if !strings.Contains(miss.Output, "no symbols matching") {
+		t.Fatalf("expected clean no-match message, got:\n%s", miss.Output)
+	}
+}

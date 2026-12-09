@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/paths"
@@ -427,4 +429,102 @@ func (a *App) AppendFeedback(text string) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+// --- /review ---
+
+const maxReviewDiffBytes = 24000
+
+// BuildReviewPrompt gathers a bounded git diff for target ("", "staged",
+// "unstaged", or a base ref such as "main" / "HEAD~1") and builds a focused
+// code-review prompt to submit through the normal turn pipeline (DECISIONS D3).
+// Returns ("", nil) when there are no matching changes to review.
+func (a *App) BuildReviewPrompt(target string) (string, error) {
+	root := a.Root
+	if strings.TrimSpace(root) == "" {
+		root = "."
+	}
+	target = strings.TrimSpace(target)
+	var diffArgs []string
+	var scopeLabel string
+	switch strings.ToLower(target) {
+	case "":
+		scopeLabel = "working tree + staged changes (git diff HEAD)"
+		diffArgs = []string{"diff", "HEAD"}
+	case "staged", "--staged", "cached":
+		scopeLabel = "staged changes (git diff --cached)"
+		diffArgs = []string{"diff", "--cached"}
+	case "unstaged", "working":
+		scopeLabel = "unstaged working-tree changes (git diff)"
+		diffArgs = []string{"diff"}
+	default:
+		if strings.HasPrefix(target, "-") {
+			return "", fmt.Errorf("invalid review target %q (expected staged, unstaged, or a git ref)", target)
+		}
+		scopeLabel = fmt.Sprintf("branch diff (%s...HEAD)", target)
+		diffArgs = []string{"diff", target + "...HEAD"}
+	}
+
+	runGit := func(args ...string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = root
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	diffText, err := runGit(diffArgs...)
+	if err != nil && target == "" {
+		// Unborn HEAD (brand-new repo with no commits yet): combine cached + unstaged.
+		cached, cerr := runGit("diff", "--cached")
+		unstaged, uerr := runGit("diff")
+		if cerr == nil || uerr == nil {
+			diffText = strings.TrimSpace(cached + "\n" + unstaged)
+			err = nil
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s", strings.TrimSpace(diffText))
+	}
+	diffText = strings.TrimSpace(diffText)
+	if diffText == "" {
+		return "", nil
+	}
+
+	statArgs := append([]string(nil), diffArgs...)
+	statArgs = append(statArgs, "--stat")
+	statText, _ := runGit(statArgs...)
+	statText = strings.TrimSpace(statText)
+
+	truncated := false
+	if len(diffText) > maxReviewDiffBytes {
+		cut := maxReviewDiffBytes
+		for cut > 0 && !utf8.RuneStart(diffText[cut]) {
+			cut--
+		}
+		diffText = diffText[:cut]
+		truncated = true
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Review the following %s for:\n", scopeLabel)
+	b.WriteString("1. Correctness bugs, edge cases, and logic regressions\n")
+	b.WriteString("2. Concurrency and race conditions\n")
+	b.WriteString("3. Security, trust-boundary, or sandbox issues\n")
+	b.WriteString("4. Performance regressions\n")
+	b.WriteString("5. Missing or weak tests\n\n")
+	b.WriteString("Prioritize findings by severity with exact file paths and line numbers. If no issues are found, say so clearly.\n")
+	if statText != "" {
+		b.WriteString("\nDiff summary:\n```\n")
+		b.WriteString(statText)
+		b.WriteString("\n```\n")
+	}
+	b.WriteString("\nDiff:\n```diff\n")
+	b.WriteString(diffText)
+	if truncated {
+		b.WriteString("\n[... diff truncated at 24 KiB; use read or git diff to inspect remaining files ...]")
+	}
+	b.WriteString("\n```")
+	return b.String(), nil
 }
