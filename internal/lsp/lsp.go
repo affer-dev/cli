@@ -124,9 +124,16 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 
 func (t *tailBuffer) String(wait bool) string {
 	if wait && t.done != nil {
+		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-t.done:
-		case <-time.After(250 * time.Millisecond):
+		case <-timer.C:
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 	}
 	t.mu.Lock()
@@ -244,19 +251,50 @@ func (c *Conn) readLoop() {
 	}
 }
 
-const lspMaxFrameBytes = 32 << 20 // 32 MB
+const (
+	lspMaxFrameBytes      = 32 << 20 // 32 MB
+	lspMaxHeaderLineBytes = 8 << 10  // 8 KiB per header line
+	lspMaxHeaderLines     = 64
+)
+
+func readHeaderLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", fmt.Errorf("lsp: header line exceeds %d-byte limit", maxBytes)
+		}
+		if err == nil {
+			if len(buf) == 0 {
+				return string(frag), nil
+			}
+			buf = append(buf, frag...)
+			return string(buf), nil
+		}
+		if err == bufio.ErrBufferFull {
+			buf = append(buf, frag...)
+			continue
+		}
+		return "", err
+	}
+}
 
 // readFrame reads one Content-Length framed message, byte-exact.
 func readFrame(r *bufio.Reader) ([]byte, error) {
 	contentLength := -1
-	for headerCount := 0; headerCount < 64; headerCount++ {
-		line, err := r.ReadString('\n')
+	foundEnd := false
+	for headerCount := 0; headerCount <= lspMaxHeaderLines; headerCount++ {
+		line, err := readHeaderLine(r, lspMaxHeaderLineBytes)
 		if err != nil {
 			return nil, err
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
+			foundEnd = true
 			break // end of headers
+		}
+		if headerCount == lspMaxHeaderLines {
+			return nil, fmt.Errorf("lsp: too many headers")
 		}
 		if i := strings.Index(line, ":"); i >= 0 {
 			name := strings.ToLower(strings.TrimSpace(line[:i]))
@@ -270,6 +308,9 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 			}
 		}
 	}
+	if !foundEnd {
+		return nil, fmt.Errorf("lsp: too many headers")
+	}
 	if contentLength < 0 {
 		return nil, fmt.Errorf("lsp: missing Content-Length header")
 	}
@@ -282,7 +323,7 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 
 func (c *Conn) dispatch(body []byte) {
 	var msg struct {
-		ID     *int64          `json:"id"`
+		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 		Result json.RawMessage `json:"result"`
@@ -291,28 +332,67 @@ func (c *Conn) dispatch(body []byte) {
 	if json.Unmarshal(body, &msg) != nil {
 		return
 	}
+	rawID := strings.TrimSpace(string(msg.ID))
+	hasID := len(rawID) > 0 && rawID != "null"
 	if msg.Method != "" {
 		if msg.Method == "textDocument/publishDiagnostics" {
 			c.storeDiagnostics(msg.Params)
 			return
 		}
-		// Server-to-client request: respond cleanly instead of colliding with c.pending IDs.
-		if msg.ID != nil {
-			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *msg.ID, "result": nil})
-			_ = c.writeFrame(reply)
+		// Server-to-client request: echo raw JSON ID (string or int) off readLoop
+		// so a full stdin pipe cannot deadlock stdout draining.
+		if hasID {
+			reply, err := json.Marshal(struct {
+				JSONRPC string          `json:"jsonrpc"`
+				ID      json.RawMessage `json:"id"`
+				Result  any             `json:"result"`
+			}{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage(rawID),
+				Result:  nil,
+			})
+			if err == nil {
+				c.sendServerReplyAsync(reply)
+			}
 		}
 		return
 	}
-	if msg.ID == nil {
+	if !hasID {
+		return
+	}
+	id, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil {
 		return
 	}
 	c.pendMu.Lock()
-	ch, ok := c.pending[*msg.ID]
-	delete(c.pending, *msg.ID)
+	ch, ok := c.pending[id]
+	delete(c.pending, id)
 	c.pendMu.Unlock()
 	if ok {
 		ch <- rpcResult{result: msg.Result, err: msg.Error}
 	}
+}
+
+func (c *Conn) sendServerReplyAsync(reply []byte) {
+	if c.stdin == nil {
+		return
+	}
+	go func() {
+		if c.closedCh != nil {
+			select {
+			case <-c.closedCh:
+				return
+			default:
+			}
+		}
+		c.pendMu.Lock()
+		closed := c.closed
+		c.pendMu.Unlock()
+		if closed {
+			return
+		}
+		_ = c.writeFrame(reply)
+	}()
 }
 
 func (c *Conn) storeDiagnostics(params json.RawMessage) {
@@ -354,8 +434,11 @@ func (c *Conn) relPath(path string) string {
 	root := c.root
 	c.rootMu.Unlock()
 	if root != "" {
-		if rel, err := relUnderRoot(root, path); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-			return filepath.ToSlash(rel)
+		if rel, err := relUnderRoot(root, path); err == nil && !filepath.IsAbs(rel) {
+			rel = filepath.ToSlash(rel)
+			if rel != ".." && !strings.HasPrefix(rel, "../") {
+				return rel
+			}
 		}
 	}
 	return filepath.ToSlash(path)
@@ -519,7 +602,7 @@ func (c *Conn) DidOpen(uri, languageID, text string) error {
 	if languageID == "" {
 		languageID = LanguageID(URIToPath(uri))
 	}
-	return c.notify("textDocument/didOpen", map[string]any{
+	err := c.notify("textDocument/didOpen", map[string]any{
 		"textDocument": map[string]any{
 			"uri":        uri,
 			"languageId": languageID,
@@ -527,6 +610,13 @@ func (c *Conn) DidOpen(uri, languageID, text string) error {
 			"text":       text,
 		},
 	})
+	if err != nil {
+		c.docMu.Lock()
+		delete(c.openedUris, uri)
+		delete(c.docVersions, uri)
+		c.docMu.Unlock()
+	}
+	return err
 }
 
 // DidChange sends textDocument/didChange with the full text and the next
@@ -539,16 +629,25 @@ func (c *Conn) DidChange(uri, newText string) error {
 		c.docMu.Unlock()
 		return nil // never opened; didChange is invalid
 	}
-	c.docVersions[uri]++
+	prevVersion := c.docVersions[uri]
+	c.docVersions[uri] = prevVersion + 1
 	version := c.docVersions[uri]
 	c.invalidateDiagnostics(uri, version)
 	c.docMu.Unlock()
-	return c.notify("textDocument/didChange", map[string]any{
+	err := c.notify("textDocument/didChange", map[string]any{
 		"textDocument": map[string]any{"uri": uri, "version": version},
 		"contentChanges": []map[string]any{
 			{"text": newText},
 		},
 	})
+	if err != nil {
+		c.docMu.Lock()
+		if c.openedUris[uri] {
+			c.docVersions[uri] = prevVersion
+		}
+		c.docMu.Unlock()
+	}
+	return err
 }
 
 // invalidateDiagnostics is called with docMu held, so an old publication
@@ -655,19 +754,33 @@ func (c *Conn) Close() error {
 	if c.cmd != nil {
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- c.cmd.Wait() }()
+		waitTimer := time.NewTimer(300 * time.Millisecond)
 		select {
 		case err = <-waitDone:
-		case <-time.After(300 * time.Millisecond):
+		case <-waitTimer.C:
 			if c.cmd.Process != nil {
 				procenv.KillTree(c.cmd)
 			}
 			err = <-waitDone
 		}
+		if !waitTimer.Stop() {
+			select {
+			case <-waitTimer.C:
+			default:
+			}
+		}
 	}
 	if c.stderr.done != nil {
+		stderrTimer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-c.stderr.done:
-		case <-time.After(250 * time.Millisecond):
+		case <-stderrTimer.C:
+		}
+		if !stderrTimer.Stop() {
+			select {
+			case <-stderrTimer.C:
+			default:
+			}
 		}
 	}
 	return err
@@ -681,8 +794,11 @@ func NormalizeToRel(root, uri string) string {
 		path = URIToPath(uri)
 	}
 	if root != "" {
-		if rel, err := relUnderRoot(root, path); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
-			return filepath.ToSlash(rel)
+		if rel, err := relUnderRoot(root, path); err == nil && !filepath.IsAbs(rel) {
+			rel = filepath.ToSlash(rel)
+			if rel != ".." && !strings.HasPrefix(rel, "../") {
+				return rel
+			}
 		}
 	}
 	return uri // outside root: keep the original URI

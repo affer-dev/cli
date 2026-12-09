@@ -1,9 +1,12 @@
 package lsp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -363,4 +366,136 @@ func TestConcurrentRPCs(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestReadFrameHeaderBounds(t *testing.T) {
+	// >64 headers without blank terminator must fail even if Content-Length came first.
+	var sb strings.Builder
+	sb.WriteString("Content-Length: 2\r\n")
+	for i := 0; i < 65; i++ {
+		fmt.Fprintf(&sb, "X-Extra-%d: val\r\n", i)
+	}
+	sb.WriteString("\r\n{}")
+	if _, err := readFrame(bufio.NewReader(strings.NewReader(sb.String()))); err == nil || !strings.Contains(err.Error(), "too many headers") {
+		t.Fatalf("readFrame >64 headers error = %v, want too many headers", err)
+	}
+
+	// Oversized single header line (>8 KiB) must fail cleanly.
+	longLine := "X-Big: " + strings.Repeat("a", lspMaxHeaderLineBytes+10) + "\r\n\r\n"
+	if _, err := readFrame(bufio.NewReaderSize(strings.NewReader(longLine), 64)); err == nil || !strings.Contains(err.Error(), "header line exceeds") {
+		t.Fatalf("readFrame oversized header line error = %v, want header line exceeds", err)
+	}
+}
+
+func TestDispatchStringIDServerRequestAndNumericRPC(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	pendCh := make(chan rpcResult, 1)
+	c := &Conn{
+		stdin:    pw,
+		pending:  map[int64]chan rpcResult{1: pendCh},
+		closedCh: make(chan struct{}),
+	}
+
+	// Server-to-client request with string ID must receive verbatim string ID reply off readLoop.
+	c.dispatch([]byte(`{"jsonrpc":"2.0","id":"req-1","method":"client/registerCapability","params":{}}`))
+
+	replyBody, err := readFrame(bufio.NewReader(pr))
+	if err != nil {
+		t.Fatalf("readFrame server reply: %v", err)
+	}
+	var got struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Result  any    `json:"result"`
+	}
+	if err := json.Unmarshal(replyBody, &got); err != nil {
+		t.Fatalf("unmarshal server reply %s: %v", replyBody, err)
+	}
+	if got.JSONRPC != "2.0" || got.ID != "req-1" || got.Result != nil {
+		t.Fatalf("unexpected server reply: %s", replyBody)
+	}
+
+	// Pending numeric client RPC must not have been disturbed and still resolves cleanly.
+	select {
+	case res := <-pendCh:
+		t.Fatalf("pending numeric RPC unexpectedly received %+v", res)
+	default:
+	}
+	c.dispatch([]byte(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`))
+	res := <-pendCh
+	if string(res.result) != `{"ok":true}` {
+		t.Fatalf("numeric RPC result = %s, want {\"ok\":true}", res.result)
+	}
+}
+
+type failingWriteCloser struct{ err error }
+
+func (f failingWriteCloser) Write(p []byte) (int, error) { return 0, f.err }
+func (f failingWriteCloser) Close() error                { return nil }
+
+func TestDidOpenAndDidChangeRollbackOnNotifyFailure(t *testing.T) {
+	boom := errors.New("broken pipe")
+	c := &Conn{
+		stdin:       failingWriteCloser{err: boom},
+		openedUris:  map[string]bool{},
+		docVersions: map[string]int{},
+		diagByID:    map[string]map[string][]Diagnostic{},
+		closedCh:    make(chan struct{}),
+	}
+	uri := PathToURI(filepath.Join(t.TempDir(), "a.go"))
+
+	// DidOpen failure rolls back openedUris and docVersions.
+	if err := c.DidOpen(uri, "go", "package main"); err == nil {
+		t.Fatal("DidOpen with failing stdin succeeded, want error")
+	}
+	c.docMu.Lock()
+	opened := c.openedUris[uri]
+	ver := c.docVersions[uri]
+	c.docMu.Unlock()
+	if opened || ver != 0 {
+		t.Fatalf("DidOpen failed to roll back: opened=%v version=%d", opened, ver)
+	}
+
+	// Seed an opened document at version 1 and verify DidChange failure rolls back version to 1.
+	c.docMu.Lock()
+	c.openedUris[uri] = true
+	c.docVersions[uri] = 1
+	c.docMu.Unlock()
+
+	if err := c.DidChange(uri, "package main // edit"); err == nil {
+		t.Fatal("DidChange with failing stdin succeeded, want error")
+	}
+	c.docMu.Lock()
+	ver = c.docVersions[uri]
+	c.docMu.Unlock()
+	if ver != 1 {
+		t.Fatalf("DidChange failed to roll back version: got %d, want 1", ver)
+	}
+}
+
+func TestNormalizeToRelAndRelPathDotDotDirName(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "repo")
+	inside := filepath.Join(root, "..config", "a.go")
+	outside := filepath.Join(base, "outside.go")
+
+	insideURI := PathToURI(inside)
+	if got := NormalizeToRel(root, insideURI); got != "..config/a.go" {
+		t.Fatalf("NormalizeToRel(%q) = %q, want %q", insideURI, got, "..config/a.go")
+	}
+	outsideURI := PathToURI(outside)
+	if got := NormalizeToRel(root, outsideURI); got != outsideURI {
+		t.Fatalf("NormalizeToRel(%q) = %q, want original outside URI %q", outsideURI, got, outsideURI)
+	}
+
+	c := &Conn{root: root}
+	if got := c.relPath(inside); got != "..config/a.go" {
+		t.Fatalf("relPath(%q) = %q, want %q", inside, got, "..config/a.go")
+	}
+	if got := c.relPath(outside); got != filepath.ToSlash(outside) {
+		t.Fatalf("relPath(%q) = %q, want %q", outside, got, filepath.ToSlash(outside))
+	}
 }
