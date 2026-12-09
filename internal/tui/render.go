@@ -720,8 +720,8 @@ func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
 }
 
 // RenderStatusAnimated is RenderStatus with motion: when animate is true the
-// leading "*" becomes a breathing star glyph and the label carries a soft
-// shimmer between the palette's Accent and Strong colors. frame is the UI
+// leading "*" becomes Affer's rotating prism spinner and the label carries a
+// soft shimmer between the palette's Accent and Strong colors. frame is the UI
 // animation frame counter (one step per 100ms spinner tick).
 func RenderStatusAnimated(vm *ViewModel, t Theme, elapsed time.Duration, frame int, animate bool) string {
 	animate = animate && !t.NoColor
@@ -735,7 +735,7 @@ func RenderStatusAnimated(vm *ViewModel, t Theme, elapsed time.Duration, frame i
 	case schema.PhaseWaitingPermission:
 		if animate {
 			st := mixStyle(t.Palette.Error, t.Palette.Warning, breathe(frame, 14))
-			return st.Render(statusStarFrames[frame%len(statusStarFrames)] + " Waiting for permission…")
+			return st.Render(afferSpinnerGlyph(frame) + " Waiting for permission…")
 		}
 		return t.Error.Render("* Waiting for permission…")
 	}
@@ -771,9 +771,9 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, fra
 		tail = t.Dim.Render(" (" + strings.Join(parts, " · ") + ")")
 	}
 	if animate {
-		star := mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 10)).Bold(true).
-			Render(statusStarFrames[frame%len(statusStarFrames)])
-		return star + " " + shimmerText(label, t.Palette.Accent, t.Palette.Strong, frame, false) + tail
+		glyph := mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 10)).Bold(true).
+			Render(afferSpinnerGlyph(frame))
+		return glyph + " " + shimmerText(label, t.Palette.Accent, t.Palette.Strong, frame, false) + tail
 	}
 	return t.Accent.Render("* "+label) + tail
 }

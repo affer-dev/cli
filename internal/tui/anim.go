@@ -26,8 +26,18 @@ import (
 // AFFER_REDUCED_MOTION is set to a non-"0" value, TERM=dumb, the TUI runs
 // headless (piped stdin), or affer.json sets "tui": {"animations": false}.
 
-// statusStarFrames is the breathing glyph that leads the activity line.
-var statusStarFrames = []string{"·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"}
+// afferSpinnerFrames is Affer's rotating geometric prism spinner for active
+// status lines and running tool rows (1-cell width, universal terminal support).
+var afferSpinnerFrames = []string{"◢", "◣", "◤", "◥"}
+
+func afferSpinnerGlyph(frame int) string {
+	n := len(afferSpinnerFrames)
+	i := frame % n
+	if i < 0 {
+		i += n
+	}
+	return afferSpinnerFrames[i]
+}
 
 const (
 	introFrames   = 28 // logo intro length (28 × 50ms ≈ 1.4s)

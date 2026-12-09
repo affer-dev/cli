@@ -132,3 +132,48 @@ func TestRunningToolRowUsesSpinnerOnlyWhenAnimated(t *testing.T) {
 		t.Fatal("static running row should keep the running glyph")
 	}
 }
+
+func TestAfferSpinnerFramesAndDeClaudifiedStatus(t *testing.T) {
+	forbidden := []string{"✢", "✳", "✶", "✻", "✽"}
+	for _, g := range afferSpinnerFrames {
+		if w := ansi.StringWidth(g); w != 1 {
+			t.Fatalf("spinner glyph %q has width %d, want 1", g, w)
+		}
+		for _, bad := range forbidden {
+			if g == bad {
+				t.Fatalf("spinner must not reuse Claude star glyph %q", bad)
+			}
+		}
+	}
+
+	th := colorTheme()
+	phases := []struct {
+		phase schema.AgentPhase
+		label string
+	}{
+		{schema.PhaseThinking, "Thinking…"},
+		{schema.PhaseGenerating, "Generating…"},
+		{schema.PhaseTool, "Running tools…"},
+		{schema.PhaseWaitingPermission, "Waiting for permission…"},
+	}
+	for _, p := range phases {
+		vm := NewViewModel()
+		vm.Apply(schema.AgentEvent{Type: "status", Status: p.phase})
+		for f := 0; f < len(afferSpinnerFrames); f++ {
+			got := ansi.Strip(RenderStatusAnimated(vm, th, 2*time.Second, f, true))
+			wantPrefix := afferSpinnerFrames[f] + " " + p.label
+			if !strings.HasPrefix(got, wantPrefix) {
+				t.Fatalf("phase=%s frame=%d: got %q, want prefix %q", p.phase, f, got, wantPrefix)
+			}
+		}
+	}
+
+	// Idle model must schedule zero spinner ticks.
+	app := &App{Theme: th, Cfg: &config.Config{}, VM: NewViewModel()}
+	m := newModel(app)
+	m.introActive = false
+	_, cmd := m.Update(spinnerTickMsg{})
+	if cmd != nil {
+		t.Fatal("idle spinnerTickMsg must not schedule another tick")
+	}
+}

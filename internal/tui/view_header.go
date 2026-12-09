@@ -10,7 +10,7 @@ import (
 // appVersion matches the CLI version banner.
 const appVersion = version.Version
 
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+var spinnerFrames = afferSpinnerFrames
 
 const (
 	defaultWidth  = 100
