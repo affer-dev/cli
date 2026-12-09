@@ -3,13 +3,17 @@ package tools
 import (
 	"crypto/sha256"
 	"fmt"
-	"github.com/affer-dev/affer/internal/paths"
-	"github.com/affer-dev/affer/internal/schema"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
 )
+
+const maxAttachmentBytes = 10 * 1024 * 1024
 
 // AttachmentPaths recognizes explicit @file references outside fenced code.
 // Quoted paths support spaces; email addresses and ordinary prose are ignored.
@@ -110,13 +114,13 @@ func ResolveAttachmentsWithOptions(root, prompt string, explicit []string, opts 
 		if canRead != nil && !canRead(path) {
 			return nil, fmt.Errorf("attachment %q is blocked by a read rule", raw)
 		}
-		if info.Size() > 10*1024*1024 {
+		if info.Size() > maxAttachmentBytes {
 			return nil, fmt.Errorf("attachment %q exceeds 10 MiB", raw)
 		}
 		if len(out) >= 10 {
 			return nil, fmt.Errorf("at most 10 attachments may be submitted at once")
 		}
-		data, err := os.ReadFile(path)
+		data, err := readBoundedAttachment(path, raw)
 		if err != nil {
 			return nil, err
 		}
@@ -162,9 +166,32 @@ func ResolveAttachmentsWithOptions(root, prompt string, explicit []string, opts 
 	return out, nil
 }
 
+func readBoundedAttachment(path, raw string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxAttachmentBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxAttachmentBytes {
+		return nil, fmt.Errorf("attachment %q exceeds 10 MiB", raw)
+	}
+	return data, nil
+}
+
+func normalizeDriveLetter(p string) string {
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
+		return strings.ToLower(p[:1]) + p[1:]
+	}
+	return p
+}
+
 func pathWithinRoot(root, path string) bool {
-	root = paths.CanonicalPath(root)
-	path = paths.CanonicalPath(path)
+	root = normalizeDriveLetter(paths.CanonicalPath(root))
+	path = normalizeDriveLetter(paths.CanonicalPath(path))
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
@@ -222,6 +249,10 @@ func StoreAttachmentCopy(data []byte, mime, blobDir string) (string, error) {
 		_ = file.Close()
 		return "", err
 	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return "", err
+	}
 	if err := file.Close(); err != nil {
 		return "", err
 	}
@@ -256,10 +287,17 @@ func persistAttachmentBlob(data []byte, mime, blobDir string) (string, error) {
 		_ = tmp.Close()
 		return "", err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
 	if err := tmp.Close(); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		if _, statErr := os.Stat(path); statErr == nil {
+			return path, nil
+		}
 		return "", err
 	}
 	return path, nil
