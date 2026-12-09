@@ -5,10 +5,12 @@ package modelselect
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
@@ -17,7 +19,12 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-const maxRecentModels = 8
+const (
+	maxRecentModels = 8
+	maxStateBytes   = 64 * 1024
+)
+
+var stateMu sync.Mutex
 
 // State mirrors the persisted <dataDir>/tui-state.json structure shared across
 // TUI and CLI for recent model, favorites, and permission mode memory.
@@ -44,14 +51,26 @@ func StatePath(dataDir string) string {
 	return filepath.Join(dataDir, "tui-state.json")
 }
 
-// LoadState reads <dataDir>/tui-state.json; missing or invalid files return zero State.
+// LoadState reads <dataDir>/tui-state.json (bounded at 64 KiB); missing,
+// oversized, or invalid files return zero State.
 func LoadState(dataDir string) State {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return loadStateLocked(dataDir)
+}
+
+func loadStateLocked(dataDir string) State {
 	p := StatePath(dataDir)
 	if p == "" {
 		return State{}
 	}
-	raw, err := os.ReadFile(p)
+	f, err := os.Open(p)
 	if err != nil {
+		return State{}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
+	_ = f.Close()
+	if err != nil || len(raw) > maxStateBytes {
 		return State{}
 	}
 	var st State
@@ -61,15 +80,61 @@ func LoadState(dataDir string) State {
 	return st
 }
 
-// SaveState writes State atomically enough for local UX state into <dataDir>/tui-state.json.
+// SaveState writes State atomically (0o600, trailing newline, fsync + replace)
+// into <dataDir>/tui-state.json.
 func SaveState(dataDir string, st State) {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	saveStateLocked(dataDir, st)
+}
+
+func saveStateLocked(dataDir string, st State) {
 	p := StatePath(dataDir)
 	if p == "" {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	if raw, err := json.MarshalIndent(st, "", "  "); err == nil {
-		_ = os.WriteFile(p, raw, 0o644)
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".tui-state-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		// Windows refuses os.Rename over an existing destination; swap via a
+		// same-directory backup and roll back on failure.
+		bakName := tmpName + ".bak"
+		if bakErr := os.Rename(p, bakName); bakErr != nil {
+			return
+		}
+		if renErr := os.Rename(tmpName, p); renErr != nil {
+			_ = os.Rename(bakName, p)
+			return
+		}
+		_ = os.Remove(bakName)
 	}
 }
 
@@ -79,7 +144,9 @@ func RecordRecentModel(dataDir, ref string) {
 	if ref == "" || dataDir == "" {
 		return
 	}
-	st := LoadState(dataDir)
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st := loadStateLocked(dataDir)
 	st.LastModel = ref
 	next := []string{ref}
 	for _, r := range st.Recent {
@@ -91,7 +158,7 @@ func RecordRecentModel(dataDir, ref string) {
 		}
 	}
 	st.Recent = next
-	SaveState(dataDir, st)
+	saveStateLocked(dataDir, st)
 }
 
 // IsProviderConnected reports whether provider has resolved auth (or is an
@@ -206,6 +273,9 @@ func ResolveInitial(opts ResolveOptions) string {
 	}
 	cfg := opts.Cfg
 	auth, _ := config.LoadAuth(paths.AuthPath())
+	if auth == nil {
+		auth = config.AuthStore{}
+	}
 	if cfg != nil && !cfg.Model.IsZero() && cfg.Model.String() != config.DefaultModel {
 		if !cfg.Offline || IsModelConnected(cfg, auth, cfg.Model.String()) {
 			return cfg.Model.String()

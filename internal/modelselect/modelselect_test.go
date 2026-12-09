@@ -1,7 +1,12 @@
 package modelselect
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/affer-dev/affer/internal/ai"
@@ -94,5 +99,71 @@ func TestFallsBackToSessionModelsAndConnectedProvider(t *testing.T) {
 	gotStarter := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir})
 	if want := ai.DefaultModelForProvider("openrouter"); gotStarter != want {
 		t.Fatalf("expected connected openrouter starter model %q, got %q", want, gotStarter)
+	}
+}
+
+func TestRecordRecentModelConcurrentAndMode(t *testing.T) {
+	_, dataDir := isolateModelEnv(t)
+
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			RecordRecentModel(dataDir, fmt.Sprintf("openai/model-%02d", idx))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	st := LoadState(dataDir)
+	if st.LastModel == "" || len(st.Recent) == 0 || len(st.Recent) > maxRecentModels {
+		t.Fatalf("unexpected state after concurrent RecordRecentModel: %+v", st)
+	}
+	raw, err := os.ReadFile(StatePath(dataDir))
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
+		t.Fatalf("expected trailing newline in state file")
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(StatePath(dataDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("state file perm = %o, want 0600", info.Mode().Perm())
+		}
+	}
+}
+
+func TestLoadStateRejectsOversizedFile(t *testing.T) {
+	_, dataDir := isolateModelEnv(t)
+	p := StatePath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oversized := `{"lastModel":"openai/gpt-4o","recent":["` + strings.Repeat("x", maxStateBytes+1024) + `"]}`
+	if err := os.WriteFile(p, []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := LoadState(dataDir)
+	if st.LastModel != "" || len(st.Recent) != 0 {
+		t.Fatalf("expected empty State for oversized file, got %+v", st)
+	}
+}
+
+func TestResolveInitialWithMissingAuthFile(t *testing.T) {
+	cfg, dataDir := isolateModelEnv(t)
+	t.Setenv("GEMINI_API_KEY", "gem-key")
+	// auth.json does not exist in isolated temp HOME; ResolveInitial must still
+	// resolve env-var provider cleanly without failing or looping on missing auth.
+	got := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir})
+	if want := ai.DefaultModelForProvider("gemini"); got != want {
+		t.Fatalf("ResolveInitial with missing auth.json = %q, want %q", got, want)
 	}
 }
