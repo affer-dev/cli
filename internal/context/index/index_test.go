@@ -211,3 +211,128 @@ func FreshSymbol() int { return 42 }
 		t.Fatalf("unexpected scoped map: %+v", rmScoped.Files)
 	}
 }
+
+func TestExtractPythonStripsDocstringsStringsAndComments(t *testing.T) {
+	src := `"""Real module summary.
+
+def fake_in_docstring():
+    pass
+
+class FakeDocClass:
+    pass
+
+FAKE_DOC_CONST = 1
+import fake_doc_mod
+from fake_doc_pkg import nope
+"""
+import os, sys as s
+from pathlib import Path
+# def fake_in_comment(): pass
+# import fake_comment_mod
+
+MSG = '''
+def fake_in_multiline_str():
+    pass
+'''
+RAW = r"def fake_in_raw(): pass"
+FSTR = f'class FakeFStr: pass'
+
+REAL_CONST = 42
+
+class RealService:
+    """
+    def fake_in_method_doc():
+        pass
+    """
+    pass
+
+async def real_async_handler():
+    return os.path.join(s.prefix, str(Path(".")))
+`
+	entry := extractPython("pkg/service.py", []byte(src))
+	if entry.Role != "Real module summary." {
+		t.Fatalf("expected Role from leading docstring, got %q", entry.Role)
+	}
+	wantSyms := map[string]struct {
+		kind string
+		line int
+	}{
+		"MSG":                {kind: "const", line: 18},
+		"RAW":                {kind: "const", line: 22},
+		"FSTR":               {kind: "const", line: 23},
+		"REAL_CONST":         {kind: "const", line: 25},
+		"RealService":        {kind: "class", line: 27},
+		"real_async_handler": {kind: "func", line: 34},
+	}
+	if len(entry.Symbols) != len(wantSyms) {
+		t.Fatalf("unexpected python symbols (%d): %+v", len(entry.Symbols), entry.Symbols)
+	}
+	for _, sym := range entry.Symbols {
+		want, ok := wantSyms[sym.Name]
+		if !ok {
+			t.Fatalf("unexpected symbol %+v", sym)
+		}
+		if sym.Kind != want.kind || sym.Line != want.line {
+			t.Fatalf("symbol %s: got (%s, line %d), want (%s, line %d)", sym.Name, sym.Kind, sym.Line, want.kind, want.line)
+		}
+	}
+	wantImports := []string{"os", "pathlib", "sys"}
+	if strings.Join(entry.Imports, ",") != strings.Join(wantImports, ",") {
+		t.Fatalf("python imports: got %v, want %v", entry.Imports, wantImports)
+	}
+	for _, ref := range entry.Refs {
+		if strings.Contains(ref, "fake_") || strings.Contains(ref, "Fake") {
+			t.Fatalf("python refs leaked docstring/comment/string token %q: %v", ref, entry.Refs)
+		}
+	}
+}
+
+func TestExtractTSJSIgnoresCommentedImports(t *testing.T) {
+	src := `// import dead1 from './dead1';
+/*
+import dead2 from './dead2';
+const d = require('./dead3');
+*/
+import { liveA } from './liveA';
+const liveB = require("./liveB");
+// const dead4 = require('./dead4');
+
+export function runClient() {
+  return [liveA, liveB];
+}
+`
+	entry := extractTSJS("web/app.ts", "ts", []byte(src))
+	wantImports := []string{"./liveA", "./liveB"}
+	if strings.Join(entry.Imports, ",") != strings.Join(wantImports, ",") {
+		t.Fatalf("ts imports: got %v, want %v", entry.Imports, wantImports)
+	}
+	if len(entry.Symbols) != 1 || entry.Symbols[0].Name != "runClient" || entry.Symbols[0].Line != 10 {
+		t.Fatalf("unexpected ts symbols: %+v", entry.Symbols)
+	}
+}
+
+func TestExtractRustMultiQualifiersAndMacros(t *testing.T) {
+	src := `//! Native bindings
+pub async unsafe fn run() {}
+pub const unsafe extern "C" fn abi() {}
+pub static LIMIT: usize = 1;
+macro_rules! check {
+    ($x:expr) => { $x };
+}
+`
+	entry := extractRust("src/lib.rs", []byte(src))
+	want := []Symbol{
+		{Name: "run", Kind: "func", Line: 2},
+		{Name: "abi", Kind: "func", Line: 3},
+		{Name: "LIMIT", Kind: "static", Line: 4},
+		{Name: "check", Kind: "macro", Line: 5},
+	}
+	if len(entry.Symbols) != len(want) {
+		t.Fatalf("rust symbols: got %+v, want %+v", entry.Symbols, want)
+	}
+	for i := range want {
+		if entry.Symbols[i] != want[i] {
+			t.Fatalf("rust symbol[%d]: got %+v, want %+v", i, entry.Symbols[i], want[i])
+		}
+	}
+}

@@ -15,27 +15,30 @@ var (
 	reTSRequire    = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
 	reTSDecl       = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type|enum|async\s+function\*?|function\*?|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 
-	rePyImport     = regexp.MustCompile(`^\s*import\s+([A-Za-z0-9_.]+)`)
+	rePyImport     = regexp.MustCompile(`^\s*import\s+(.+)`)
+	rePyModIdent   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 	rePyFromImport = regexp.MustCompile(`^\s*from\s+([A-Za-z0-9_.]+)\s+import\b`)
 	rePyDecl       = regexp.MustCompile(`^(class|async\s+def|def)\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	rePyConst      = regexp.MustCompile(`^([A-Z][A-Z0-9_]{2,})\s*=`)
 
 	reRustUse     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;{]+)(?:;|::\{)`)
 	reRustMod     = regexp.MustCompile(`^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;`)
-	reRustDecl    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)?(fn|struct|enum|trait|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	reRustDecl    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(?:extern\s+(?:"[^"]*"\s+)?)?(fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	reRustMacro   = regexp.MustCompile(`^macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	reIdentTokens = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]{2,}\b`)
 )
 
 func extractTSJS(relPath, lang string, src []byte) FileEntry {
 	entry := FileEntry{Path: relPath, Language: lang}
 	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	noComments := stripCCommentsOnly(text)
 	cleaned := stripCCommentsAndStrings(text)
 
 	impSet := map[string]bool{}
-	for _, m := range reTSImportFrom.FindAllStringSubmatch(text, -1) {
+	for _, m := range reTSImportFrom.FindAllStringSubmatch(noComments, -1) {
 		impSet[m[1]] = true
 	}
-	for _, m := range reTSRequire.FindAllStringSubmatch(text, -1) {
+	for _, m := range reTSRequire.FindAllStringSubmatch(noComments, -1) {
 		impSet[m[1]] = true
 	}
 	entry.Imports = sortedSetKeys(impSet)
@@ -68,17 +71,26 @@ func extractTSJS(relPath, lang string, src []byte) FileEntry {
 func extractPython(relPath string, src []byte) FileEntry {
 	entry := FileEntry{Path: relPath, Language: "py"}
 	text := strings.ReplaceAll(string(src), "\r\n", "\n")
+	cleaned := stripPythonCommentsAndStrings(text)
 
 	impSet := map[string]bool{}
 	defined := map[string]bool{}
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(cleaned, "\n")
 	for idx, line := range lines {
 		if m := rePyFromImport.FindStringSubmatch(line); len(m) == 2 {
 			impSet[m[1]] = true
 			continue
 		}
 		if m := rePyImport.FindStringSubmatch(line); len(m) == 2 {
-			impSet[m[1]] = true
+			for _, part := range strings.Split(m[1], ",") {
+				part = strings.TrimSpace(part)
+				if mod, _, ok := strings.Cut(part, " as "); ok {
+					part = strings.TrimSpace(mod)
+				}
+				if rePyModIdent.MatchString(part) {
+					impSet[part] = true
+				}
+			}
 			continue
 		}
 		if m := rePyDecl.FindStringSubmatch(line); len(m) == 3 {
@@ -96,7 +108,7 @@ func extractPython(relPath string, src []byte) FileEntry {
 		}
 	}
 	entry.Imports = sortedSetKeys(impSet)
-	entry.Refs = extractRefs(text, defined, pyKeywords)
+	entry.Refs = extractRefs(cleaned, defined, pyKeywords)
 	entry.Role = extractPythonDocOrComment(text)
 	if entry.Role == "" {
 		entry.Role = fmt.Sprintf("Python module (%d symbols)", len(entry.Symbols))
@@ -126,6 +138,9 @@ func extractRust(relPath string, src []byte) FileEntry {
 			}
 			defined[m[2]] = true
 			entry.Symbols = append(entry.Symbols, Symbol{Name: m[2], Kind: kind, Line: idx + 1})
+		} else if m := reRustMacro.FindStringSubmatch(trim); len(m) == 2 {
+			defined[m[1]] = true
+			entry.Symbols = append(entry.Symbols, Symbol{Name: m[1], Kind: "macro", Line: idx + 1})
 		}
 	}
 	entry.Imports = sortedSetKeys(impSet)
@@ -327,6 +342,155 @@ func matchRustCharLiteral(s string, i int) (int, bool) {
 		return i + 1 + size + 1, true
 	}
 	return 0, false
+}
+
+// stripPythonCommentsAndStrings removes Python # comments, triple-quoted
+// docstrings/strings, and single/double-quoted strings (including r/f/b/u
+// prefixes) while preserving newlines so 1-based line numbers remain exact.
+func stripPythonCommentsAndStrings(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '#' {
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			if i < len(s) && s[i] == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		// Check for optional string prefix (r, f, b, u, rf, fr, br, rb, etc.).
+		qStart := -1
+		if c == '"' || c == '\'' {
+			qStart = i
+		} else if (i == 0 || !isRustIdentContinue(s[i-1])) && isPyStringPrefixByte(c) {
+			if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\'') {
+				qStart = i + 1
+			} else if i+2 < len(s) && isPyStringPrefixByte(s[i+1]) && (s[i+2] == '"' || s[i+2] == '\'') {
+				qStart = i + 2
+			}
+		}
+		if qStart >= 0 {
+			q := s[qStart]
+			b.WriteByte(' ')
+			if qStart+2 < len(s) && s[qStart+1] == q && s[qStart+2] == q {
+				// Triple-quoted string or docstring.
+				j := qStart + 3
+				for j < len(s) {
+					if s[j] == '\\' && j+1 < len(s) {
+						if s[j+1] == '\n' {
+							b.WriteByte('\n')
+						}
+						j += 2
+						continue
+					}
+					if s[j] == q && j+2 < len(s) && s[j+1] == q && s[j+2] == q {
+						j += 3
+						break
+					}
+					if s[j] == '\n' {
+						b.WriteByte('\n')
+					}
+					j++
+				}
+				i = j - 1
+				continue
+			}
+			// Single-line quoted string.
+			j := qStart + 1
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					if s[j+1] == '\n' {
+						b.WriteByte('\n')
+					}
+					j += 2
+					continue
+				}
+				if s[j] == q {
+					j++
+					break
+				}
+				if s[j] == '\n' {
+					b.WriteByte('\n')
+					j++
+					break
+				}
+				j++
+			}
+			i = j - 1
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isPyStringPrefixByte(b byte) bool {
+	switch b {
+	case 'r', 'R', 'f', 'F', 'b', 'B', 'u', 'U':
+		return true
+	}
+	return false
+}
+
+// stripCCommentsOnly strips C/TS/JS // and /* */ comments while keeping string
+// literals and newlines intact so import/require extraction ignores comments.
+func stripCCommentsOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inBlock := false
+	inLine := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inLine {
+			if c == '\n' {
+				inLine = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if inBlock {
+			if c == '*' && i+1 < len(s) && s[i+1] == '/' {
+				inBlock = false
+				i++
+			} else if c == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if quote != 0 {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				inLine = true
+				i++
+				continue
+			}
+			if s[i+1] == '*' {
+				inBlock = true
+				i++
+				continue
+			}
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func stripCCommentsAndStrings(s string) string {
