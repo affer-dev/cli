@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestPreToolUseExit2Blocks(t *testing.T) {
@@ -97,5 +98,90 @@ func TestPayloadOnStdinAndEnv(t *testing.T) {
 	dec := Dispatch(context.Background(), hooks, SessionStart, Payload{Event: "SessionStart", SessionID: "s1"}, dir)
 	if dec != nil && dec.Blocked {
 		t.Fatalf("payload/env test failed: %+v", dec)
+	}
+}
+
+func TestCappedBufferUTF8SafeTruncation(t *testing.T) {
+	// "hello" (5 bytes) + "🚀" (4 bytes) + "world" (5 bytes) = 14 bytes.
+	// Limits 6, 7, 8 split "🚀" mid-rune; all must produce valid UTF-8 + suffix.
+	in := []byte("hello🚀world")
+	for _, limit := range []int{6, 7, 8} {
+		cb := newCappedBuffer(limit)
+		if _, err := cb.Write(in); err != nil {
+			t.Fatalf("limit %d Write: %v", limit, err)
+		}
+		got := cb.String()
+		if !utf8.ValidString(got) {
+			t.Fatalf("limit %d produced invalid UTF-8: %q", limit, got)
+		}
+		want := "hello" + hookTruncatedSuffix
+		if got != want {
+			t.Fatalf("limit %d String() = %q, want %q", limit, got, want)
+		}
+	}
+
+	// Limit 9 fits "hello🚀" cleanly before truncating "world".
+	cb := newCappedBuffer(9)
+	_, _ = cb.Write(in)
+	if got, want := cb.String(), "hello🚀"+hookTruncatedSuffix; got != want || !utf8.ValidString(got) {
+		t.Fatalf("limit 9 String() = %q, want %q", got, want)
+	}
+}
+
+func TestDispatchShortCircuitsCanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	sentinel := filepath.Join(dir, "ran.txt")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	hooks := []Hook{
+		{Event: PreToolUse, Command: "echo ran > " + filepath.ToSlash(sentinel)},
+	}
+	dec := Dispatch(ctx, hooks, PreToolUse, Payload{ToolName: "bash"}, dir)
+	if dec != nil {
+		t.Fatalf("canceled Dispatch returned %+v, want nil", dec)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("canceled Dispatch executed hook subprocess (sentinel err=%v)", err)
+	}
+}
+
+func TestRunSingleHookErrorFormattingAndTruncatedJSONGuard(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Failing (timed out) hook with empty stderr must not have trailing ": ".
+	dec := Dispatch(context.Background(), []Hook{
+		{Event: PreToolUse, Command: "sleep 2", Timeout: 50},
+	}, PreToolUse, Payload{ToolName: "bash"}, dir)
+	if dec == nil || !dec.Blocked {
+		t.Fatalf("timed-out hook did not block: %+v", dec)
+	}
+	if strings.HasSuffix(dec.Reason, ": ") || strings.HasSuffix(dec.Reason, ":") {
+		t.Fatalf("empty stderr produced dangling colon in Reason: %q", dec.Reason)
+	}
+
+	// 2. Failing (timed out) hook with stderr must include ": <stderr>".
+	decErr := Dispatch(context.Background(), []Hook{
+		{Event: PreToolUse, Command: "echo boom >&2; sleep 2", Timeout: 100},
+	}, PreToolUse, Payload{ToolName: "bash"}, dir)
+	if decErr == nil || !decErr.Blocked || !strings.Contains(decErr.Reason, ": boom") {
+		t.Fatalf("stderr not formatted into Reason: %+v", decErr)
+	}
+
+	// 3. Truncated JSON stdout on UserPromptSubmit must NOT inject broken JSON into Context.
+	truncCmd := `printf '{"hookSpecificOutput":{"additionalContext":"'; head -c 300000 /dev/zero | tr '\0' 'a'; printf '"}} '`
+	decTrunc := Dispatch(context.Background(), []Hook{
+		{Event: UserPromptSubmit, Command: truncCmd},
+	}, UserPromptSubmit, Payload{Prompt: "hi"}, dir)
+	if decTrunc != nil && decTrunc.Context != "" {
+		t.Fatalf("truncated JSON was injected as Context (len=%d)", len(decTrunc.Context))
+	}
+
+	// 4. Normal plain-text stdout on UserPromptSubmit still populates Context.
+	decPlain := Dispatch(context.Background(), []Hook{
+		{Event: UserPromptSubmit, Command: "echo plain context line"},
+	}, UserPromptSubmit, Payload{Prompt: "hi"}, dir)
+	if decPlain == nil || decPlain.Context != "plain context line" {
+		t.Fatalf("plain-text UserPromptSubmit Context = %+v, want 'plain context line'", decPlain)
 	}
 }

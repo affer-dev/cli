@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/procenv"
 )
@@ -173,9 +174,30 @@ func (c *cappedBuffer) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.truncated {
-		return c.buf.String() + hookTruncatedSuffix
+		b := c.buf.Bytes()
+		// Trim at most 3 trailing bytes if truncation split a multi-byte UTF-8 rune.
+		trimmed := 0
+		for len(b) > 0 && trimmed < 3 {
+			r, size := utf8.DecodeLastRune(b)
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
+			if utf8.RuneStart(b[len(b)-1]) {
+				b = b[:len(b)-1]
+				break
+			}
+			b = b[:len(b)-1]
+			trimmed++
+		}
+		return string(b) + hookTruncatedSuffix
 	}
 	return c.buf.String()
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
 }
 
 func (c *cappedBuffer) RawBytes() []byte {
@@ -196,6 +218,9 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 	payload.Cwd = projectDir
 	var payloadJSON []byte
 	for _, h := range hooks {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		if h.Event != ev {
 			continue
 		}
@@ -298,7 +323,7 @@ func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, pr
 		if timedOut {
 			dec.Blocked = true
 			dec.ExitCode = 1
-			dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(stderrStr))
+			dec.Reason = formatHookError(err, stderrStr)
 			return dec, true
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -306,7 +331,7 @@ func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, pr
 		} else {
 			dec.Blocked = true
 			dec.ExitCode = 1
-			dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(stderrStr))
+			dec.Reason = formatHookError(err, stderrStr)
 			return dec, true // infrastructure failure blocks conservatively
 		}
 	}
@@ -315,8 +340,9 @@ func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, pr
 		dec.Reason = strings0(stderrStr, strings0(stdoutStr, "blocked by hook "+h.Command))
 		return dec, true
 	}
+	rawTrimmed := bytes.TrimSpace(out.RawBytes())
 	var hd hookDecisionJSON
-	parsed := json.Unmarshal(bytes.TrimSpace(out.RawBytes()), &hd) == nil
+	parsed := json.Unmarshal(rawTrimmed, &hd) == nil
 	if parsed && dec.ExitCode == 0 {
 		if hd.Decision == "block" || hd.PermissionDecision == "deny" || hd.HookSpecificOutput.PermissionDecision == "deny" {
 			dec.Blocked = true
@@ -330,9 +356,19 @@ func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, pr
 	if parsed {
 		dec.Context = strings.TrimSpace(hd.HookSpecificOutput.AdditionalContext)
 	} else if ev == UserPromptSubmit || ev == SessionStart {
-		dec.Context = strings.TrimSpace(stdoutStr)
+		if !(out.Truncated() && bytes.HasPrefix(rawTrimmed, []byte("{"))) {
+			dec.Context = strings.TrimSpace(stdoutStr)
+		}
 	}
 	return dec, false
+}
+
+func formatHookError(err error, stderrStr string) string {
+	stderrTrimmed := strings.TrimSpace(stderrStr)
+	if stderrTrimmed == "" {
+		return fmt.Sprintf("hook error: %v", err)
+	}
+	return fmt.Sprintf("hook error: %v: %s", err, stderrTrimmed)
 }
 
 func strings0(s, fallback string) string {
