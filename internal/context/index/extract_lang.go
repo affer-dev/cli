@@ -11,7 +11,7 @@ import (
 // Rust under CGO_ENABLED=0 (see docs/DECISIONS-HARDENING.md).
 
 var (
-	reTSImportFrom = regexp.MustCompile(`(?:import|export)\s+[^;\n]*?from\s+['"]([^'"]+)['"]`)
+	reTSImportFrom = regexp.MustCompile(`(?:import|export)\s+(?:type\s+)?(?:[^{};\n]*\{[^;{}]*\}|[^;\n]*?)\s+from\s+['"]([^'"]+)['"]`)
 	reTSRequire    = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
 	reTSDecl       = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type|enum|async\s+function\*?|function\*?|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 
@@ -519,6 +519,9 @@ func stripCCommentsAndStrings(s string) string {
 		}
 		if quote != 0 {
 			if c == '\\' && i+1 < len(s) {
+				if s[i+1] == '\n' {
+					b.WriteByte('\n')
+				}
 				i++
 				continue
 			}
@@ -624,7 +627,11 @@ func extractPythonDocOrComment(text string) string {
 func clampRole(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 84 {
-		return strings.TrimSpace(s[:81]) + "..."
+		cut := 81
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return strings.TrimSpace(s[:cut]) + "..."
 	}
 	return s
 }
