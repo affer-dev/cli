@@ -107,3 +107,93 @@ func TestFlushRestoresOnlyUnsentTailOnChunkFailure(t *testing.T) {
 		t.Fatalf("expected 0 pending after retry, got %d", got)
 	}
 }
+
+func TestFlushAndCloseSerializeConcurrentDelivery(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	var (
+		mu       sync.Mutex
+		inFlight int32
+		maxConc  int32
+		received []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := atomic.AddInt32(&inFlight, 1)
+		defer atomic.AddInt32(&inFlight, -1)
+		for {
+			prev := atomic.LoadInt32(&maxConc)
+			if cur <= prev || atomic.CompareAndSwapInt32(&maxConc, prev, cur) {
+				break
+			}
+		}
+
+		var env BatchEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		firstOnce.Do(func() {
+			close(firstStarted)
+			<-releaseFirst
+		})
+
+		mu.Lock()
+		for _, ev := range env.Events {
+			received = append(received, ev.Command)
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	rec := NewRecorder(&config.TelemetryConfig{
+		Enabled:  true,
+		Mode:     ModeRemote,
+		Endpoint: srv.URL,
+	}, t.TempDir(), "test")
+
+	rec.RecordCLICommand("first", 0, time.Millisecond, false)
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- rec.Flush(context.Background())
+	}()
+
+	<-firstStarted
+	// Recording while Flush is in-flight must not block on flushMu.
+	rec.RecordCLICommand("second", 0, time.Millisecond, false)
+
+	closeDone := make(chan struct{})
+	go func() {
+		rec.Close()
+		close(closeDone)
+	}()
+
+	// Close must wait for the in-flight Flush to finish.
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned while first Flush was still in-flight")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(releaseFirst)
+	if err := <-flushDone; err != nil {
+		t.Fatalf("first Flush failed: %v", err)
+	}
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not finish after first Flush completed")
+	}
+
+	if got := atomic.LoadInt32(&maxConc); got != 1 {
+		t.Fatalf("max concurrent remote batches = %d, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 2 || received[0] != "first" || received[1] != "second" {
+		t.Fatalf("received commands = %v, want [first second]", received)
+	}
+}

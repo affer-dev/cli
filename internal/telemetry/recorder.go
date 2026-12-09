@@ -108,6 +108,7 @@ type Recorder struct {
 	terminal   string
 
 	mu        sync.Mutex
+	flushMu   sync.Mutex
 	installID string
 	queue     []Event
 	client    *http.Client
@@ -216,10 +217,52 @@ func (r *Recorder) ensureInstallIDLocked() string {
 		}
 	}
 	id := uuid.NewString()
-	_ = os.MkdirAll(filepath.Dir(idPath), 0o755)
-	_ = os.WriteFile(idPath, []byte(id+"\n"), 0o600)
+	if err := writeInstallIDAtomic(idPath, id); err != nil {
+		// Another process may have created idPath concurrently; re-read if available.
+		if b, rerr := os.ReadFile(idPath); rerr == nil {
+			if parsed := strings.TrimSpace(string(b)); parsed != "" {
+				r.installID = parsed
+				return r.installID
+			}
+		}
+	}
 	r.installID = id
 	return r.installID
+}
+
+func writeInstallIDAtomic(idPath, id string) error {
+	dir := filepath.Dir(idPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".install-id-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.WriteString(id + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	_ = tmp.Chmod(0o600)
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, idPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // RecordCLICommand records a completed CLI subcommand workflow metric.
@@ -291,9 +334,9 @@ func (r *Recorder) RecordTurnUsage(in TurnUsageInput) {
 		ModelID:        mid,
 		HarnessVersion: strings.TrimSpace(in.HarnessVersion),
 		PermissionMode: strings.TrimSpace(in.PermissionMode),
-		InputTokens:    maxInt64Zero(in.InputTokens),
-		OutputTokens:   maxInt64Zero(in.OutputTokens),
-		CacheTokens:    maxInt64Zero(in.CacheTokens),
+		InputTokens:    maxZero(in.InputTokens),
+		OutputTokens:   maxZero(in.OutputTokens),
+		CacheTokens:    maxZero(in.CacheTokens),
 		CostUSD:        maxFloatZero(in.CostUSD),
 		DurationMs:     maxZero(in.DurationMs),
 		Rounds:         in.Rounds,
@@ -387,6 +430,12 @@ func (r *Recorder) QueuedCount() int {
 // Flush sends any buffered remote telemetry events to the configured Cloudflare Worker endpoint.
 // It is a no-op when disabled, in local mode, or when no endpoint is configured.
 func (r *Recorder) Flush(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+
 	pol := r.currentPolicy()
 	if !pol.Enabled || pol.Mode != ModeRemote || pol.Endpoint == "" {
 		return nil
@@ -645,13 +694,6 @@ func nonEmpty(a, b string) string {
 }
 
 func maxZero(v int64) int64 {
-	if v < 0 {
-		return 0
-	}
-	return v
-}
-
-func maxInt64Zero(v int64) int64 {
 	if v < 0 {
 		return 0
 	}

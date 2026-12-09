@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/google/uuid"
 )
 
 func TestResolvePolicyAndZeroIOWhenDisabled(t *testing.T) {
@@ -230,5 +231,48 @@ func TestLocalJSONLRemoteBatchAndStatsSummary(t *testing.T) {
 	}
 	if evs, _ := ReadEvents(rec.EventsPath()); len(evs) != 0 {
 		t.Fatalf("expected 0 events after Clear, got %d", len(evs))
+	}
+}
+
+func TestConcurrentInstallIDAtomicNoTempLeftovers(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("AFFER_TELEMETRY", "")
+	t.Setenv("DO_NOT_TRACK", "")
+
+	const workers = 12
+	ids := make([]string, workers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rec := NewRecorder(&config.TelemetryConfig{Enabled: true, Mode: ModeLocal}, tmp, "0.1.0")
+			ids[idx] = rec.InstallID()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, id := range ids {
+		if id == "" {
+			t.Fatalf("worker %d got empty install ID", i)
+		}
+		if _, err := uuid.Parse(id); err != nil {
+			t.Fatalf("worker %d got invalid UUID %q: %v", i, id, err)
+		}
+	}
+
+	// Verify no .install-id-*.tmp files remain on disk.
+	telDir := filepath.Join(tmp, "telemetry")
+	entries, err := os.ReadDir(telDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", telDir, err)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in telemetry dir: %s", ent.Name())
+		}
 	}
 }
