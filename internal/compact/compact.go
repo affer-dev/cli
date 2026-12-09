@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -127,17 +128,38 @@ func textOf(msg schema.Message) string {
 	return strings.Join(texts, "\n")
 }
 
-// BuildSummarizerWindow renders the transcript, capping the input at 50%
-// of the context window (min 16000 chars) with an 8000-char head+tail
-// cap per message. Prior [Conversation Summary] messages are always
-// retained. When earlier messages are dropped the transcript is
-// prepended with an honest omission notice.
-func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
-	maxChars := contextWindow / 2
+// summarizerWindowMaxChars converts 50% of a token context window into a
+// character budget at charsPerToken, clamped to at least minWindowChars and
+// guarded against integer overflow.
+func summarizerWindowMaxChars(contextWindow int) int {
+	if contextWindow <= 0 {
+		return minWindowChars
+	}
+	const maxSafeTokens = math.MaxInt / charsPerToken
+	var maxChars int
+	if contextWindow > maxSafeTokens {
+		if contextWindow/2 > maxSafeTokens {
+			maxChars = math.MaxInt
+		} else {
+			maxChars = (contextWindow / 2) * charsPerToken
+		}
+	} else {
+		maxChars = (contextWindow * charsPerToken) / 2
+	}
 	if maxChars < minWindowChars {
 		maxChars = minWindowChars
 	}
-	return buildSummarizerWindowWithin(msgs, maxChars)
+	return maxChars
+}
+
+// BuildSummarizerWindow renders the transcript, capping the input at 50%
+// of the token context window converted to characters at charsPerToken
+// (min 16000 chars) with an 8000-char head+tail cap per message. Prior
+// [Conversation Summary] messages are always retained. When earlier
+// messages are dropped the transcript is prepended with an honest
+// omission notice.
+func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
+	return buildSummarizerWindowWithin(msgs, summarizerWindowMaxChars(contextWindow))
 }
 
 // buildSummarizerWindowWithin honors an explicit byte budget, including on

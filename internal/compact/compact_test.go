@@ -3,6 +3,7 @@ package compact
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,12 +22,12 @@ func msg(id string, role schema.Role, text string) schema.Message {
 
 func TestBuildSummarizerWindowCapsAndNotice(t *testing.T) {
 	var msgs []schema.Message
-	// 5 messages of ~10KB each with a context window of 50k → 25k char cap.
+	// 10 messages of ~10KB each with a 12.5k-token context window → 25k char cap.
 	for i := 0; i < 5; i++ {
 		msgs = append(msgs, msg("m1", schema.RoleUser, strings.Repeat("u", 10000)))
 		msgs = append(msgs, msg("a1", schema.RoleAssistant, strings.Repeat("a", 10000)))
 	}
-	w := BuildSummarizerWindow(msgs, 50000)
+	w := BuildSummarizerWindow(msgs, 12500)
 	if w.DroppedCount == 0 {
 		t.Fatalf("expected dropped messages, got 0")
 	}
@@ -393,5 +394,119 @@ func TestIsUserTurn(t *testing.T) {
 		if got := isUserTurn(schema.Message{Role: schema.RoleUser, Parts: c.parts}); got != c.want {
 			t.Errorf("%s: isUserTurn=%v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestBuildSummarizerWindowTokenToCharBudget(t *testing.T) {
+	// 128k-token context window → 64k tokens = 256,000 chars budget.
+	// 20 messages of 10,000 chars (~200KB total) must all be retained (under the
+	// old 1-char-per-token bug, 64k chars would have dropped ~14 of them).
+	var msgs20 []schema.Message
+	for i := 0; i < 20; i++ {
+		msgs20 = append(msgs20, msg("m"+strconv.Itoa(i), schema.RoleUser, strings.Repeat("x", 10000)))
+	}
+	w20 := BuildSummarizerWindow(msgs20, 128000)
+	if w20.DroppedCount != 0 || len(w20.Kept) != 20 {
+		t.Fatalf("128k-token window prematurely dropped messages: kept=%d dropped=%d len=%d", len(w20.Kept), w20.DroppedCount, len(w20.Transcript))
+	}
+
+	// 30 messages of 10,000 chars (~300KB total) exceed the 256,000-char cap,
+	// so earlier messages are dropped while keeping ~25 messages within budget.
+	var msgs30 []schema.Message
+	for i := 0; i < 30; i++ {
+		msgs30 = append(msgs30, msg("m"+strconv.Itoa(i), schema.RoleUser, strings.Repeat("y", 10000)))
+	}
+	w30 := BuildSummarizerWindow(msgs30, 128000)
+	if w30.DroppedCount == 0 {
+		t.Fatalf("expected overflow messages to be dropped beyond 256k chars")
+	}
+	if len(w30.Transcript) > 256000 {
+		t.Fatalf("transcript length %d exceeded 256000-char cap", len(w30.Transcript))
+	}
+	if len(w30.Kept) < 24 {
+		t.Fatalf("kept only %d messages for 128k-token window; expected >= 24", len(w30.Kept))
+	}
+}
+
+func TestBuildSummarizerWindowEdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		contextWindow int
+		want          int
+	}{
+		{"negative", -50000, minWindowChars},
+		{"zero", 0, minWindowChars},
+		{"small_below_min", 4000, minWindowChars},
+		{"exact_min_boundary", 8000, minWindowChars},
+		{"realistic_100k", 100000, 200000},
+		{"realistic_128k", 128000, 256000},
+		{"max_int_no_overflow", math.MaxInt, math.MaxInt},
+		{"half_max_int_no_overflow", math.MaxInt / 2, (math.MaxInt / 4) * charsPerToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := summarizerWindowMaxChars(tc.contextWindow); got != tc.want {
+				t.Fatalf("summarizerWindowMaxChars(%d) = %d, want %d", tc.contextWindow, got, tc.want)
+			}
+		})
+	}
+
+	// Verify BuildSummarizerWindow clamps zero/negative windows cleanly to minWindowChars.
+	msgs := []schema.Message{
+		msg("m1", schema.RoleUser, strings.Repeat("a", 10000)),
+		msg("m2", schema.RoleUser, strings.Repeat("b", 10000)),
+		msg("m3", schema.RoleUser, strings.Repeat("c", 10000)),
+	}
+	for _, cw := range []int{-100, 0, 2000} {
+		w := BuildSummarizerWindow(msgs, cw)
+		if len(w.Transcript) > minWindowChars {
+			t.Fatalf("contextWindow=%d: transcript len %d > minWindowChars %d", cw, len(w.Transcript), minWindowChars)
+		}
+		if w.DroppedCount == 0 {
+			t.Fatalf("contextWindow=%d: expected older messages dropped at minWindowChars clamp", cw)
+		}
+	}
+}
+
+func TestCompactOverflowShrinkWithCorrectedTokenBudget(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "s1", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// 24 messages of 10,000 chars (~240KB) fit inside the corrected 256k-char
+	// budget for a 128k-token window, then trigger a summarizer overflow retry.
+	for i := 0; i < 24; i++ {
+		m := msg("m"+strconv.Itoa(i), schema.RoleUser, strings.Repeat("z", 10000))
+		m.SessionID = "s1"
+		if err := st.AppendMessage(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var widths []int
+	summarizer := func(_ context.Context, transcript string) (string, error) {
+		widths = append(widths, len(transcript))
+		if len(transcript) > 150000 {
+			return "", errors.New("prompt is too long: maximum context length exceeded")
+		}
+		return "shrunk summary", nil
+	}
+	if _, err := Compact(context.Background(), Options{
+		Store:         st,
+		SessionID:     "s1",
+		ContextWindow: 128000,
+		Summarizer:    summarizer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(widths) != 2 || widths[0] <= 150000 || widths[1] > 150000 {
+		t.Fatalf("expected 1 overflow shrink from >150k to <=150k, got widths=%v", widths)
+	}
+	recent, _ := st.History("s1", false)
+	if len(recent) != 1 || !strings.Contains(recent[0].Parts[0].Text, "shrunk summary") {
+		t.Fatalf("expected shrunk summary stored, got %+v", recent)
 	}
 }
