@@ -3,6 +3,7 @@
 package rollout
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -43,20 +44,20 @@ type Record struct {
 
 // SessionMetaPayload captures static and lifecycle metadata for a session rollout.
 type SessionMetaPayload struct {
-	ID              string   `json:"id"`
-	SessionID       string   `json:"session_id,omitempty"`
-	ForkedFromID    string   `json:"forked_from_id,omitempty"`
-	ParentID        string   `json:"parent_id,omitempty"`
-	ParentSessionID string   `json:"parent_session_id,omitempty"`
-	Title           string   `json:"title,omitempty"`
-	Timestamp       string   `json:"timestamp"`
-	Cwd             string   `json:"cwd,omitempty"`
-	Originator      string   `json:"originator,omitempty"`
-	CLIVersion      string   `json:"cli_version,omitempty"`
-	Source          string   `json:"source,omitempty"`
-	Model           string   `json:"model,omitempty"`
-	GitBranch       string   `json:"git_branch,omitempty"`
-	GitSHA          string   `json:"git_sha,omitempty"`
+	ID                  string   `json:"id"`
+	SessionID           string   `json:"session_id,omitempty"`
+	ForkedFromID        string   `json:"forked_from_id,omitempty"`
+	ParentID            string   `json:"parent_id,omitempty"`
+	ParentSessionID     string   `json:"parent_session_id,omitempty"`
+	Title               string   `json:"title,omitempty"`
+	Timestamp           string   `json:"timestamp"`
+	Cwd                 string   `json:"cwd,omitempty"`
+	Originator          string   `json:"originator,omitempty"`
+	CLIVersion          string   `json:"cli_version,omitempty"`
+	Source              string   `json:"source,omitempty"`
+	Model               string   `json:"model,omitempty"`
+	GitBranch           string   `json:"git_branch,omitempty"`
+	GitSHA              string   `json:"git_sha,omitempty"`
 	AgentRole           string   `json:"agent_role,omitempty"`
 	AgentNickname       string   `json:"agent_nickname,omitempty"`
 	AgentDepth          int      `json:"agent_depth,omitempty"`
@@ -343,13 +344,21 @@ func moveRolloutFile(fromBase, toBase, srcPath string) (string, error) {
 		rel = filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), filepath.Base(cleanSrc))
 	}
 	dstPath := filepath.Join(toBase, rel)
-	if filepath.Clean(dstPath) == cleanSrc {
+	cleanDst := filepath.Clean(dstPath)
+	if cleanDst == cleanSrc {
 		return dstPath, nil
 	}
 
-	muSrc := lockForPath(cleanSrc)
-	muSrc.Lock()
-	defer muSrc.Unlock()
+	first, second := cleanSrc, cleanDst
+	if second < first {
+		first, second = second, first
+	}
+	muFirst := lockForPath(first)
+	muSecond := lockForPath(second)
+	muFirst.Lock()
+	defer muFirst.Unlock()
+	muSecond.Lock()
+	defer muSecond.Unlock()
 
 	if _, err := os.Stat(cleanSrc); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -390,16 +399,34 @@ func copyFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".rollout-copy-*")
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 // DiscoverRollouts walks dir recursively and collects rollout-*.jsonl files plus their SessionMetaPayload if present.
@@ -427,18 +454,9 @@ func DiscoverRollouts(dir string, archived bool) ([]DiscoveredRollout, error) {
 			SessionID: parseSessionIDFromFilename(name),
 			Archived:  archived,
 		}
-		recs, _, _, readErr := ReadFromOffset(path, 0, 0)
-		if readErr == nil {
-			for _, r := range recs {
-				if r.Type == TypeSessionMeta {
-					var meta SessionMetaPayload
-					if json.Unmarshal(r.Payload, &meta) == nil && meta.ID != "" {
-						dr.Meta = &meta
-						dr.SessionID = meta.ID
-						break
-					}
-				}
-			}
+		if meta, readErr := readSessionMeta(path); readErr == nil && meta != nil {
+			dr.Meta = meta
+			dr.SessionID = meta.ID
 		}
 		out = append(out, dr)
 		return nil
@@ -450,6 +468,91 @@ func DiscoverRollouts(dir string, archived bool) ([]DiscoveredRollout, error) {
 		return out[i].Path < out[j].Path
 	})
 	return out, nil
+}
+
+const (
+	maxSessionMetaScanLines = 64
+	maxSessionMetaScanBytes = 2 * 1024 * 1024
+)
+
+// readSessionMeta streams a rollout file line-by-line until it finds the first
+// TypeSessionMeta record with a non-empty ID, avoiding reading large rollout files in full.
+func readSessionMeta(path string) (*SessionMetaPayload, error) {
+	mu := lockForPath(path)
+	mu.Lock()
+	defer mu.Unlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 8*1024)
+	totalBytes := 0
+	for lineNum := 0; lineNum < maxSessionMetaScanLines && totalBytes < maxSessionMetaScanBytes; lineNum++ {
+		line, n, complete, tooLong, err := readBoundedJSONLLine(br, maxSessionMetaScanBytes-totalBytes)
+		totalBytes += n
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if !complete {
+			break
+		}
+		if !tooLong {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				var rec Record
+				if json.Unmarshal(trimmed, &rec) == nil && rec.Type == TypeSessionMeta {
+					var meta SessionMetaPayload
+					if json.Unmarshal(rec.Payload, &meta) == nil && meta.ID != "" {
+						return &meta, nil
+					}
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	return nil, nil
+}
+
+// readBoundedJSONLLine reads up to the next '\n' without allocating past maxBytes.
+// If a line exceeds maxBytes, it discards the remainder up to maxBytes and marks tooLong.
+func readBoundedJSONLLine(br *bufio.Reader, maxBytes int) (line []byte, readBytes int, complete bool, tooLong bool, err error) {
+	if maxBytes <= 0 {
+		return nil, 0, false, true, nil
+	}
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		readBytes += len(frag)
+		if !tooLong {
+			if len(line)+len(frag) > maxBytes {
+				tooLong = true
+				line = nil
+			} else if rerr == nil && len(line) == 0 {
+				// Fast path: single-chunk complete line without extra copy.
+				return frag[:len(frag)-1], readBytes, true, false, nil
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if rerr == nil {
+			if !tooLong && len(line) > 0 && line[len(line)-1] == '\n' {
+				line = line[:len(line)-1]
+			}
+			return line, readBytes, true, tooLong, nil
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			if readBytes >= maxBytes {
+				return nil, readBytes, false, true, nil
+			}
+			continue
+		}
+		// EOF or read error before newline: treat partial trailing line as incomplete.
+		return nil, readBytes, false, tooLong, rerr
+	}
 }
 
 func parseSessionIDFromFilename(name string) string {
@@ -540,7 +643,7 @@ func FindByNameInIndex(indexPath, name string) (IndexEntry, bool, error) {
 	found := false
 	for _, e := range latest {
 		if e.ThreadName == name {
-			if !found || e.UpdatedAt > match.UpdatedAt {
+			if !found || newerTimestamp(e.UpdatedAt, match.UpdatedAt) {
 				match = e
 				found = true
 			}
@@ -551,13 +654,22 @@ func FindByNameInIndex(indexPath, name string) (IndexEntry, bool, error) {
 	}
 	for _, e := range latest {
 		if strings.EqualFold(e.ThreadName, name) {
-			if !found || e.UpdatedAt > match.UpdatedAt {
+			if !found || newerTimestamp(e.UpdatedAt, match.UpdatedAt) {
 				match = e
 				found = true
 			}
 		}
 	}
 	return match, found, nil
+}
+
+func newerTimestamp(a, b string) bool {
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	if errA == nil && errB == nil {
+		return ta.After(tb)
+	}
+	return a > b
 }
 
 // ErrSessionLocked indicates another writer currently holds the advisory lock file.
@@ -588,11 +700,22 @@ func AcquireLock(locksDir, sessionID string, staleAfter time.Duration) (*Lock, e
 		AcquiredAt: time.Now().UTC().Format(time.RFC3339Nano),
 	})
 
+	mu := lockForPath(p)
+	mu.Lock()
+	defer mu.Unlock()
+
 	for attempt := 0; attempt < 2; attempt++ {
 		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			_, _ = f.Write(payload)
-			_ = f.Close()
+			if _, werr := f.Write(payload); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(p)
+				return nil, fmt.Errorf("rollout lock write: %w", werr)
+			}
+			if cerr := f.Close(); cerr != nil {
+				_ = os.Remove(p)
+				return nil, fmt.Errorf("rollout lock close: %w", cerr)
+			}
 			return &Lock{path: p}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -600,8 +723,12 @@ func AcquireLock(locksDir, sessionID string, staleAfter time.Duration) (*Lock, e
 		}
 		if staleAfter > 0 {
 			if info, statErr := os.Stat(p); statErr == nil && time.Since(info.ModTime()) > staleAfter {
-				_ = os.Remove(p)
-				continue
+				// Re-verify before removal so a concurrently replaced fresh lock is not deleted.
+				if info2, statErr2 := os.Stat(p); statErr2 == nil && os.SameFile(info, info2) &&
+					info2.ModTime().Equal(info.ModTime()) && time.Since(info2.ModTime()) > staleAfter {
+					_ = os.Remove(p)
+					continue
+				}
 			}
 		}
 		return nil, ErrSessionLocked
