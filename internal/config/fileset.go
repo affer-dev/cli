@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -32,13 +34,27 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(path, 0o600)
+			_ = os.Remove(path)
+			if err2 := os.Rename(tmpName, path); err2 == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // WriteKey sets dotPath to value in the JSONC file at path, creating the
@@ -272,13 +288,20 @@ func valueEndOffset(src string, start int, kind schema.NodeKind) (int, bool) {
 	}
 }
 
+func runeByteLen(r rune) int {
+	if n := utf8.RuneLen(r); n > 0 {
+		return n
+	}
+	return utf8.RuneLen(utf8.RuneError)
+}
+
 func byteToRuneIndex(runes []rune, byteOff int) int {
 	off := 0
 	for i := range runes {
 		if off >= byteOff {
 			return i
 		}
-		off += len(string(runes[i]))
+		off += runeByteLen(runes[i])
 	}
 	return len(runes)
 }
@@ -286,7 +309,7 @@ func byteToRuneIndex(runes []rune, byteOff int) int {
 func runeToByteIndex(runes []rune, idx int) int {
 	off := 0
 	for i := 0; i < idx && i < len(runes); i++ {
-		off += len(string(runes[i]))
+		off += runeByteLen(runes[i])
 	}
 	return off
 }

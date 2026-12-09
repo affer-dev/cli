@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -23,9 +24,11 @@ func LoadAuth(path string) (AuthStore, error) {
 		}
 		return nil, err
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		if err := os.Chmod(path, 0o600); err != nil {
-			return nil, fmt.Errorf("tighten auth file mode: %w", err)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm&0o077 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, fmt.Errorf("tighten auth file mode: %w", err)
+			}
 		}
 	}
 	data, err := os.ReadFile(path)

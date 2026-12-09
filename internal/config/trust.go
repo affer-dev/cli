@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/affer-dev/affer/internal/paths"
 )
@@ -70,19 +71,18 @@ func readTrustLedger() (trustLedger, error) {
 	return l, nil
 }
 
+var trustLedgerMu sync.Mutex
+
 func writeTrustLedger(l trustLedger) error {
-	if err := os.MkdirAll(filepath.Dir(TrustLedgerPath()), 0o700); err != nil {
+	path := TrustLedgerPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(l, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := TrustLedgerPath() + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, TrustLedgerPath())
+	return atomicWrite(path, append(data, '\n'), 0o600)
 }
 
 // IsProjectConfigTrusted reports whether the given project affer.json content
@@ -108,6 +108,8 @@ func TrustProjectConfig(projectConfig string) error {
 }
 
 func trustConfigBytes(projectConfig string, data []byte) error {
+	trustLedgerMu.Lock()
+	defer trustLedgerMu.Unlock()
 	l, err := readTrustLedger()
 	if err != nil {
 		// A corrupt or foreign ledger must not block approving a project;
@@ -156,6 +158,8 @@ func UntrustProjectConfig(projectConfig string) error {
 }
 
 func untrustConfigBytes(projectConfig string) error {
+	trustLedgerMu.Lock()
+	defer trustLedgerMu.Unlock()
 	l, err := readTrustLedger()
 	if err != nil {
 		l = trustLedger{Projects: map[string]string{}}
@@ -179,6 +183,7 @@ func stripUntrustedProject(layer map[string]any) []string {
 	drop(layer, "hooks", "hooks")
 	drop(layer, "lsp", "lsp")         // LSP entries launch commands
 	drop(layer, "shell", "shell")     // custom shell binary
+	drop(layer, "verify", "verify")   // verify launches a shell command
 	drop(layer, "sandbox", "sandbox") // prevent untrusted repo weakening sandbox or widening writable paths
 	drop(layer, "telemetry", "telemetry")
 
