@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/affer-dev/affer/internal/procenv"
@@ -31,12 +32,19 @@ const (
 	SessionEnd       Event = "SessionEnd"
 )
 
+const (
+	defaultHookTimeout  = 60 * time.Second
+	maxHookTimeout      = 300 * time.Second
+	maxHookOutputBytes  = 256 << 10
+	hookTruncatedSuffix = "\n... (truncated)"
+)
+
 // Hook is one configured hook.
 type Hook struct {
 	Event    Event  `json:"event"`
 	ToolName string `json:"toolName,omitempty"` // regex matched against tool_name (or event)
 	Command  string `json:"command"`
-	Timeout  int    `json:"timeout,omitempty"` // ms, default 60000
+	Timeout  int    `json:"timeout,omitempty"` // ms, default 60000, max 300000
 }
 
 // Payload is the JSON piped to the hook's stdin.
@@ -90,6 +98,94 @@ type hookDecisionJSON struct {
 	} `json:"hookSpecificOutput"`
 }
 
+type compiledRegex struct {
+	re  *regexp.Regexp
+	err error
+}
+
+var (
+	regexCache sync.Map // map[string]compiledRegex
+
+	prepareHook = func(ctx context.Context, spec procenv.Spec) (*procenv.Prepared, error) {
+		return procenv.DefaultRunner().Prepare(ctx, spec)
+	}
+
+	warnInvalidRegex = func(pattern string, err error) {
+		fmt.Fprintf(os.Stderr, "affer: hooks: invalid toolName regex %q: %v\n", pattern, err)
+	}
+)
+
+func compileToolRegex(pattern string) (*regexp.Regexp, error) {
+	if cached, ok := regexCache.Load(pattern); ok {
+		entry := cached.(compiledRegex)
+		return entry.re, entry.err
+	}
+	re, err := regexp.Compile(pattern)
+	actual, _ := regexCache.LoadOrStore(pattern, compiledRegex{re: re, err: err})
+	entry := actual.(compiledRegex)
+	return entry.re, entry.err
+}
+
+func clampHookTimeout(ms int) time.Duration {
+	if ms <= 0 {
+		return defaultHookTimeout
+	}
+	maxMs := int(maxHookTimeout / time.Millisecond)
+	if ms >= maxMs {
+		return maxHookTimeout
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// cappedBuffer buffers up to limit bytes and discards excess writes cleanly so
+// a noisy hook subprocess never blocks on a full pipe or exhausts memory.
+type cappedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newCappedBuffer(limit int) *cappedBuffer {
+	return &cappedBuffer{limit: limit}
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(p)
+	if c.limit > 0 {
+		room := c.limit - c.buf.Len()
+		if room <= 0 {
+			c.truncated = true
+			return n, nil
+		}
+		if len(p) > room {
+			p = p[:room]
+			c.truncated = true
+		}
+	}
+	_, _ = c.buf.Write(p)
+	return n, nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.truncated {
+		return c.buf.String() + hookTruncatedSuffix
+	}
+	return c.buf.String()
+}
+
+func (c *cappedBuffer) RawBytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, c.buf.Len())
+	copy(out, c.buf.Bytes())
+	return out
+}
+
 // Dispatch runs all matching hooks for the event in order.
 // A hook blocks when: exit code 2, or stdout JSON {"decision":"block"}
 // / {"permissionDecision":"deny"}. First block wins. Without a block, the
@@ -98,6 +194,7 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 	var combined *Decision
 	payload.Event = string(ev)
 	payload.Cwd = projectDir
+	var payloadJSON []byte
 	for _, h := range hooks {
 		if h.Event != ev {
 			continue
@@ -107,103 +204,27 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 			target = string(ev)
 		}
 		if h.ToolName != "" {
-			re, err := regexp.Compile(h.ToolName)
-			if err != nil || !re.MatchString(target) {
+			re, err := compileToolRegex(h.ToolName)
+			if err != nil {
+				warnInvalidRegex(h.ToolName, err)
+				continue
+			}
+			if !re.MatchString(target) {
 				continue
 			}
 		}
-		timeout := 60 * time.Second
-		if h.Timeout > 0 {
-			timeout = time.Duration(h.Timeout) * time.Millisecond
-		}
-		hctx, cancel := context.WithTimeout(ctx, timeout)
-		payloadJSON, _ := json.Marshal(payload)
-		command := h.Command
-		if runtime.GOOS == "windows" {
-			if _, statErr := os.Stat(command); statErr == nil {
-				command = filepath.ToSlash(command)
+		if payloadJSON == nil {
+			var err error
+			payloadJSON, err = json.Marshal(payload)
+			if err != nil {
+				return &Decision{Blocked: true, ExitCode: 1, Reason: fmt.Sprintf("hook error: marshal payload: %v", err)}
 			}
 		}
-		prep, prepErr := procenv.DefaultRunner().Prepare(hctx, procenv.Spec{
-			UseLoginShell: true,
-			Command:       command,
-			Dir:           projectDir,
-			Env:           map[string]string{"AFFER_PROJECT_DIR": projectDir},
-		})
-		if prepErr != nil {
-			prep.Cleanup()
-			cancel()
-			return &Decision{Blocked: true, ExitCode: 1, Reason: fmt.Sprintf("hook error: %v", prepErr)}
-		}
-		cmd := prep.Cmd
-		cmd.Stdin = bytes.NewReader(payloadJSON)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		var errOut bytes.Buffer
-		cmd.Stderr = &errOut
-		// A descendant that escapes the process group (setsid, or any child
-		// on platforms without group kill) can keep the output pipes open;
-		// without a WaitDelay, Wait (and thus the hook timeout) blocks until
-		// that process exits.
-		cmd.WaitDelay = 2 * time.Second
-
-		var err error
-		timedOut := false
-		if startErr := cmd.Start(); startErr != nil {
-			err = startErr
-		} else {
-			done := make(chan error, 1)
-			go func() { done <- cmd.Wait() }()
-			select {
-			case err = <-done:
-			case <-hctx.Done():
-				timedOut = true
-				procenv.KillTree(cmd)
-				<-done
-				err = hctx.Err()
-			}
-		}
-		cancel()
-		dec := &Decision{Stdout: out.String(), Stderr: errOut.String()}
-		if err != nil {
-			if timedOut {
-				dec.Blocked = true
-				dec.ExitCode = 1
-				dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(errOut.String()))
-				return dec
-			}
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				dec.ExitCode = exitErr.ExitCode()
-			} else {
-				dec.Blocked = true
-				dec.ExitCode = 1
-				dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(errOut.String()))
-				return dec // infrastructure failure blocks conservatively
-			}
-		}
-		if dec.ExitCode == 2 {
-			dec.Blocked = true
-			dec.Reason = strings0(errOut.String(), strings0(out.String(), "blocked by hook "+h.Command))
+		dec, shouldBlock := runSingleHook(ctx, h, ev, payloadJSON, projectDir)
+		if shouldBlock {
 			return dec
 		}
-		var hd hookDecisionJSON
-		parsed := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &hd) == nil
-		if parsed && dec.ExitCode == 0 {
-			if hd.Decision == "block" || hd.PermissionDecision == "deny" || hd.HookSpecificOutput.PermissionDecision == "deny" {
-				dec.Blocked = true
-				dec.Reason = strings0(hd.Reason, strings0(hd.HookSpecificOutput.PermissionDecisionReason, "blocked by hook "+h.Command))
-				return dec
-			}
-		}
-		if dec.ExitCode != 0 {
-			continue // a failed hook's output is not model context
-		}
-		if parsed {
-			dec.Context = strings.TrimSpace(hd.HookSpecificOutput.AdditionalContext)
-		} else if ev == UserPromptSubmit || ev == SessionStart {
-			dec.Context = strings.TrimSpace(out.String())
-		}
-		if dec.Context != "" {
+		if dec != nil && dec.Context != "" {
 			if combined == nil {
 				combined = &Decision{}
 			}
@@ -215,6 +236,103 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 		}
 	}
 	return combined
+}
+
+func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, projectDir string) (*Decision, bool) {
+	timeout := clampHookTimeout(h.Timeout)
+	hctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	command := h.Command
+	if runtime.GOOS == "windows" {
+		if _, statErr := os.Stat(command); statErr == nil {
+			command = filepath.ToSlash(command)
+		}
+	}
+	prep, prepErr := prepareHook(hctx, procenv.Spec{
+		UseLoginShell: true,
+		Command:       command,
+		Dir:           projectDir,
+		Env:           map[string]string{"AFFER_PROJECT_DIR": projectDir},
+	})
+	if prep != nil && prep.Cleanup != nil {
+		defer prep.Cleanup()
+	}
+	if prepErr != nil {
+		return &Decision{Blocked: true, ExitCode: 1, Reason: fmt.Sprintf("hook error: %v", prepErr)}, true
+	}
+
+	cmd := prep.Cmd
+	cmd.Stdin = bytes.NewReader(payloadJSON)
+	out := newCappedBuffer(maxHookOutputBytes)
+	errOut := newCappedBuffer(maxHookOutputBytes)
+	cmd.Stdout = out
+	cmd.Stderr = errOut
+	// A descendant that escapes the process group (setsid, or any child
+	// on platforms without group kill) can keep the output pipes open;
+	// without a WaitDelay, Wait (and thus the hook timeout) blocks until
+	// that process exits.
+	cmd.WaitDelay = 2 * time.Second
+
+	var err error
+	timedOut := false
+	if startErr := cmd.Start(); startErr != nil {
+		err = startErr
+	} else {
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err = <-done:
+		case <-hctx.Done():
+			timedOut = true
+			procenv.KillTree(cmd)
+			<-done
+			err = hctx.Err()
+		}
+	}
+
+	stdoutStr := out.String()
+	stderrStr := errOut.String()
+	dec := &Decision{Stdout: stdoutStr, Stderr: stderrStr}
+	if err != nil {
+		if timedOut {
+			dec.Blocked = true
+			dec.ExitCode = 1
+			dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(stderrStr))
+			return dec, true
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			dec.ExitCode = exitErr.ExitCode()
+		} else {
+			dec.Blocked = true
+			dec.ExitCode = 1
+			dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(stderrStr))
+			return dec, true // infrastructure failure blocks conservatively
+		}
+	}
+	if dec.ExitCode == 2 {
+		dec.Blocked = true
+		dec.Reason = strings0(stderrStr, strings0(stdoutStr, "blocked by hook "+h.Command))
+		return dec, true
+	}
+	var hd hookDecisionJSON
+	parsed := json.Unmarshal(bytes.TrimSpace(out.RawBytes()), &hd) == nil
+	if parsed && dec.ExitCode == 0 {
+		if hd.Decision == "block" || hd.PermissionDecision == "deny" || hd.HookSpecificOutput.PermissionDecision == "deny" {
+			dec.Blocked = true
+			dec.Reason = strings0(hd.Reason, strings0(hd.HookSpecificOutput.PermissionDecisionReason, "blocked by hook "+h.Command))
+			return dec, true
+		}
+	}
+	if dec.ExitCode != 0 {
+		return nil, false // a failed hook's output is not model context
+	}
+	if parsed {
+		dec.Context = strings.TrimSpace(hd.HookSpecificOutput.AdditionalContext)
+	} else if ev == UserPromptSubmit || ev == SessionStart {
+		dec.Context = strings.TrimSpace(stdoutStr)
+	}
+	return dec, false
 }
 
 func strings0(s, fallback string) string {
