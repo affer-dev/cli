@@ -15,6 +15,8 @@ import (
 // event is applied to the view model on the Update thread (no races).
 type agentEventMsg schema.AgentEvent
 
+type agentEventBatchMsg []schema.AgentEvent
+
 type agentDoneMsg struct{}
 
 type spinnerTickMsg struct{}
@@ -283,13 +285,11 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.app.Print("loaded prompt from external editor")
 		return m, nil
 	case agentEventMsg:
-		m.app.VM.Apply(schema.AgentEvent(msg))
-		if msg.Type == "queued_sent" {
-			if m.renderCache != nil {
-				m.renderCache.entries = map[int]renderCacheEntry{}
-				m.renderCache.prefixes = map[int]renderCacheEntry{}
-			}
-			m.queueClamp()
+		m.applyAgentEvent(schema.AgentEvent(msg))
+		return m, pumpEvents(m.evCh)
+	case agentEventBatchMsg:
+		for _, ev := range msg {
+			m.applyAgentEvent(ev)
 		}
 		return m, pumpEvents(m.evCh)
 	case agentDoneMsg:
@@ -372,6 +372,17 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 	return m, nil
+}
+
+func (m *model) applyAgentEvent(ev schema.AgentEvent) {
+	m.app.VM.Apply(ev)
+	if ev.Type == "queued_sent" {
+		if m.renderCache != nil {
+			m.renderCache.entries = map[int]renderCacheEntry{}
+			m.renderCache.prefixes = map[int]renderCacheEntry{}
+		}
+		m.queueClamp()
+	}
 }
 
 func (m model) View() string {

@@ -268,6 +268,13 @@ func ParseLoopSpec(args string) (every time.Duration, prompt, action string, err
 	return every, strings.Join(parts[1:], " "), "set", nil
 }
 
+// ParseLoopInterval parses a loop interval token (e.g. "30s", "15m", "1h", "2d", "every 5m")
+// enforcing the safe [10s, 7d] bounds shared by TUI /loop and headless `affer run --loop`.
+func ParseLoopInterval(tok string) (time.Duration, error) {
+	d, _, _, err := parseLoopInterval(strings.TrimSpace(tok))
+	return d, err
+}
+
 func parseLoopInterval(tok string) (time.Duration, string, string, error) {
 	m := loopIntervalRe.FindStringSubmatch(strings.ToLower(tok))
 	if m == nil {

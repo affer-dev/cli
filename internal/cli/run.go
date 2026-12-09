@@ -63,6 +63,8 @@ type RunFlags struct {
 	Name               string
 	AllProjects        bool
 	VerifyCmd          string
+	LoopInterval       time.Duration
+	LoopMax            int
 }
 
 // parseRunFlags parses `affer run` arguments. Unknown flags are usage errors.
@@ -255,6 +257,26 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 				return nil, bad("--verify-cmd requires a value", nil)
 			}
 			f.VerifyCmd = strings.TrimSpace(v)
+		case key == "--loop":
+			v, ok := val("--loop")
+			if !ok {
+				return nil, bad("--loop requires a duration (e.g. 30s, 5m, 1h)", nil)
+			}
+			d, err := tui.ParseLoopInterval(v)
+			if err != nil {
+				return nil, bad("--loop: %v", err)
+			}
+			f.LoopInterval = d
+		case key == "--loop-max":
+			v, ok := val("--loop-max")
+			if !ok {
+				return nil, bad("--loop-max requires a positive integer", nil)
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil || n <= 0 {
+				return nil, bad("invalid --loop-max %q", v)
+			}
+			f.LoopMax = n
 		case a == "--last":
 			f.Last = true
 		case a == "--all" || a == "--all-projects":
@@ -497,48 +519,69 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
 		return RunResult{SessionID: sessionID}, ExitUsage
 	}
-	evs, err := ag.RunSession(ctx, sessionID, prompt, attachments)
-	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
-		return RunResult{SessionID: sessionID}, ExitError
+	runOnce := func() (RunResult, int) {
+		evs, err := ag.RunSession(ctx, sessionID, prompt, attachments)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return RunResult{SessionID: sessionID}, ExitError
+		}
+
+		res := c.consumeEvents(c.out(), c.err(), evs, flags)
+		res.SessionID = sessionID
+		if flags.OutputFormat == "stream-json" && prevLastMsgID != "" && res.SessionID == "" {
+			res.SessionID = sessionID
+		}
+		if res.Reason == string(schema.CompleteAborted) || ctx.Err() != nil {
+			return res, ExitAborted
+		}
+		if res.Reason == string(schema.CompleteError) {
+			return res, ExitError
+		}
+		if flags.VerifyCmd != "" {
+			vres, verr := runtime.RunVerify(ctx, runtime.VerifyOptions{
+				Root:      root,
+				Command:   flags.VerifyCmd,
+				ShellPath: cfg.Shell.Path,
+				ShellArgs: cfg.Shell.Args,
+				Timeout:   runtime.EffectiveVerifyTimeout(cfg.Verify.TimeoutMs),
+			})
+			if verr != nil {
+				fmt.Fprintf(c.err(), "affer verify: %v\n", verr)
+				return res, ExitError
+			}
+			if !vres.Passed {
+				if vres.TimedOut {
+					fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (timed out after %s)\n%s\n", vres.Command, vres.Duration.Round(time.Millisecond), vres.Output)
+				} else {
+					fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (exit %d, %s)\n%s\n", vres.Command, vres.ExitCode, vres.Duration.Round(time.Millisecond), vres.Output)
+				}
+				return res, ExitError
+			}
+			if !flags.Quiet && flags.OutputFormat == "text" {
+				fmt.Fprintf(c.out(), "verify PASS: `%s` (%s)\n", vres.Command, vres.Duration.Round(time.Millisecond))
+			}
+		}
+		return res, ExitOK
 	}
 
-	res := c.consumeEvents(c.out(), c.err(), evs, flags)
-	res.SessionID = sessionID
-	if flags.OutputFormat == "stream-json" && prevLastMsgID != "" && res.SessionID == "" {
-		res.SessionID = sessionID
+	if flags.LoopInterval <= 0 {
+		return runOnce()
 	}
-	if res.Reason == string(schema.CompleteAborted) || ctx.Err() != nil {
-		return res, ExitAborted
-	}
-	if res.Reason == string(schema.CompleteError) {
-		return res, ExitError
-	}
-	if flags.VerifyCmd != "" {
-		vres, verr := runtime.RunVerify(ctx, runtime.VerifyOptions{
-			Root:      root,
-			Command:   flags.VerifyCmd,
-			ShellPath: cfg.Shell.Path,
-			ShellArgs: cfg.Shell.Args,
-			Timeout:   runtime.EffectiveVerifyTimeout(cfg.Verify.TimeoutMs),
-		})
-		if verr != nil {
-			fmt.Fprintf(c.err(), "affer verify: %v\n", verr)
-			return res, ExitError
+
+	var lastRes RunResult
+	for iter := 1; ; iter++ {
+		var code int
+		lastRes, code = runOnce()
+		if code != ExitOK {
+			return lastRes, code
 		}
-		if !vres.Passed {
-			if vres.TimedOut {
-				fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (timed out after %s)\n%s\n", vres.Command, vres.Duration.Round(time.Millisecond), vres.Output)
-			} else {
-				fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (exit %d, %s)\n%s\n", vres.Command, vres.ExitCode, vres.Duration.Round(time.Millisecond), vres.Output)
-			}
-			return res, ExitError
+		if flags.LoopMax > 0 && iter >= flags.LoopMax {
+			return lastRes, ExitOK
 		}
-		if !flags.Quiet && flags.OutputFormat == "text" {
-			fmt.Fprintf(c.out(), "verify PASS: `%s` (%s)\n", vres.Command, vres.Duration.Round(time.Millisecond))
+		if !waitLoopInterval(ctx, flags.LoopInterval) {
+			return lastRes, ExitAborted
 		}
 	}
-	return res, ExitOK
 }
 
 // expandRunPrompt applies slash-command semantics for `affer run`: custom
@@ -653,4 +696,16 @@ func latestSessionID(st *store.Store, project string) string {
 		return ""
 	}
 	return sess[0].ID
+}
+
+// waitLoopInterval sleeps for d or returns false immediately when ctx is canceled.
+var waitLoopInterval = func(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }

@@ -440,6 +440,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	if status != "" {
 		status = "\n" + status
 	}
+	finish()
 	rawOut := decodeConsoleOutput(out.String())
 	if runErr != nil && prep.backend != "none" && prep.mode != sandbox.ModeDangerFullAccess && looksLikeSandboxDenial(rawOut) {
 		ctx.emitSandboxEvent("warn", "sandbox.denial", fmt.Sprintf("command denied under sandbox (%s/%s): %s", prep.backend, prep.mode, summarizeSandboxFailure(rawOut)))

@@ -39,14 +39,39 @@ func waitRequest(ch <-chan uiRequest, closed <-chan struct{}) tea.Cmd {
 	}
 }
 
-// pumpEvents reads one event per command invocation.
+// pumpEvents waits for the next agent event so the first token of a turn
+// flushes immediately with zero timer delay, then non-blockingly drains any
+// already-buffered follow-up events (up to 64) into a single batch to keep
+// coalesced frame rendering fast during high-throughput streaming.
 func pumpEvents(ch <-chan schema.AgentEvent) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
 		if !ok {
 			return agentDoneMsg{}
 		}
-		return agentEventMsg(ev)
+		var batch []schema.AgentEvent
+		for i := 0; i < 63; i++ {
+			select {
+			case next, ok := <-ch:
+				if !ok {
+					if len(batch) == 0 {
+						return agentEventMsg(ev)
+					}
+					return agentEventBatchMsg(batch)
+				}
+				if len(batch) == 0 {
+					batch = make([]schema.AgentEvent, 0, 8)
+					batch = append(batch, ev)
+				}
+				batch = append(batch, next)
+			default:
+				if len(batch) == 0 {
+					return agentEventMsg(ev)
+				}
+				return agentEventBatchMsg(batch)
+			}
+		}
+		return agentEventBatchMsg(batch)
 	}
 }
 
