@@ -299,11 +299,10 @@ func removeKeyInFile(path string, segs []string) error {
 	}
 	// Swallow a following comma (and optional CRLF/LF) if present,
 	// or a preceding comma if deleting the final property in an object.
-	rest := src[end:]
-	trimmed := strings.TrimLeft(rest, " \t")
-	cut := end + (len(rest) - len(trimmed))
-	if cut < len(src) && src[cut] == ',' {
-		cut++
+	after := skipWSAndComments(src, end)
+	if after < len(src) && src[after] == ',' {
+		between := src[end:after]
+		cut := after + 1
 		for cut < len(src) && (src[cut] == ' ' || src[cut] == '\t') {
 			cut++
 		}
@@ -313,14 +312,18 @@ func removeKeyInFile(path string, segs []string) error {
 		if cut < len(src) && src[cut] == '\n' {
 			cut++
 		}
-	} else {
-		// Check if there is a trailing comma before `start` (when removing last entry).
-		trimStart := strings.TrimRight(src[:start], " \t\r\n")
-		if strings.HasSuffix(trimStart, ",") {
-			start = len(trimStart) - 1
+		if strings.TrimSpace(between) == "" {
+			between = ""
 		}
+		out := src[:start] + between + src[cut:]
+		return os.WriteFile(path, []byte(out), fileModePreserve(path))
 	}
-	out := src[:start] + src[cut:]
+	// Check if there is a trailing comma before `start` (when removing last entry).
+	trimStart := strings.TrimRight(src[:start], " \t\r\n")
+	if strings.HasSuffix(trimStart, ",") {
+		start = len(trimStart) - 1
+	}
+	out := src[:start] + src[end:]
 	return os.WriteFile(path, []byte(out), fileModePreserve(path))
 }
 
@@ -358,41 +361,83 @@ func offsetAtLineCol(src string, line, col int) (int, bool) {
 	return off + byteOff, true
 }
 
-// valueEnd returns the byte offset just past a node's literal text.
+// skipWSAndComments advances past JSONC whitespace and // or /* */ comments.
+func skipWSAndComments(src string, i int) int {
+	for i < len(src) {
+		switch src[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '/':
+			if i+1 < len(src) && src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(src) && src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(src) {
+					i += 2
+				} else {
+					return len(src)
+				}
+				continue
+			}
+			return i
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// valueEnd returns the byte offset just past a node's literal text, honoring
+// JSON string escapes and JSONC // and /* */ comments.
 func valueEnd(src string, n *schema.Node) (int, bool) {
 	start, ok := offsetAtLineCol(src, n.Line, n.Col)
 	if !ok {
 		return 0, false
 	}
 	switch n.Kind {
-	case schema.KindString, schema.KindNumber, schema.KindBool, schema.KindNull:
-		// scan to the closing quote for strings
-		if n.Kind == schema.KindString {
-			i := start
-			for i < len(src) {
-				if src[i] == '\\' {
-					i += 2
-					continue
-				}
-				if src[i] == '"' {
-					return i + 1, true
-				}
-				i++
-			}
+	case schema.KindString:
+		if start >= len(src) || src[start] != '"' {
 			return 0, false
 		}
-		// primitive: run until a delimiter
+		i := start + 1
+		for i < len(src) {
+			if src[i] == '\\' {
+				i += 2
+				continue
+			}
+			if src[i] == '"' {
+				return i + 1, true
+			}
+			i++
+		}
+		return 0, false
+	case schema.KindNumber, schema.KindBool, schema.KindNull:
 		i := start
-		for i < len(src) && !strings.ContainsRune(",}]\n", rune(src[i])) {
+		for i < len(src) {
+			switch src[i] {
+			case ',', '}', ']', '/', '\n', '\r', ' ', '\t':
+				return i, true
+			}
 			i++
 		}
 		return i, true
 	default:
-		// object/array: bracket matching from the first brace
+		// object/array: bracket matching from the opening delimiter
 		open := byte('{')
-		close := byte('}')
+		closeCh := byte('}')
 		if n.Kind == schema.KindArray {
-			open, close = '[', ']'
+			open, closeCh = '[', ']'
+		}
+		if start >= len(src) || src[start] != open {
+			return 0, false
 		}
 		depth := 0
 		i := start
@@ -412,9 +457,37 @@ func valueEnd(src string, n *schema.Node) (int, bool) {
 			}
 			if ch == '"' {
 				inStr = true
-			} else if ch == open {
+				i++
+				continue
+			}
+			if ch == '/' && i+1 < len(src) {
+				if src[i+1] == '/' {
+					i += 2
+					for i < len(src) && src[i] != '\n' {
+						i++
+					}
+					continue
+				}
+				if src[i+1] == '*' {
+					i += 2
+					closed := false
+					for i+1 < len(src) {
+						if src[i] == '*' && src[i+1] == '/' {
+							i += 2
+							closed = true
+							break
+						}
+						i++
+					}
+					if !closed {
+						return 0, false
+					}
+					continue
+				}
+			}
+			if ch == open {
 				depth++
-			} else if ch == close {
+			} else if ch == closeCh {
 				depth--
 				if depth == 0 {
 					return i + 1, true
