@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	pathspkg "github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 )
@@ -266,8 +269,37 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 		}
 	}
 
-	for relPath, t := range targets {
+	// 1. Deterministic lexicographical ordering.
+	ordered := make([]string, 0, len(targets))
+	for relPath := range targets {
+		ordered = append(ordered, relPath)
+	}
+	sort.Strings(ordered)
+
+	// 2. Pre-flight validation before mutating any file on disk.
+	rootCanon := ""
+	if strings.TrimSpace(root) != "" {
+		rootCanon = pathspkg.CanonicalPath(root)
+	}
+	resolved := make([]string, len(ordered))
+	for i, relPath := range ordered {
 		full := resolvePath(root, relPath)
+		resolved[i] = full
+		if rootCanon != "" {
+			targetCanon := pathspkg.CanonicalPath(full)
+			if !isStrictlyWithinRoot(rootCanon, targetCanon) {
+				return fmt.Errorf("checkpoint: target path %q escapes workspace root", relPath)
+			}
+		}
+		if info, err := os.Lstat(full); err == nil && info.IsDir() {
+			return fmt.Errorf("checkpoint: target path %q collides with existing directory", relPath)
+		}
+	}
+
+	// 3. Apply deletions (with bounded empty-dir pruning) and atomic permission-preserving writes.
+	for i, relPath := range ordered {
+		t := targets[relPath]
+		full := resolved[i]
 		if !t.exists {
 			if _, err := os.Lstat(full); err == nil {
 				if err := os.Remove(full); err != nil {
@@ -276,22 +308,107 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 						return fmt.Errorf("checkpoint: delete %s: %w", full, err2)
 					}
 				}
+				if rootCanon != "" {
+					pruneEmptyParents(filepath.Dir(full), rootCanon)
+				}
 			}
 			continue
 		}
-		if cur, _, err := readFileIfExists(full); err == nil && cur == t.content {
+		if cur, exists, err := readFileIfExists(full); err == nil && exists && cur == t.content {
 			continue // already in target state
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return fmt.Errorf("checkpoint: mkdir %s: %w", filepath.Dir(full), err)
 		}
-		if err := os.WriteFile(full, []byte(t.content), 0o644); err != nil {
-			_ = os.Chmod(full, 0o644)
-			if err2 := os.WriteFile(full, []byte(t.content), 0o644); err2 != nil {
-				return fmt.Errorf("checkpoint: write %s: %w", full, err2)
-			}
+		if err := writeFileAtomicPreservePerm(full, []byte(t.content)); err != nil {
+			return fmt.Errorf("checkpoint: write %s: %w", full, err)
 		}
 	}
+	return nil
+}
+
+func isStrictlyWithinRoot(rootCanon, targetCanon string) bool {
+	if rootCanon == "" || targetCanon == "" {
+		return false
+	}
+	r, t := rootCanon, targetCanon
+	if runtime.GOOS == "windows" {
+		r = strings.ToLower(r)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(r, t)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func pruneEmptyParents(dir, rootCanon string) {
+	cur := filepath.Clean(dir)
+	for {
+		if !isStrictlyWithinRoot(rootCanon, pathspkg.CanonicalPath(cur)) {
+			return
+		}
+		if filepath.Base(cur) == ".git" {
+			return
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			return
+		}
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return
+		}
+		cur = parent
+	}
+}
+
+func writeFileAtomicPreservePerm(full string, data []byte) error {
+	perm := os.FileMode(0o644)
+	if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
+		perm = info.Mode().Perm()
+	}
+	dir := filepath.Dir(full)
+	tmp, err := os.CreateTemp(dir, ".affer-rewind-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, perm)
+	if err := os.Rename(tmpPath, full); err != nil {
+		_ = os.Chmod(full, 0o644)
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(full)
+		}
+		if err2 := os.Rename(tmpPath, full); err2 != nil {
+			return err2
+		}
+	}
+	cleanup = false
 	return nil
 }
 
