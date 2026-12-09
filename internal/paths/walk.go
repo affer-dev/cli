@@ -46,6 +46,99 @@ var DefaultSkipDirs = map[string]bool{
 	".docker": true,
 }
 
+var defaultSkipDirsLower = func() map[string]bool {
+	m := make(map[string]bool, len(DefaultSkipDirs))
+	for k, v := range DefaultSkipDirs {
+		if v {
+			m[strings.ToLower(k)] = true
+		}
+	}
+	return m
+}()
+
+// HomeSkipDirs lists heavy non-code profile, cloud placeholder, package cache,
+// build output, and legacy Windows NTFS junction directories skipped
+// case-insensitively when walking $HOME or a filesystem root.
+var HomeSkipDirs = map[string]bool{
+	// Windows profile, cloud, and dev cache directories.
+	"onedrive":              true,
+	"scoop":                 true,
+	".nuget":                true,
+	".vscode":               true,
+	".cursor":               true,
+	".windsurf":             true,
+	".android":              true,
+	".conda":                true,
+	"anaconda3":             true,
+	"miniconda3":            true,
+	".bun":                  true,
+	".pnpm-store":           true,
+	".yarn":                 true,
+	"videos":                true,
+	"pictures":              true,
+	"music":                 true,
+	"saved games":           true,
+	"contacts":              true,
+	"searches":              true,
+	"links":                 true,
+	"favorites":             true,
+	"3d objects":            true,
+	"intelgraphicsprofiles": true,
+	// Legacy Windows NTFS junction names.
+	"application data": true,
+	"local settings":   true,
+	"my documents":     true,
+	"cookies":          true,
+	"nethood":          true,
+	"printhood":        true,
+	"recent":           true,
+	"sendto":           true,
+	"start menu":       true,
+	"templates":        true,
+	// Cross-platform toolchains, caches, and build directories.
+	".local":     true,
+	".nvm":       true,
+	".pyenv":     true,
+	".rbenv":     true,
+	".sdkman":    true,
+	".terraform": true,
+	".idea":      true,
+	"target":     true,
+	"dist":       true,
+	"build":      true,
+	".next":      true,
+	"vendor":     true,
+}
+
+var userHomeDirFn = os.UserHomeDir
+
+// IsBroadRoot reports whether dir is the current user's home directory or a
+// filesystem/drive root (such as "/" or "C:\").
+func IsBroadRoot(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	if filepath.Dir(abs) == abs {
+		return true
+	}
+	if home, err := userHomeDirFn(); err == nil && home != "" {
+		homeAbs, herr := filepath.Abs(home)
+		if herr == nil {
+			homeAbs = filepath.Clean(homeAbs)
+			if runtime.GOOS == "windows" {
+				return strings.EqualFold(abs, homeAbs)
+			}
+			return abs == homeAbs
+		}
+	}
+	return false
+}
+
 // ErrWalkBudget reports that a walk stopped because it exceeded the entry
 // budget. Partial results are still returned.
 var ErrWalkBudget = errors.New("walk stopped early: traversal budget exhausted")
@@ -72,11 +165,14 @@ type WalkRequest struct {
 	Pattern          string // optional doublestar pattern matched before stat/symlink resolution
 	IncludeIgnored   bool
 	ExtraSkipDirs    map[string]bool
-	MaxDepth         int  // 0 = unlimited
-	MaxEntries       int  // 0 = unlimited; returns ErrWalkBudget
-	MaxMatches       int  // 0 = unlimited; returns ErrWalkMatchCap
-	IncludeEmptyDirs bool // emit empty directories in a single pass (used by ls)
-	Workers          int  // 0 = auto parallel ReadDir; 1 = sequential
+	MaxDepth         int   // 0 = unlimited
+	MaxEntries       int   // 0 = unlimited; returns ErrWalkBudget
+	MaxMatches       int   // 0 = unlimited; returns ErrWalkMatchCap
+	IncludeEmptyDirs bool  // emit empty directories in a single pass (used by ls)
+	Workers          int   // 0 = auto parallel ReadDir; 1 = sequential
+	BroadRoot        bool  // enable $HOME/broad-root skip dirs (auto-detected if Root is $HOME or FS root)
+	BreadthFirst     bool  // traverse level-by-level so shallow matches return first
+	DepthCapped      *bool // optional out-flag set to true when MaxDepth pruned a subdirectory
 }
 
 // WorkspaceWalker traverses a workspace root with compiled path policy,
@@ -158,11 +254,34 @@ func (OSWalker) Walk(ctx context.Context, req WalkRequest, fn WalkFunc) error {
 			return err
 		}
 	}
+	if !req.BroadRoot && IsBroadRoot(req.Root) {
+		req.BroadRoot = true
+	}
+	if req.BreadthFirst {
+		return breadthFirstDirWalk(ctx, req, inGit, fn)
+	}
 	return parallelDirWalk(ctx, req, inGit, fn)
 }
 
-func shouldSkipDir(name string, extra map[string]bool) bool {
-	return DefaultSkipDirs[name] || extra[name]
+func shouldSkipDir(name, rel string, extra map[string]bool, broadRoot bool) bool {
+	if DefaultSkipDirs[name] || extra[name] {
+		return true
+	}
+	if runtime.GOOS == "windows" || broadRoot {
+		lower := strings.ToLower(name)
+		if defaultSkipDirsLower[lower] {
+			return true
+		}
+		if broadRoot {
+			if HomeSkipDirs[lower] || strings.HasPrefix(lower, "onedrive - ") {
+				return true
+			}
+			if strings.EqualFold(rel, "go/pkg") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasGitWorktree checks in pure Go (no subprocess) whether root sits inside a
@@ -325,19 +444,21 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 					continue
 				}
 				name := e.Name()
-				if name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, req.ExtraSkipDirs)) {
-					continue
-				}
 				childRel := name
 				if rel != "" {
 					childRel = rel + "/" + name
+				}
+				if name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, childRel, req.ExtraSkipDirs, req.BroadRoot)) {
+					continue
+				}
+				if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+					continue
 				}
 				if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 					continue
 				}
 				childAbs := filepath.Join(dir, name)
-				isSym := e.Type()&fs.ModeSymlink != 0
-				if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, isSym) {
+				if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, false) {
 					continue
 				}
 				prefetched[i] = pool.schedule(childAbs)
@@ -358,19 +479,21 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 					continue
 				}
 				name := e.Name()
-				if name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, req.ExtraSkipDirs)) {
-					continue
-				}
 				childRel := name
 				if rel != "" {
 					childRel = rel + "/" + name
+				}
+				if name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, childRel, req.ExtraSkipDirs, req.BroadRoot)) {
+					continue
+				}
+				if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+					continue
 				}
 				if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 					continue
 				}
 				childAbs := filepath.Join(dir, name)
-				isSym := e.Type()&fs.ModeSymlink != 0
-				if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, isSym) {
+				if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, false) {
 					continue
 				}
 				batchPrefetch = append(batchPrefetch, pendingDir{idx: i, fut: pool.schedule(childAbs)})
@@ -389,12 +512,12 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 			}
 			name := e.Name()
 			isDir := e.IsDir()
-			if isDir && (name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, req.ExtraSkipDirs))) {
-				continue
-			}
 			childRel := name
 			if rel != "" {
 				childRel = rel + "/" + name
+			}
+			if isDir && (name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, childRel, req.ExtraSkipDirs, req.BroadRoot))) {
+				continue
 			}
 			if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 				continue
@@ -403,8 +526,14 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 			isSym := e.Type()&fs.ModeSymlink != 0
 
 			if isDir {
+				if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+					continue
+				}
 				// At MaxDepth with a file Pattern, directories are neither emitted nor descended.
 				if req.Pattern != "" && !canDescend {
+					if req.DepthCapped != nil {
+						*req.DepthCapped = true
+					}
 					continue
 				}
 				if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, isSym) {
@@ -432,6 +561,8 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 					if err := walkDir(childAbs, childRel, depth+1, prefetched[i], ig); err != nil {
 						return err
 					}
+				} else if req.DepthCapped != nil {
+					*req.DepthCapped = true
 				}
 				continue
 			}
@@ -462,6 +593,165 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 	}
 
 	return walkDir(req.Root, "", 0, nil, rootIgnore)
+}
+
+// breadthFirstDirWalk traverses req.Root level-by-level using parallel
+// os.ReadDir prefetching so shallow projects and files match immediately on
+// broad roots ($HOME / drive roots) instead of getting trapped in deep subtrees.
+func breadthFirstDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool, fn WalkFunc) error {
+	walkCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pool := newPrefetchPool(walkCtx, req.Workers)
+	defer pool.wait()
+
+	visited := 0
+	matches := 0
+	budgeted := func() error {
+		if err := walkCtx.Err(); err != nil {
+			return err
+		}
+		visited++
+		if req.MaxEntries > 0 && visited > req.MaxEntries {
+			cancel()
+			return ErrWalkBudget
+		}
+		return nil
+	}
+
+	type dirNode struct {
+		dir   string
+		rel   string
+		depth int
+		ig    *gitIgnoreStack
+	}
+
+	var rootIgnore *gitIgnoreStack
+	if filterGitIgnore {
+		rootIgnore = newGitIgnoreStack(req.Root)
+	}
+
+	level := []dirNode{{dir: req.Root, rel: "", depth: 0, ig: rootIgnore}}
+	const chunkSize = 16
+
+	for len(level) > 0 {
+		if err := walkCtx.Err(); err != nil {
+			return err
+		}
+		var nextLevel []dirNode
+
+		for start := 0; start < len(level); start += chunkSize {
+			end := start + chunkSize
+			if end > len(level) {
+				end = len(level)
+			}
+			chunk := level[start:end]
+			futs := make([]*readDirFuture, len(chunk))
+			for i, n := range chunk {
+				futs[i] = pool.schedule(n.dir)
+			}
+
+			for i, n := range chunk {
+				if err := walkCtx.Err(); err != nil {
+					return err
+				}
+				<-futs[i].done
+				entries, readErr := futs[i].res.entries, futs[i].res.err
+				if readErr != nil {
+					if n.depth > 0 && (errors.Is(readErr, fs.ErrPermission) || errors.Is(readErr, fs.ErrNotExist)) {
+						continue
+					}
+					return readErr
+				}
+
+				ig := n.ig
+				if ig != nil {
+					ig = ig.pushDir(n.dir, n.rel)
+				}
+				canDescend := req.MaxDepth <= 0 || n.depth+1 < req.MaxDepth
+
+				for _, e := range entries {
+					if err := budgeted(); err != nil {
+						return err
+					}
+					name := e.Name()
+					isDir := e.IsDir()
+					childRel := name
+					if n.rel != "" {
+						childRel = n.rel + "/" + name
+					}
+					if isDir && (name == ".git" || (!req.IncludeIgnored && shouldSkipDir(name, childRel, req.ExtraSkipDirs, req.BroadRoot))) {
+						continue
+					}
+					if ig != nil && ig.isIgnored(childRel, isDir) {
+						continue
+					}
+					childAbs := filepath.Join(n.dir, name)
+					isSym := e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0
+
+					if isDir {
+						if isSym {
+							continue
+						}
+						if req.Pattern != "" && !canDescend {
+							if req.DepthCapped != nil {
+								*req.DepthCapped = true
+							}
+							continue
+						}
+						if req.Policy != nil && !req.Policy.AllowDir(childAbs, childRel, false) {
+							continue
+						}
+						if req.Pattern == "" {
+							if err := fn(WalkEntry{Rel: childRel, Abs: childAbs, DirEntry: e, Depth: n.depth + 1}); err != nil {
+								if err == fs.SkipDir {
+									continue
+								}
+								cancel()
+								return err
+							}
+							if req.MaxMatches > 0 {
+								matches++
+								if matches >= req.MaxMatches {
+									cancel()
+									return ErrWalkMatchCap
+								}
+							}
+						}
+						if canDescend {
+							nextLevel = append(nextLevel, dirNode{dir: childAbs, rel: childRel, depth: n.depth + 1, ig: ig})
+						} else if req.DepthCapped != nil {
+							*req.DepthCapped = true
+						}
+						continue
+					}
+
+					if req.Pattern != "" {
+						ok, _ := doublestar.Match(req.Pattern, childRel)
+						if !ok {
+							continue
+						}
+					}
+					if req.Policy != nil && !req.Policy.AllowFile(childAbs, childRel, isSym) {
+						continue
+					}
+					if err := fn(WalkEntry{Rel: childRel, Abs: childAbs, DirEntry: e, Depth: n.depth + 1}); err != nil {
+						cancel()
+						return err
+					}
+					if req.MaxMatches > 0 {
+						matches++
+						if matches >= req.MaxMatches {
+							cancel()
+							return ErrWalkMatchCap
+						}
+					}
+				}
+			}
+		}
+		level = nextLevel
+	}
+	return walkCtx.Err()
 }
 
 func gitFileWalk(ctx context.Context, req WalkRequest, fn WalkFunc) (bool, error) {
@@ -523,8 +813,8 @@ func gitFileWalk(ctx context.Context, req WalkRequest, fn WalkFunc) (bool, error
 		}
 		parts := strings.Split(slashRel, "/")
 		skip := false
-		for _, part := range parts[:len(parts)-1] {
-			if shouldSkipDir(part, req.ExtraSkipDirs) {
+		for i, part := range parts[:len(parts)-1] {
+			if shouldSkipDir(part, strings.Join(parts[:i+1], "/"), req.ExtraSkipDirs, req.BroadRoot) {
 				skip = true
 				break
 			}

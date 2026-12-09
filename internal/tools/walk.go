@@ -62,19 +62,36 @@ func registerGlob(r *Registry) {
 			}
 		}
 
-		walkCtx, cancel := context.WithTimeout(ctx.GoContext(), walkTimeBudget)
+		broadRoot := paths.IsBroadRoot(searchRoot)
+		timeBudget := walkTimeBudget
+		entryBudget := maxWalkEntries
+		breadthFirst := false
+		if broadRoot && !all {
+			timeBudget = homeWalkTimeBudget
+			entryBudget = maxHomeWalkEntries
+			breadthFirst = true
+			if depth == 0 {
+				depth = homeWalkMaxDepth
+			}
+		}
+
+		walkCtx, cancel := context.WithTimeout(ctx.GoContext(), timeBudget)
 		defer cancel()
 
 		var matches []string
 		hitCap := false
+		depthCapped := false
 		err := ctx.walker().Walk(walkCtx, paths.WalkRequest{
 			Root:           searchRoot,
 			Policy:         ctx.compilePathPolicy(),
 			Pattern:        searchPattern,
 			IncludeIgnored: all,
 			MaxDepth:       depth,
-			MaxEntries:     maxWalkEntries,
+			MaxEntries:     entryBudget,
 			MaxMatches:     maxGlobMatches,
+			BroadRoot:      broadRoot,
+			BreadthFirst:   breadthFirst,
+			DepthCapped:    &depthCapped,
 		}, func(e paths.WalkEntry) error {
 			if e.DirEntry.IsDir() {
 				return nil
@@ -102,6 +119,9 @@ func registerGlob(r *Registry) {
 				note = fmt.Sprintf("\n[showing first %d of %d matches; narrow pattern or path to see more]", shown, len(matches)) + note
 			}
 			matches = matches[:shown]
+		}
+		if broadRoot && !all && (depthCapped || hitCap || walkPartial(err)) {
+			note += fmt.Sprintf("\n[$HOME/broad-root safety caps applied (skipped system/cache folders, depth capped at %d); pass a narrower path such as path=\"Documents/project\" for full results]", depth)
 		}
 		return Result{Output: strings.Join(matches, "\n") + note}
 	})
@@ -175,6 +195,10 @@ const (
 	walkTimeBudget = 8 * time.Second
 	// maxWalkEntries bounds how many paths a single walk visits.
 	maxWalkEntries = 250_000
+	// Broad-root ($HOME / filesystem root) safety caps for glob.
+	homeWalkTimeBudget = 5 * time.Second
+	maxHomeWalkEntries = 40_000
+	homeWalkMaxDepth   = 5
 	// maxGlobMatches is an intentional early-exit cap for glob: it preserves exact
 	// match counts up to 500 (e.g. "showing first 100 of 105 matches") while
 	// stopping large-tree walks early in deterministic lexicographical order and
