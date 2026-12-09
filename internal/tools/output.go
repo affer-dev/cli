@@ -238,17 +238,35 @@ func (c *Context) replaySafe(tool, output string) string {
 	return c.replaySafeWithSuffix(tool, output, "")
 }
 
+// CapToolOutput caps output to at most limit bytes (defaulting to
+// ReplaySafeBytes if limit <= 0) using the same UTF-8-safe excerpt and
+// spill-to-disk recovery path as Registry.Run.
+func CapToolOutput(outputDir, tool, output string, limit int) string {
+	if limit <= 0 {
+		limit = ReplaySafeBytes
+	}
+	c := &Context{OutputDir: outputDir}
+	return c.replaySafeWithLimit(tool, strings.ToValidUTF8(output, "\uFFFD"), "", limit)
+}
+
 // replaySafeWithSuffix is replaySafe for output whose suffix, such as an exit
 // status line, must stay visible after the excerpt.
 func (c *Context) replaySafeWithSuffix(tool, body, suffix string) string {
-	if len(body)+len(suffix) <= ReplaySafeBytes {
+	return c.replaySafeWithLimit(tool, body, suffix, ReplaySafeBytes)
+}
+
+func (c *Context) replaySafeWithLimit(tool, body, suffix string, limit int) string {
+	if limit <= 0 {
+		limit = ReplaySafeBytes
+	}
+	if len(body)+len(suffix) <= limit {
 		return body + suffix
 	}
 	full, wrapped := spillText(body + suffix)
 	shownBody, _ := spillText(body) // a prefix of full: line numbers agree
 	path, err := c.saveFullOutput(tool, full)
 	total := strings.Count(full, "\n") + 1
-	return excerpt(shownBody, ReplaySafeBytes-len(suffix), 0.6, func(first, last, bytes int) string {
+	return excerpt(shownBody, limit-len(suffix), 0.6, func(first, last, bytes int) string {
 		return omittedNote(first, last, bytes, total, len(full), path, wrapped, err)
 	}) + suffix
 }

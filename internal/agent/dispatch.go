@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +58,11 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 	}
 
 	results := a.executeCalls(ctx, st, calls)
+	outDir := tools.DefaultOutputDir()
+	if strings.TrimSpace(opts.DataDir) != "" {
+		outDir = filepath.Join(opts.DataDir, "tool-output")
+	}
+	enforceRoundToolBudget(results, st.price.ContextWindow, outDir)
 
 	// Feed results back as a user message. Attachments (e.g. images
 	// returned by read) go after every tool_result: Anthropic rejects a
@@ -490,4 +496,55 @@ func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.To
 		}
 	}
 	return a.opts.Registry.RunWithAllowedPaths(tctx, call.Tool, raw, allowedPaths)
+}
+
+const (
+	minRoundToolBudgetBytes     = 16_000
+	defaultRoundToolBudgetBytes = 64_000
+	maxRoundToolBudgetBytes     = 96_000
+	minPerResultCapBytes        = 1_500
+)
+
+// roundToolResultBudget returns the safe aggregate byte budget for all tool
+// results emitted in a single parallel round (~25% of context window tokens,
+// clamped to [16 KiB, 96 KiB]).
+func roundToolResultBudget(contextWindow int) int {
+	if contextWindow <= 0 {
+		return defaultRoundToolBudgetBytes
+	}
+	// 25% of contextWindow tokens * 4 bytes/token == contextWindow bytes.
+	budget := contextWindow
+	if budget < minRoundToolBudgetBytes {
+		return minRoundToolBudgetBytes
+	}
+	if budget > maxRoundToolBudgetBytes {
+		return maxRoundToolBudgetBytes
+	}
+	return budget
+}
+
+// enforceRoundToolBudget prevents a parallel burst of tool calls from blowing
+// past the active model's context window in a single round by spilling excess
+// tool outputs to disk via tools.CapToolOutput while preserving paged recovery.
+func enforceRoundToolBudget(results []execResult, contextWindow int, outputDir string) {
+	if len(results) <= 1 {
+		return
+	}
+	budget := roundToolResultBudget(contextWindow)
+	total := 0
+	for i := range results {
+		total += len(results[i].output)
+	}
+	if total <= budget {
+		return
+	}
+	perItem := budget / len(results)
+	if perItem < minPerResultCapBytes {
+		perItem = minPerResultCapBytes
+	}
+	for i := range results {
+		if len(results[i].output) > perItem {
+			results[i].output = tools.CapToolOutput(outputDir, results[i].tool, results[i].output, perItem)
+		}
+	}
 }
