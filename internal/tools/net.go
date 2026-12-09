@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -21,15 +22,17 @@ import (
 )
 
 const (
-	fetchMaxBytes         = 5 * 1024 * 1024
-	fetchDefaultTimeout   = 20 * time.Second
-	fetchMaxTimeout       = 30 * time.Second
-	fetchConnectTimeout   = 10 * time.Second
-	fetchHeaderTimeout    = 15 * time.Second
-	fetchCacheTTL         = 15 * time.Minute
-	fetchCacheMax         = 64
-	fetchUA               = "affer/" + version.Version
-	defaultSearchEndpoint = "https://html.duckduckgo.com/html/"
+	fetchMaxBytes           = 5 * 1024 * 1024
+	fetchDefaultTimeout     = 20 * time.Second
+	fetchMaxTimeout         = 30 * time.Second
+	fetchConnectTimeout     = 10 * time.Second
+	fetchHeaderTimeout      = 15 * time.Second
+	fetchCacheTTL           = 15 * time.Minute
+	fetchCacheMax           = 64
+	fetchCacheMaxBytes      = 16 * 1024 * 1024
+	fetchCacheMaxEntryBytes = 2 * 1024 * 1024
+	fetchUA                 = "affer/" + version.Version
+	defaultSearchEndpoint   = "https://html.duckduckgo.com/html/"
 )
 
 // testAllowedAddr is set only in unit tests to permit dialing a specific
@@ -45,11 +48,15 @@ var (
 // those by default: they host local services and cloud metadata endpoints.
 var ErrBlockedFetchAddr = errors.New("fetch: target address is loopback, link-local, or private")
 
-// fetchCache is a tiny LRU with TTL.
+// fetchCache is a byte- and count-bounded LRU with TTL.
 type fetchCache struct {
-	mu      sync.Mutex
-	entries map[string]fetchEntry
-	order   []string
+	mu            sync.Mutex
+	entries       map[string]fetchEntry
+	order         []string
+	totalBytes    int
+	maxEntries    int // optional override for tests; defaults to fetchCacheMax
+	maxBytes      int // optional override for tests; defaults to fetchCacheMaxBytes
+	maxEntryBytes int // optional override for tests; defaults to fetchCacheMaxEntryBytes
 }
 
 type fetchEntry struct {
@@ -57,9 +64,44 @@ type fetchEntry struct {
 	mime      string
 	stamp     time.Time
 	redirects []string
+	size      int
 }
 
 var fetchLRU = &fetchCache{entries: map[string]fetchEntry{}}
+
+func fetchEntrySize(key, body, mime string, redirects []string) int {
+	sz := len(key) + len(body) + len(mime)
+	for _, r := range redirects {
+		sz += len(r)
+	}
+	return sz
+}
+
+func (c *fetchCache) limits() (maxEntries, maxBytes, maxEntryBytes int) {
+	maxEntries = c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = fetchCacheMax
+	}
+	maxBytes = c.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = fetchCacheMaxBytes
+	}
+	maxEntryBytes = c.maxEntryBytes
+	if maxEntryBytes <= 0 {
+		maxEntryBytes = fetchCacheMaxEntryBytes
+	}
+	return maxEntries, maxBytes, maxEntryBytes
+}
+
+func (c *fetchCache) deleteEntryLocked(key string) {
+	if e, ok := c.entries[key]; ok {
+		c.totalBytes -= e.size
+		if c.totalBytes < 0 {
+			c.totalBytes = 0
+		}
+		delete(c.entries, key)
+	}
+}
 
 func (c *fetchCache) removeOrderKeyLocked(key string) {
 	for i, k := range c.order {
@@ -75,7 +117,7 @@ func (c *fetchCache) sweepExpiredLocked() {
 	for _, k := range c.order {
 		e, ok := c.entries[k]
 		if !ok || time.Since(e.stamp) > fetchCacheTTL {
-			delete(c.entries, k)
+			c.deleteEntryLocked(k)
 			continue
 		}
 		kept = append(kept, k)
@@ -88,7 +130,7 @@ func (c *fetchCache) get(key string) (string, string, []string, bool) {
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
 	if !ok || time.Since(e.stamp) > fetchCacheTTL {
-		delete(c.entries, key)
+		c.deleteEntryLocked(key)
 		c.removeOrderKeyLocked(key)
 		return "", "", nil, false
 	}
@@ -98,16 +140,32 @@ func (c *fetchCache) get(key string) (string, string, []string, bool) {
 }
 
 func (c *fetchCache) put(key, body, mime string, redirects ...string) {
+	sz := fetchEntrySize(key, body, mime, redirects)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]fetchEntry{}
+	}
 	c.sweepExpiredLocked()
+	c.deleteEntryLocked(key)
 	c.removeOrderKeyLocked(key)
-	c.entries[key] = fetchEntry{body: body, mime: mime, stamp: time.Now(), redirects: append([]string(nil), redirects...)}
+	maxEntries, maxBytes, maxEntryBytes := c.limits()
+	if sz > maxEntryBytes || sz > maxBytes {
+		return
+	}
+	c.entries[key] = fetchEntry{
+		body:      body,
+		mime:      mime,
+		stamp:     time.Now(),
+		redirects: append([]string(nil), redirects...),
+		size:      sz,
+	}
+	c.totalBytes += sz
 	c.order = append(c.order, key)
-	for len(c.entries) > fetchCacheMax && len(c.order) > 0 {
+	for (len(c.entries) > maxEntries || c.totalBytes > maxBytes) && len(c.order) > 0 {
 		oldest := c.order[0]
 		c.order = c.order[1:]
-		delete(c.entries, oldest)
+		c.deleteEntryLocked(oldest)
 	}
 }
 
@@ -248,15 +306,54 @@ func convertHTML(html string, asMarkdown bool) string {
 	return strings.TrimSpace(s)
 }
 
+var (
+	blockedFetchPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT (Tailscale, Alibaba Cloud metadata 100.100.100.200)
+		netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
+		netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking
+		netip.MustParsePrefix("240.0.0.0/4"),   // Reserved & limited broadcast (255.255.255.255)
+	}
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	blockedInternalHosts = []string{
+		"localhost",
+		"metadata.google.internal",
+		"metadata.goog",
+		"host.docker.internal",
+	}
+)
+
+func blockedFetchAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() || addr.IsPrivate() {
+		return true
+	}
+	for _, pfx := range blockedFetchPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	if addr.Is6() && nat64WellKnownPrefix.Contains(addr) {
+		b := addr.As16()
+		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return blockedFetchAddr(v4)
+	}
+	return false
+}
+
 func blockedFetchIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
 	}
-	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate()
+	return blockedFetchAddr(addr)
 }
 
 func blockedFetchHost(host string) bool {
@@ -264,8 +361,10 @@ func blockedFetchHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
+	for _, blocked := range blockedInternalHosts {
+		if h == blocked || strings.HasSuffix(h, "."+blocked) {
+			return true
+		}
 	}
 	if ip := net.ParseIP(strings.SplitN(h, "%", 2)[0]); ip != nil {
 		return blockedFetchIP(ip)
@@ -308,17 +407,24 @@ func minDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
+var sharedFetchTransport = &http.Transport{
+	DialContext: (&net.Dialer{
+		Timeout:   fetchConnectTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   fetchDialControl,
+	}).DialContext,
+	TLSHandshakeTimeout:   fetchConnectTimeout,
+	ResponseHeaderTimeout: fetchHeaderTimeout,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       60 * time.Second,
+	ForceAttemptHTTP2:     true,
+}
+
 func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *http.Client {
-	dialTimeout := minDuration(timeout, fetchConnectTimeout)
-	hdrTimeout := minDuration(timeout, fetchHeaderTimeout)
-	dialer := &net.Dialer{Timeout: dialTimeout, Control: fetchDialControl}
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			TLSHandshakeTimeout:   dialTimeout,
-			ResponseHeaderTimeout: hdrTimeout,
-			DialContext:           dialer.DialContext,
-		},
+		Timeout:   timeout,
+		Transport: sharedFetchTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("stopped after 5 redirects")
@@ -410,7 +516,6 @@ func registerFetch(r *Registry) {
 			redirects = append(redirects, target)
 			return nil
 		})
-		defer client.CloseIdleConnections()
 		resp, err := client.Do(req)
 		if err != nil {
 			return Result{IsErr: true, Output: "fetch: " + err.Error()}
@@ -545,7 +650,6 @@ func registerWebSearch(r *Registry) {
 			}
 			return nil
 		})
-		defer client.CloseIdleConnections()
 
 		resp, err := client.Do(req)
 		if err != nil {

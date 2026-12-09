@@ -3,10 +3,12 @@ package tools
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -384,5 +386,140 @@ func TestFetchUpgradedFormatsAndBoilerplateStripping(t *testing.T) {
 	res = run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"xml"}`, ts.URL))
 	if !res.IsErr || !strings.Contains(res.Output, "invalid format") {
 		t.Fatalf("expected invalid format error, got %+v", res)
+	}
+}
+
+func TestBlockedFetchIPExpandedRanges(t *testing.T) {
+	blocked := []string{
+		"100.64.0.1",
+		"100.100.100.200",
+		"192.0.0.1",
+		"198.18.0.1",
+		"240.0.0.1",
+		"255.255.255.255",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b::100.100.100.200",
+		"::ffff:100.64.0.1",
+	}
+	for _, s := range blocked {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("failed to parse test IP %q", s)
+		}
+		if !blockedFetchIP(ip) {
+			t.Errorf("blockedFetchIP(%q) = false, want true", s)
+		}
+	}
+
+	allowed := []string{
+		"1.1.1.1",
+		"93.184.216.34",
+		"2606:2800:220:1:248:1893:25c8:1946",
+	}
+	for _, s := range allowed {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("failed to parse test IP %q", s)
+		}
+		if blockedFetchIP(ip) {
+			t.Errorf("blockedFetchIP(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestBlockedFetchHostMetadataAndInternal(t *testing.T) {
+	for _, h := range []string{
+		"metadata.google.internal",
+		"METADATA.GOOGLE.INTERNAL.",
+		"sub.metadata.google.internal",
+		"metadata.goog",
+		"host.docker.internal",
+		"foo.host.docker.internal",
+	} {
+		if !blockedFetchHost(h) {
+			t.Errorf("blockedFetchHost(%q) = false, want true", h)
+		}
+	}
+}
+
+func TestFetchClientReusesSharedTransport(t *testing.T) {
+	c1 := newFetchClient(5*time.Second, nil)
+	c2 := newFetchClient(10*time.Second, nil)
+	if c1.Transport != sharedFetchTransport || c2.Transport != sharedFetchTransport {
+		t.Fatalf("expected newFetchClient to reuse sharedFetchTransport")
+	}
+	if c1.Timeout != 5*time.Second || c2.Timeout != 10*time.Second {
+		t.Fatalf("unexpected timeouts: c1=%v c2=%v", c1.Timeout, c2.Timeout)
+	}
+}
+
+func TestFetchCacheByteCapAndConcurrentRace(t *testing.T) {
+	c := &fetchCache{
+		entries:       map[string]fetchEntry{},
+		maxEntries:    64,
+		maxBytes:      1024,
+		maxEntryBytes: 512,
+	}
+
+	// Single entry larger than maxEntryBytes must be skipped.
+	c.put("too-big", strings.Repeat("a", 600), "")
+	if _, _, _, ok := c.get("too-big"); ok {
+		t.Fatal("oversized entry should not be cached")
+	}
+	if c.totalBytes != 0 {
+		t.Fatalf("totalBytes = %d, want 0", c.totalBytes)
+	}
+
+	// Insert three 400-byte entries; maxBytes=1024 should evict oldest so <= 1024.
+	c.put("k1", strings.Repeat("1", 400), "")
+	c.put("k2", strings.Repeat("2", 400), "")
+	c.put("k3", strings.Repeat("3", 400), "")
+
+	if _, _, _, ok := c.get("k1"); ok {
+		t.Fatal("oldest entry k1 should have been evicted by byte cap")
+	}
+	if _, _, _, ok := c.get("k2"); !ok {
+		t.Fatal("k2 should remain cached")
+	}
+	if _, _, _, ok := c.get("k3"); !ok {
+		t.Fatal("k3 should remain cached")
+	}
+	if c.totalBytes > c.maxBytes {
+		t.Fatalf("totalBytes = %d exceeds maxBytes = %d", c.totalBytes, c.maxBytes)
+	}
+
+	// Overwriting k2 with a smaller value updates totalBytes accurately.
+	c.put("k2", "tiny", "")
+	wantBytes := fetchEntrySize("k2", "tiny", "", nil) + fetchEntrySize("k3", strings.Repeat("3", 400), "", nil)
+	if c.totalBytes != wantBytes {
+		t.Fatalf("totalBytes after overwrite = %d, want %d", c.totalBytes, wantBytes)
+	}
+
+	// Concurrent get/put under -race must keep totalBytes consistent and <= maxBytes.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				key := fmt.Sprintf("g%d-k%d", id, i%10)
+				c.put(key, strings.Repeat("z", 120+(i%50)), "text/plain")
+				c.get(key)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sum := 0
+	for _, e := range c.entries {
+		sum += e.size
+	}
+	if c.totalBytes != sum {
+		t.Fatalf("totalBytes drift: totalBytes=%d sum(entries)=%d", c.totalBytes, sum)
+	}
+	if c.totalBytes > c.maxBytes {
+		t.Fatalf("totalBytes=%d exceeds maxBytes=%d after concurrent puts", c.totalBytes, c.maxBytes)
 	}
 }
