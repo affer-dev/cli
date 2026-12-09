@@ -295,7 +295,7 @@ func summarizeSandboxFailure(output string) string {
 		line = strings.TrimSpace(line)
 		if line != "" {
 			if len(line) > 200 {
-				return line[:200] + "..."
+				return utf8Prefix(line, 200) + "..."
 			}
 			return line
 		}
@@ -321,7 +321,8 @@ func shellTimeouts(ctx *Context) (time.Duration, time.Duration) {
 
 func wrapCommandWithCwd(command, cwdFile string) string {
 	esc := strings.ReplaceAll(filepath.ToSlash(cwdFile), "'", `'\''`)
-	return fmt.Sprintf("__affer_cwd_file='%s'\ntrap '__affer_rc=$?; pwd -W 2>/dev/null >\"$__affer_cwd_file\" || pwd -P >\"$__affer_cwd_file\"; exit \"$__affer_rc\"' EXIT\n%s", esc, command)
+	normCmd := strings.TrimRight(strings.ReplaceAll(command, "\r\n", "\n"), "\r")
+	return fmt.Sprintf("__affer_cwd_file='%s'\ntrap '__affer_rc=$?; pwd -W 2>/dev/null >\"$__affer_cwd_file\" || pwd -P >\"$__affer_cwd_file\"; exit \"$__affer_rc\"' EXIT\n%s", esc, normCmd)
 }
 
 // startWithPipe runs cmd with combined stdout+stderr on an os.Pipe and copies
@@ -413,7 +414,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 			if raw, err := os.ReadFile(cwdFile); err == nil {
 				nextDir := strings.TrimSpace(strings.TrimRight(string(raw), "\r\n"))
 				if nextDir != "" {
-					nextDir = filepath.Clean(filepath.FromSlash(nextDir))
+					nextDir = filepath.Clean(filepath.FromSlash(normalizeMSYSDrive(nextDir)))
 					if info, err := os.Stat(nextDir); err == nil && info.IsDir() {
 						*ctx.Cwd = nextDir
 					}
@@ -475,6 +476,9 @@ func runBackground(ctx *Context, command string) Result {
 	ctx.Shells.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
+		if entry.finish != nil {
+			entry.finish()
+		}
 		entry.pg.Release()
 		ctx.Shells.mu.Lock()
 		entry.running = false

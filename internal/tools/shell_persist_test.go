@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func persistentCtx(t *testing.T) (*Context, string) {
@@ -267,5 +268,124 @@ func TestPersistentShellMarkerOverflowAndRespawn(t *testing.T) {
 	next := run(t, ctx, "bash", `{"command":"echo clean-after-exec"}`)
 	if next.IsErr || !strings.Contains(next.Output, "clean-after-exec") {
 		t.Fatalf("respawn after exec failed: %+v", next)
+	}
+}
+
+func TestBackgroundShellFlushesTrailingOutputBeforeExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "bash", `{"command":"echo line1; printf 'TRAILING_MARKER_END\\n'; exit 2","run_in_background":true}`)
+	if res.IsErr {
+		t.Fatalf("start background failed: %+v", res)
+	}
+	// Extract shell_N from "started in background as shell_1 (use bash_output to poll)"
+	fields := strings.Fields(res.Output)
+	var shellID string
+	for _, f := range fields {
+		if strings.HasPrefix(f, "shell_") {
+			shellID = f
+			break
+		}
+	}
+	if shellID == "" {
+		t.Fatalf("could not extract shell_id from %q", res.Output)
+	}
+
+	var combined strings.Builder
+	deadline := time.Now().Add(5 * time.Second)
+	exited := false
+	for time.Now().Before(deadline) {
+		out := run(t, ctx, "bash_output", `{"shell_id":"`+shellID+`"}`)
+		if out.IsErr {
+			t.Fatalf("bash_output failed: %+v", out)
+		}
+		combined.WriteString(out.Output)
+		if strings.Contains(out.Output, "exited (2)") {
+			exited = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !exited {
+		t.Fatalf("background shell did not exit in time; output=%q", combined.String())
+	}
+	full := combined.String()
+	markerIdx := strings.Index(full, "TRAILING_MARKER_END")
+	exitIdx := strings.Index(full, "[exit:")
+	if markerIdx < 0 {
+		t.Fatalf("missing trailing stdout before exited status: %q", full)
+	}
+	if exitIdx < 0 || markerIdx > exitIdx {
+		t.Fatalf("expected TRAILING_MARKER_END before [exit: trailer, got %q", full)
+	}
+}
+
+func TestBackgroundShellGrandchildPipeDrainsCleanly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, _ := newTestCtx(t)
+	start := time.Now()
+	res := run(t, ctx, "bash", `{"command":"sleep 10 & echo grandchild-parent-done","run_in_background":true}`)
+	if res.IsErr {
+		t.Fatalf("start background failed: %+v", res)
+	}
+	var shellID string
+	for _, f := range strings.Fields(res.Output) {
+		if strings.HasPrefix(f, "shell_") {
+			shellID = f
+			break
+		}
+	}
+	if shellID == "" {
+		t.Fatalf("could not extract shell_id from %q", res.Output)
+	}
+
+	var combined strings.Builder
+	deadline := time.Now().Add(4 * time.Second)
+	exited := false
+	for time.Now().Before(deadline) {
+		out := run(t, ctx, "bash_output", `{"shell_id":"`+shellID+`"}`)
+		if out.IsErr {
+			t.Fatalf("bash_output failed: %+v", out)
+		}
+		combined.WriteString(out.Output)
+		if strings.Contains(out.Output, "exited (0)") {
+			exited = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !exited {
+		t.Fatalf("background shell with grandchild did not drain/exit in time; output=%q", combined.String())
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("grandchild background drain took too long: %v", elapsed)
+	}
+	if !strings.Contains(combined.String(), "grandchild-parent-done") {
+		t.Fatalf("missing parent output: %q", combined.String())
+	}
+	// Clean up background process group.
+	_ = run(t, ctx, "kill_shell", `{"shell_id":"`+shellID+`"}`)
+}
+
+func TestSummarizeSandboxFailureUTF8Safe(t *testing.T) {
+	// 3-byte runes (300 bytes) and 4-byte runes (400 bytes) exceed 200-byte limit.
+	for _, raw := range []string{
+		strings.Repeat("中", 100),
+		"a" + strings.Repeat("🚀", 80),
+	} {
+		got := summarizeSandboxFailure(raw)
+		if !utf8.ValidString(got) {
+			t.Fatalf("summarizeSandboxFailure produced invalid UTF-8: %x", []byte(got))
+		}
+		if !strings.HasSuffix(got, "...") {
+			t.Fatalf("expected ellipsis suffix, got %q", got)
+		}
+		if len(got) > 203 {
+			t.Fatalf("summary len=%d exceeds 203: %q", len(got), got)
+		}
 	}
 }
