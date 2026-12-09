@@ -52,7 +52,7 @@ func (p *anthropicProvider) headers() map[string]string {
 type anthropicToolAcc struct {
 	id   string
 	name string
-	json string
+	json strings.Builder
 }
 
 type anthropicStream struct {
@@ -92,77 +92,123 @@ func (st *anthropicStream) Finish() {
 	emitEnd(st.ctx, st.ch, st.stop)
 }
 
-func strFromAny(v any) string {
-	s, _ := v.(string)
-	return s
+type anthropicSSEEvent struct {
+	Type         string          `json:"type"`
+	Index        int             `json:"index"`
+	Message      json.RawMessage `json:"message"`
+	ContentBlock *struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 func (st *anthropicStream) handle(payload string) bool {
-	var ev map[string]any
+	var ev anthropicSSEEvent
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 		return true // ignore non-JSON payloads
 	}
-	switch ev["type"] {
+	switch ev.Type {
 	case "error":
-		msg := strFromAny(ev["message"])
-		if m, ok := ev["error"].(map[string]any); ok {
-			msg = strFromAny(m["message"])
+		status := http.StatusInternalServerError
+		var msg, errType string
+		if ev.Error != nil {
+			errType = ev.Error.Type
+			msg = ev.Error.Message
 		}
-		emitError(st.ctx, st.ch, http.StatusInternalServerError, "ai: anthropic: "+msg)
+		if msg == "" && len(ev.Message) > 0 {
+			_ = json.Unmarshal(ev.Message, &msg)
+		}
+		if msg == "" {
+			msg = errType
+		}
+		switch errType {
+		case "invalid_request_error":
+			status = http.StatusBadRequest
+		case "authentication_error":
+			status = http.StatusUnauthorized
+		case "permission_error":
+			status = http.StatusForbidden
+		case "not_found_error":
+			status = http.StatusNotFound
+		case "rate_limit_error":
+			status = http.StatusTooManyRequests
+		case "overloaded_error":
+			status = 529
+		}
+		emitError(st.ctx, st.ch, status, "ai: anthropic: "+msg)
 		return false
 	case "message_start":
-		if m, ok := ev["message"].(map[string]any); ok {
-			if u, ok := m["usage"].(map[string]any); ok {
-				st.usage.Input = intFromAny(u["input_tokens"])
-				st.usage.CacheCreation = intFromAny(u["cache_creation_input_tokens"])
-				st.usage.CacheRead = intFromAny(u["cache_read_input_tokens"])
+		if len(ev.Message) > 0 {
+			var msg struct {
+				Usage *struct {
+					InputTokens              int `json:"input_tokens"`
+					CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+					CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(ev.Message, &msg); err == nil && msg.Usage != nil {
+				st.usage.Input = msg.Usage.InputTokens
+				st.usage.CacheCreation = msg.Usage.CacheCreationInputTokens
+				st.usage.CacheRead = msg.Usage.CacheReadInputTokens
 				st.emitUsage()
 			}
 		}
 	case "content_block_start":
-		idx := intFromAny(ev["index"])
-		if cb, ok := ev["content_block"].(map[string]any); ok && cb["type"] == "tool_use" {
-			st.blocks[idx] = &anthropicToolAcc{
-				id:   strFromAny(cb["id"]),
-				name: strFromAny(cb["name"]),
+		if ev.ContentBlock != nil && ev.ContentBlock.Type == "tool_use" {
+			st.blocks[ev.Index] = &anthropicToolAcc{
+				id:   ev.ContentBlock.ID,
+				name: ev.ContentBlock.Name,
 			}
-			st.order = append(st.order, idx)
+			st.order = append(st.order, ev.Index)
 		}
 	case "content_block_delta":
-		idx := intFromAny(ev["index"])
-		d, _ := ev["delta"].(map[string]any)
-		if d == nil {
+		if ev.Delta == nil {
 			return true
 		}
-		switch d["type"] {
+		switch ev.Delta.Type {
 		case "text_delta":
-			if txt := strFromAny(d["text"]); txt != "" {
-				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "text_delta", Text: txt})
+			if ev.Delta.Text != "" {
+				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "text_delta", Text: ev.Delta.Text})
 			}
 		case "thinking_delta":
-			if txt := strFromAny(d["thinking"]); txt != "" {
-				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "reasoning_delta", Text: txt})
+			if ev.Delta.Thinking != "" {
+				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "reasoning_delta", Text: ev.Delta.Thinking})
 			}
 		case "signature_delta":
-			if sig := strFromAny(d["signature"]); sig != "" {
+			if ev.Delta.Signature != "" {
 				sendEvent(st.ctx, st.ch, schema.AiEvent{
 					Type:         "reasoning_delta",
-					ExtraContent: map[string]any{"anthropic": map[string]any{"signature": sig}},
+					ExtraContent: map[string]any{"anthropic": map[string]any{"signature": ev.Delta.Signature}},
 				})
 			}
 		case "input_json_delta":
-			if acc := st.blocks[idx]; acc != nil {
-				acc.json += strFromAny(d["partial_json"])
+			if acc := st.blocks[ev.Index]; acc != nil {
+				acc.json.WriteString(ev.Delta.PartialJSON)
 			}
 		}
 	case "content_block_stop":
-		idx := intFromAny(ev["index"])
-		if st.blocks[idx] != nil {
-			st.finishTool(idx)
+		if st.blocks[ev.Index] != nil {
+			st.finishTool(ev.Index)
 		}
 	case "message_delta":
-		if d, ok := ev["delta"].(map[string]any); ok {
-			switch strFromAny(d["stop_reason"]) {
+		if ev.Delta != nil {
+			switch ev.Delta.StopReason {
 			case "end_turn":
 				st.stop, st.stopSet = schema.StopEndTurn, true
 			case "tool_use":
@@ -174,11 +220,9 @@ func (st *anthropicStream) handle(payload string) bool {
 				st.stop, st.stopSet = schema.StopOther, true
 			}
 		}
-		if u, ok := ev["usage"].(map[string]any); ok {
-			if out := intFromAny(u["output_tokens"]); out > 0 {
-				st.usage.Output = out
-				st.emitUsage()
-			}
+		if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
+			st.usage.Output = ev.Usage.OutputTokens
+			st.emitUsage()
 		}
 	}
 	return true
@@ -198,31 +242,19 @@ func (st *anthropicStream) finishTool(idx int) {
 	}
 	delete(st.blocks, idx)
 	ev := schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name}
-	raw := strings.TrimSpace(acc.json)
+	rawJSON := acc.json.String()
+	raw := strings.TrimSpace(rawJSON)
 	if raw == "" {
 		ev.Args = map[string]any{}
 	} else {
 		var args any
 		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			ev.InvalidArgs = acc.json
+			ev.InvalidArgs = rawJSON
 		} else {
 			ev.Args = args
 		}
 	}
 	sendEvent(st.ctx, st.ch, ev)
-}
-
-func intFromAny(v any) int {
-	switch n := v.(type) {
-	case float64:
-		return int(n)
-	case int:
-		return n
-	case json.Number:
-		i, _ := n.Int64()
-		return int(i)
-	}
-	return 0
 }
 
 // buildBody converts the request into the anthropic wire JSON.
