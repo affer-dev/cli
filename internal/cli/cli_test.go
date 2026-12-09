@@ -926,3 +926,40 @@ func TestServeFlagsAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestCompletionScriptsAndHelp(t *testing.T) {
+	for _, helpFlag := range []string{"--help", "-h"} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"completion", helpFlag})
+		if code := c.Run(); code != ExitOK || !strings.Contains(out.String(), "usage: affer completion") {
+			t.Fatalf("completion %s code=%d out=%q err=%q", helpFlag, code, out.String(), errOut.String())
+		}
+	}
+
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"completion", "bogus"})
+		if code := c.Run(); code != ExitUsage {
+			t.Fatalf("completion bogus code=%d want %d", code, ExitUsage)
+		}
+	}
+
+	checks := map[string][]string{
+		"bash": {"get", "schema", "--header", "--verify", "--loop", "--loop-max", "--allowed-tools", "--disallowed-tools", "--add-dir", "--offline", "--dir"},
+		"zsh":  {"get", "schema", "--header", "--verify", "--loop", "--offline", "--dir"},
+		"fish": {"get", "schema", "-l header", "-l verify", "-l loop", "-l offline", "-l dir"},
+	}
+	for shell, wants := range checks {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"completion", shell})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("completion %s code=%d err=%q", shell, code, errOut.String())
+		}
+		script := out.String()
+		for _, want := range wants {
+			if !strings.Contains(script, want) {
+				t.Errorf("completion %s missing %q", shell, want)
+			}
+		}
+	}
+}
