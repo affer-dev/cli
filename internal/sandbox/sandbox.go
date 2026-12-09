@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Mode selects the OS confinement policy for spawned commands.
@@ -168,17 +169,26 @@ func (s *OS) lookPathFn() func(string) (string, error) {
 	return exec.LookPath
 }
 
+const bwrapProbeTimeout = 5 * time.Second
+
 func (s *OS) probeBwrapFn(ctx context.Context, bwrapPath string) error {
 	s.bwrapProbeMu.Lock()
 	defer s.bwrapProbeMu.Unlock()
-	if !s.bwrapProbed {
-		s.bwrapProbed = true
-		if s.ProbeBwrap != nil {
-			s.bwrapProbeErr = s.ProbeBwrap(ctx, bwrapPath)
-		} else {
-			s.bwrapProbeErr = runBwrapProbe(ctx, bwrapPath)
-		}
+	if s.bwrapProbed {
+		return s.bwrapProbeErr
 	}
+	var err error
+	if s.ProbeBwrap != nil {
+		err = s.ProbeBwrap(ctx, bwrapPath)
+	} else {
+		err = runBwrapProbe(ctx, bwrapPath)
+	}
+	// Do not permanently latch a probe failure caused by caller cancellation.
+	if err != nil && (errors.Is(err, context.Canceled) || (ctx != nil && ctx.Err() != nil)) {
+		return err
+	}
+	s.bwrapProbed = true
+	s.bwrapProbeErr = err
 	return s.bwrapProbeErr
 }
 
@@ -186,7 +196,9 @@ func runBwrapProbe(ctx context.Context, bwrapPath string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cmd := exec.CommandContext(ctx, bwrapPath,
+	probeCtx, cancel := context.WithTimeout(ctx, bwrapProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, bwrapPath,
 		"--ro-bind", "/", "/",
 		"--proc", "/proc",
 		"--dev", "/dev",
@@ -194,6 +206,7 @@ func runBwrapProbe(ctx context.Context, bwrapPath string) error {
 		"--new-session",
 		"--", "true",
 	)
+	cmd.WaitDelay = time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -486,23 +499,25 @@ func BuildSBPLProfile(spec Spec) (string, error) {
 			if p == "" || seen[p] {
 				return
 			}
-			if strings.ContainsRune(p, '\x00') {
+			if strings.ContainsAny(p, "\x00\n\r") {
 				return
 			}
 			seen[p] = true
 			writable = append(writable, p)
 		}
-		if ws := spec.WorkspaceRoot; strings.TrimSpace(ws) != "" {
-			if strings.ContainsRune(ws, '\x00') {
-				return "", errors.New("sandbox: workspace path contains NUL byte")
+		if ws := spec.WorkspaceRoot; ws != "" {
+			if err := validateSBPLPath("workspace", ws); err != nil {
+				return "", err
 			}
-			add(ws)
+			if strings.TrimSpace(ws) != "" {
+				add(ws)
+			}
 		}
 		add("/tmp")
 		add("/private/tmp")
 		for _, extra := range spec.ExtraWritable {
-			if strings.ContainsRune(extra, '\x00') {
-				return "", errors.New("sandbox: extra writable path contains NUL byte")
+			if err := validateSBPLPath("extra writable", extra); err != nil {
+				return "", err
 			}
 			add(extra)
 		}
@@ -526,9 +541,22 @@ func BuildSBPLProfile(spec Spec) (string, error) {
 	return b.String(), nil
 }
 
+func validateSBPLPath(label, p string) error {
+	if strings.ContainsRune(p, '\x00') {
+		return fmt.Errorf("sandbox: %s path contains NUL byte", label)
+	}
+	if strings.ContainsAny(p, "\n\r") {
+		return fmt.Errorf("sandbox: %s path contains newline character", label)
+	}
+	return nil
+}
+
 func escapeSBPLString(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\t", `\t`)
 	return s
 }
 

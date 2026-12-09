@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -472,5 +474,154 @@ func TestSandboxIntegrationEscapeAndBuild(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ws, "inside.txt")); err != nil {
 		t.Fatalf("expected inside.txt created in workspace: %v", err)
+	}
+}
+
+func TestBwrapProbeCanceledDoesNotLatch(t *testing.T) {
+	var calls atomic.Int32
+	sb := &OS{
+		GOOS:     "linux",
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		ProbeBwrap: func(ctx context.Context, _ string) error {
+			calls.Add(1)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return nil
+		},
+		ProbeLandlock: func() (int, error) { return 0, errors.New("ENOSYS") },
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// First call with canceled context fails bwrap probe without latching.
+	if _, cleanup, err := sb.Prepare(canceledCtx, Spec{
+		WorkspaceRoot: "/home/u/ws",
+		Mode:          ModeWorkspaceWrite,
+		Command:       "bash",
+	}); err == nil {
+		cleanup()
+		t.Fatal("expected error when canceled probe falls through to unavailable Landlock")
+	}
+
+	// Second call with a fresh context re-probes and succeeds with bwrap.
+	execSpec, cleanup, err := sb.Prepare(context.Background(), Spec{
+		WorkspaceRoot: "/home/u/ws",
+		Mode:          ModeWorkspaceWrite,
+		Command:       "bash",
+	})
+	defer cleanup()
+	if err != nil {
+		t.Fatalf("second Prepare after canceled probe failed: %v", err)
+	}
+	if execSpec.Backend != "bwrap" {
+		t.Fatalf("Backend = %q, want bwrap", execSpec.Backend)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("ProbeBwrap called %d times, want 2", got)
+	}
+
+	// Third call uses the cached successful probe result.
+	execSpec2, cleanup2, err := sb.Prepare(context.Background(), Spec{
+		WorkspaceRoot: "/home/u/ws",
+		Mode:          ModeWorkspaceWrite,
+		Command:       "bash",
+	})
+	defer cleanup2()
+	if err != nil || execSpec2.Backend != "bwrap" {
+		t.Fatalf("third Prepare: execSpec=%+v err=%v", execSpec2, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("ProbeBwrap called %d times after latch, want 2", got)
+	}
+}
+
+func TestOSSandboxConcurrentPrepareRaceFree(t *testing.T) {
+	var calls atomic.Int32
+	sb := &OS{
+		GOOS:     "linux",
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		ProbeBwrap: func(ctx context.Context, _ string) error {
+			calls.Add(1)
+			return nil
+		},
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			execSpec, cleanup, err := sb.Prepare(context.Background(), Spec{
+				WorkspaceRoot: "/home/u/ws",
+				Mode:          ModeWorkspaceWrite,
+				Command:       "bash",
+			})
+			defer cleanup()
+			if err != nil || execSpec.Backend != "bwrap" {
+				t.Errorf("Prepare failed: execSpec=%+v err=%v", execSpec, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("ProbeBwrap called %d times across concurrent Prepare calls, want 1", got)
+	}
+}
+
+func TestBuildSBPLProfileRejectsControlCharsAndEscapes(t *testing.T) {
+	badSpecs := []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{
+			name: "workspace LF",
+			spec: Spec{WorkspaceRoot: "/Users/alice/bad\n(allow default)", Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "newline",
+		},
+		{
+			name: "workspace CR",
+			spec: Spec{WorkspaceRoot: "/Users/alice/bad\rpath", Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "newline",
+		},
+		{
+			name: "workspace NUL",
+			spec: Spec{WorkspaceRoot: "/Users/alice/bad\x00path", Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "NUL",
+		},
+		{
+			name: "extra writable LF",
+			spec: Spec{WorkspaceRoot: "/Users/alice/ws", ExtraWritable: []string{"/tmp/ok", "/tmp/evil\n(allow default)"}, Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "newline",
+		},
+		{
+			name: "extra writable CR",
+			spec: Spec{WorkspaceRoot: "/Users/alice/ws", ExtraWritable: []string{"/tmp/evil\r"}, Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "newline",
+		},
+		{
+			name: "extra writable NUL",
+			spec: Spec{WorkspaceRoot: "/Users/alice/ws", ExtraWritable: []string{"/tmp/evil\x00"}, Mode: ModeWorkspaceWrite, Command: "bash"},
+			want: "NUL",
+		},
+	}
+	for _, tc := range badSpecs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := BuildSBPLProfile(tc.spec)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+
+	got := escapeSBPLString("a\\b\"c\nd\re\tf")
+	want := `a\\b\"c\nd\re\tf`
+	if got != want {
+		t.Fatalf("escapeSBPLString = %q, want %q", got, want)
 	}
 }
