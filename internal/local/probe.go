@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,8 +17,10 @@ import (
 )
 
 const (
-	defaultProbeTimeout = 1200 * time.Millisecond
-	probeCacheTTL       = 60 * time.Second
+	defaultProbeTimeout  = 1200 * time.Millisecond
+	probeCacheTTL        = 60 * time.Second
+	probeErrorCacheTTL   = 5 * time.Second
+	maxProbeCacheEntries = 256
 )
 
 var sharedProbeClient = &http.Client{
@@ -102,14 +106,22 @@ func ProbeAll(ctx context.Context, customBaseURLs map[string]string) []RuntimeSt
 		{"vllm", "vllm", DefaultVLLMBaseURL},
 	}
 	idxByName := map[string]int{"ollama": 0, "llamacpp": 1, "vllm": 2}
-	for name, rawURL := range customBaseURLs {
+	customNames := make([]string, 0, len(customBaseURLs))
+	for name := range customBaseURLs {
+		customNames = append(customNames, name)
+	}
+	sort.Strings(customNames)
+	for _, name := range customNames {
+		rawURL := customBaseURLs[name]
 		if !IsLocalProvider(name, rawURL) || strings.TrimSpace(rawURL) == "" {
 			continue
 		}
-		if idx, exists := idxByName[name]; exists {
+		norm := normalizeLocalProviderKey(name)
+		if idx, exists := idxByName[norm]; exists {
 			targets[idx].baseURL = rawURL
 		} else {
 			kind := inferKindFromNameOrURL(name, rawURL)
+			idxByName[norm] = len(targets)
 			targets = append(targets, target{name, kind, rawURL})
 		}
 	}
@@ -143,12 +155,20 @@ func inferKindFromNameOrURL(name, rawURL string) string {
 	}
 }
 
+func normalizeLocalProviderKey(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	if n == "llama.cpp" {
+		return "llamacpp"
+	}
+	return n
+}
+
 // ProbeServer inspects one local runtime endpoint.
 func ProbeServer(ctx context.Context, providerName, kind, baseURL string) RuntimeStatus {
-	root := EndpointRoot(NormalizeBaseURL(kind, baseURL))
 	if kind == "" {
 		kind = inferKindFromNameOrURL(providerName, baseURL)
 	}
+	root := EndpointRoot(NormalizeBaseURL(kind, baseURL))
 	st := RuntimeStatus{
 		Provider: providerName,
 		Kind:     kind,
@@ -202,20 +222,24 @@ func ProbeModel(ctx context.Context, providerName, baseURL, modelID string) (*Di
 	now := probeNowFn()
 
 	probeCacheMu.Lock()
-	if entry, ok := probeCache[key]; ok && now.Sub(entry.fetchedAt) < probeCacheTTL {
+	if entry, ok := probeCache[key]; ok && now.Sub(entry.fetchedAt) < probeEntryTTL(entry) {
 		probeCacheMu.Unlock()
 		return cloneDiscoveredModel(entry.model), entry.err
 	}
 	probeCacheMu.Unlock()
 
 	dm, err := probeModelUncached(ctx, providerName, baseURL, root, modelID)
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return dm, err
+	}
 
+	fetchedAt := probeNowFn()
 	probeCacheMu.Lock()
-	probeCache[key] = probeCacheEntry{
+	storeProbeCacheLocked(key, probeCacheEntry{
 		model:     cloneDiscoveredModel(dm),
 		err:       err,
-		fetchedAt: probeNowFn(),
-	}
+		fetchedAt: fetchedAt,
+	}, fetchedAt)
 	probeCacheMu.Unlock()
 	return dm, err
 }
@@ -310,9 +334,14 @@ func probeOllama(ctx context.Context, client *http.Client, provider, root string
 		const maxWorkers = 4
 		sem := make(chan struct{}, maxWorkers)
 		var wg sync.WaitGroup
+	showLoop:
 		for _, idx := range showIdxs {
+			select {
+			case <-ctx.Done():
+				break showLoop
+			case sem <- struct{}{}:
+			}
 			wg.Add(1)
-			sem <- struct{}{}
 			go func(pos int) {
 				defer wg.Done()
 				defer func() { <-sem }()
@@ -376,12 +405,27 @@ func showOllamaModel(ctx context.Context, client *http.Client, provider, root, m
 			}
 		}
 	}
+	// Deterministically select among *.context_length keys: prefer model-specific
+	// (non-"general.") keys over "general.context_length", breaking ties lexicographically.
+	var ctxKeys []string
 	for k, v := range doc.ModelInfo {
 		if strings.HasSuffix(k, ".context_length") {
 			if n, ok := jsonInt(v); ok && n > 0 {
-				dm.ContextWindow = n
-				break
+				ctxKeys = append(ctxKeys, k)
 			}
+		}
+	}
+	if len(ctxKeys) > 0 {
+		sort.Slice(ctxKeys, func(i, j int) bool {
+			iGen := strings.HasPrefix(ctxKeys[i], "general.")
+			jGen := strings.HasPrefix(ctxKeys[j], "general.")
+			if iGen != jGen {
+				return !iGen
+			}
+			return ctxKeys[i] < ctxKeys[j]
+		})
+		if n, ok := jsonInt(doc.ModelInfo[ctxKeys[0]]); ok && n > 0 {
+			dm.ContextWindow = n
 		}
 	}
 	for _, line := range strings.Split(doc.Parameters, "\n") {
@@ -517,4 +561,37 @@ func jsonInt(v any) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func probeEntryTTL(entry probeCacheEntry) time.Duration {
+	if entry.err != nil {
+		return probeErrorCacheTTL
+	}
+	return probeCacheTTL
+}
+
+func storeProbeCacheLocked(key probeCacheKey, entry probeCacheEntry, now time.Time) {
+	if _, exists := probeCache[key]; !exists && len(probeCache) >= maxProbeCacheEntries {
+		for k, v := range probeCache {
+			if now.Sub(v.fetchedAt) >= probeEntryTTL(v) {
+				delete(probeCache, k)
+			}
+		}
+		if len(probeCache) >= maxProbeCacheEntries {
+			var oldestKey probeCacheKey
+			var oldestAt time.Time
+			first := true
+			for k, v := range probeCache {
+				if first || v.fetchedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = v.fetchedAt
+					first = false
+				}
+			}
+			if !first {
+				delete(probeCache, oldestKey)
+			}
+		}
+	}
+	probeCache[key] = entry
 }

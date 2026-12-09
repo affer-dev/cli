@@ -143,3 +143,159 @@ func TestProbeOllamaParallelShow(t *testing.T) {
 		t.Fatalf("parallel /api/show took too long: %v (sequential would be ~360ms)", elapsed)
 	}
 }
+
+func TestProbeServerInfersKindBeforeDefaultURL(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	stVLLM := ProbeServer(ctx, "vllm", "", "")
+	if stVLLM.Kind != "vllm" || stVLLM.RootURL != EndpointRoot(DefaultVLLMBaseURL) {
+		t.Fatalf("vllm ProbeServer = %+v, want kind=vllm root=http://127.0.0.1:8000", stVLLM)
+	}
+
+	stLlama := ProbeServer(ctx, "llamacpp", "", "")
+	if stLlama.Kind != "llamacpp" || stLlama.RootURL != EndpointRoot(DefaultLlamaCppBaseURL) {
+		t.Fatalf("llamacpp ProbeServer = %+v, want kind=llamacpp root=http://127.0.0.1:8080", stLlama)
+	}
+}
+
+func TestProbeModelCanceledNotCachedErrorShortTTLAndBoundedCache(t *testing.T) {
+	var failMode atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/show" {
+			hits.Add(1)
+			if failMode.Load() {
+				http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"capabilities":["tools"],"model_info":{"llama.context_length":32768}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	origNow := probeNowFn
+	InvalidateProbeCache()
+	t.Cleanup(func() {
+		probeNowFn = origNow
+		InvalidateProbeCache()
+	})
+
+	var clockMu sync.Mutex
+	cur := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	probeNowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+
+	// 1. Canceled context must NOT poison cache for a subsequent live call.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ProbeModel(canceledCtx, "ollama", srv.URL, "llama3:8b"); err == nil {
+		t.Fatalf("expected error on canceled context")
+	}
+	dm, err := ProbeModel(context.Background(), "ollama", srv.URL, "llama3:8b")
+	if err != nil || dm == nil || dm.ContextWindow != 32768 {
+		t.Fatalf("live call after canceled probe failed: dm=%+v err=%v", dm, err)
+	}
+
+	// 2. Genuine server error uses short probeErrorCacheTTL (5s).
+	InvalidateProbeCache()
+	failMode.Store(true)
+	hitsBefore := hits.Load()
+	if _, err := ProbeModel(context.Background(), "ollama", srv.URL, "err-model"); err == nil {
+		t.Fatalf("expected 503 error")
+	}
+	// Within 5s: cached error, no extra HTTP call.
+	clockMu.Lock()
+	cur = cur.Add(2 * time.Second)
+	clockMu.Unlock()
+	if _, err := ProbeModel(context.Background(), "ollama", srv.URL, "err-model"); err == nil {
+		t.Fatalf("expected cached 503 error within 5s")
+	}
+	if hits.Load() != hitsBefore+1 {
+		t.Fatalf("expected cached error hit without second HTTP call, hits=%d", hits.Load()-hitsBefore)
+	}
+	// Past 5s: expires and retries, succeeding when server recovers.
+	failMode.Store(false)
+	clockMu.Lock()
+	cur = cur.Add(4 * time.Second)
+	clockMu.Unlock()
+	dm, err = ProbeModel(context.Background(), "ollama", srv.URL, "err-model")
+	if err != nil || dm == nil || dm.ContextWindow != 32768 {
+		t.Fatalf("expected recovery after 5s error TTL, dm=%+v err=%v", dm, err)
+	}
+
+	// 3. Cache stays bounded <= maxProbeCacheEntries under >300 unique keys.
+	InvalidateProbeCache()
+	for i := 0; i < maxProbeCacheEntries+60; i++ {
+		clockMu.Lock()
+		cur = cur.Add(10 * time.Millisecond)
+		clockMu.Unlock()
+		if _, err := ProbeModel(context.Background(), "ollama", srv.URL, fmt.Sprintf("model-%03d", i)); err != nil {
+			t.Fatalf("probe model-%03d failed: %v", i, err)
+		}
+	}
+	probeCacheMu.Lock()
+	cacheSize := len(probeCache)
+	probeCacheMu.Unlock()
+	if cacheSize > maxProbeCacheEntries {
+		t.Fatalf("probeCache size = %d, exceeds max %d", cacheSize, maxProbeCacheEntries)
+	}
+}
+
+func TestProbeAllNormalizesOverridesAndOrdersDeterministically(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	custom := map[string]string{
+		"Ollama":    "http://127.0.0.1:11435",
+		"llama.cpp": "http://127.0.0.1:8081",
+		"zlocal":    "http://127.0.0.1:9002",
+		"alocal":    "http://127.0.0.1:9001",
+	}
+	for run := 0; run < 10; run++ {
+		statuses := ProbeAll(ctx, custom)
+		if len(statuses) != 5 {
+			t.Fatalf("run %d expected 5 targets (3 builtins overridden + 2 custom), got %d: %+v", run, len(statuses), statuses)
+		}
+		if statuses[0].Provider != "ollama" || statuses[0].RootURL != "http://127.0.0.1:11435" {
+			t.Fatalf("ollama override not applied: %+v", statuses[0])
+		}
+		if statuses[1].Provider != "llamacpp" || statuses[1].RootURL != "http://127.0.0.1:8081" {
+			t.Fatalf("llama.cpp override not applied: %+v", statuses[1])
+		}
+		if statuses[3].Provider != "alocal" || statuses[4].Provider != "zlocal" {
+			t.Fatalf("custom endpoints not sorted deterministically: %+v, %+v", statuses[3], statuses[4])
+		}
+	}
+}
+
+func TestShowOllamaModelDeterministicContextLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"model_info": {
+				"general.context_length": 4096,
+				"llama.context_length": 131072,
+				"qwen3.context_length": 65536
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	for i := 0; i < 20; i++ {
+		dm, err := showOllamaModel(context.Background(), srv.Client(), "ollama", srv.URL, "test:latest")
+		if err != nil {
+			t.Fatalf("showOllamaModel run %d: %v", i, err)
+		}
+		// Model-specific (non-general.) keys preferred, lexicographically first is llama.context_length (131072).
+		if dm.ContextWindow != 131072 {
+			t.Fatalf("run %d ContextWindow = %d, want 131072", i, dm.ContextWindow)
+		}
+	}
+}
