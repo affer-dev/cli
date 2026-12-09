@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 	"os"
 	"path/filepath"
@@ -79,31 +78,36 @@ func composerWrapWidth(width int) int {
 
 func (m *model) moveInputVertical(delta int) bool {
 	runes := []rune(m.app.Input)
+	cursor := min(max(0, m.cursor), len(runes))
 	rows := inputRows(m.app.Input, composerWrapWidth(m.width))
-	row := cursorInputRow(rows, m.cursor)
+	row := cursorInputRow(rows, cursor)
 	next := row + delta
 	if next < 0 || next >= len(rows) {
 		return false
 	}
-	column := ansi.StringWidth(string(runes[rows[row].start:min(m.cursor, rows[row].end)]))
-	if m.verticalInput {
-		column = m.inputColumn
-	} else {
+	column := m.inputColumn
+	if !m.verticalInput {
+		column = 0
+		g := uniseg.NewGraphemes(string(runes[rows[row].start:min(cursor, rows[row].end)]))
+		for g.Next() {
+			column += g.Width()
+		}
 		m.inputColumn = column
 	}
 	m.verticalInput = true
-	position, cells := rows[next].start, 0
-	for position < rows[next].end {
-		end := stepInputCursor(m.app.Input, position, 1)
-		n := ansi.StringWidth(string(runes[position:end]))
+	position, prevPos, cells := rows[next].start, rows[next].start, 0
+	g := uniseg.NewGraphemes(string(runes[rows[next].start:rows[next].end]))
+	for g.Next() {
+		n := g.Width()
 		if cells+n > column {
 			break
 		}
+		prevPos = position
 		cells += n
-		position = end
+		position += utf8.RuneCountInString(g.Str())
 	}
-	if position == rows[next].end && next < len(rows)-1 && rows[next+1].start == position {
-		position = stepInputCursor(m.app.Input, position, -1)
+	if position == rows[next].end && position > rows[next].start && next < len(rows)-1 && rows[next+1].start == position {
+		position = prevPos
 	}
 	m.cursor = position
 	return true
@@ -215,6 +219,11 @@ func (m model) fileMatches() []slashMatch {
 			continue
 		}
 		isDir := entry.IsDir()
+		if !isDir && entry.Type()&os.ModeSymlink != 0 {
+			if info, err := os.Stat(filepath.Join(lookup, name)); err == nil {
+				isDir = info.IsDir()
+			}
+		}
 		if isDir {
 			path += "/"
 		}
