@@ -1126,9 +1126,16 @@ func (a *App) prepareCompact() (func() error, error) {
 		if sp, _ := ai.ParseModelRef(summarizerModel); !a.HasProviderAuth(sp) {
 			summarizerModel = ref
 		}
+		a.mu.Lock()
+		activeGoal := ""
+		if !a.goalPaused {
+			activeGoal = a.goalText
+		}
+		a.mu.Unlock()
 		_, err = compact.Compact(ctx, compact.Options{
 			Store: a.Store, SessionID: sid, ContextWindow: price.ContextWindow,
 			Summarizer: a.makeSummarizer(summarizerModel), Price: price,
+			ActiveGoal: activeGoal,
 		})
 		if err == nil {
 			if sess, serr := a.Store.GetSession(sid); serr == nil {

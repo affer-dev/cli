@@ -641,7 +641,7 @@ func MakeSummarizer(modelRef string, resolver func(string) (ai.Provider, schema.
 		stream, err := prov.Chat(ctx, ai.ChatRequest{
 			Model: modelID,
 			System: "Summarize the conversation transcript for context continuation. " +
-				"Preserve key decisions, file paths, and open tasks. Be concise.",
+				"Preserve key decisions, active goals, modified file paths, open tasks, and unresolved errors or blockers. Be concise.",
 			Messages: []schema.Message{{
 				ID: store.NewUUIDv7(), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),
 				Parts: []schema.Part{{ID: store.NewUUIDv7(), Type: schema.PartText, Text: transcript}},

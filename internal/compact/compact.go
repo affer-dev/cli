@@ -314,6 +314,17 @@ func collectPaths(args any, into map[string]bool) {
 			into[v] = true
 		}
 	}
+	if v, ok := m["patch"].(string); ok && v != "" {
+		for _, line := range strings.Split(v, "\n") {
+			for _, pfx := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
+				if strings.HasPrefix(line, pfx) {
+					if fp := strings.TrimSpace(strings.TrimPrefix(line, pfx)); fp != "" {
+						into[fp] = true
+					}
+				}
+			}
+		}
+	}
 	if v, ok := m["command"].(string); ok {
 		_ = v // commands are not scanned for paths
 	}
@@ -333,6 +344,9 @@ type Options struct {
 	// SummarizeActiveTurn includes the active tool exchange in the summary,
 	// then re-appends only its user request to reset history-based turn counts.
 	SummarizeActiveTurn bool
+	// ActiveGoal optionally carries the session's active /goal objective so
+	// compaction preserves it even if no user turn has re-injected it yet.
+	ActiveGoal string
 }
 
 // Compact summarizes the session history, stores the summary as an
@@ -464,7 +478,12 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 	if opts.Summarizer == nil {
 		return "", fmt.Errorf("compact: no summarizer configured")
 	}
+	stateBlock := FormatWorkingState(extractWorkingState(opts, msgs))
 	w := BuildSummarizerWindow(msgs, opts.ContextWindow)
+	if stateBlock != "" {
+		maxChars := summarizerWindowMaxChars(opts.ContextWindow)
+		w.Transcript = boundTranscript(stateBlock+"\n\n"+w.Transcript, maxChars)
+	}
 
 	summary, err := summarizeWithRetry(ctx, opts, msgs, w)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -473,9 +492,12 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 	if err != nil || strings.TrimSpace(summary) == "" {
 		summary = TruncateSessionContext(w.Dropped, w.Kept)
 	}
-	summary = strings.TrimSpace(summary)
+	summary = stripPreservedState(strings.TrimSpace(summary))
 	if summary == "" {
 		summary = "(empty session)"
+	}
+	if stateBlock != "" {
+		summary = summary + "\n\n" + stateBlock
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
