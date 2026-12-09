@@ -19,6 +19,9 @@ func (c *CLI) cmdUpgrade(args []string) int {
 			checkOnly = true
 		case "--offline":
 			c.Offline = true
+		case "-h", "--help":
+			fmt.Fprintln(c.out(), "usage: affer upgrade [--check] [--offline]")
+			return ExitOK
 		default:
 			fmt.Fprintf(c.err(), "affer upgrade: unknown flag %q\n", a)
 			return ExitUsage
@@ -123,6 +126,15 @@ func parseSemver(s string) (semverParts, bool) {
 	var p semverParts
 	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
 	if i := strings.IndexByte(s, '+'); i >= 0 {
+		build := s[i+1:]
+		if build == "" {
+			return p, false
+		}
+		for _, id := range strings.Split(build, ".") {
+			if id == "" {
+				return p, false
+			}
+		}
 		s = s[:i] // build metadata ignored for ordering
 	}
 	core, pre, hasPre := strings.Cut(s, "-")
@@ -131,7 +143,7 @@ func parseSemver(s string) (semverParts, bool) {
 		return p, false
 	}
 	for i, part := range parts {
-		if part == "" || !allDigits(part) {
+		if !allDigits(part) {
 			return p, false
 		}
 		n, err := strconv.Atoi(part)
@@ -144,12 +156,20 @@ func parseSemver(s string) (semverParts, bool) {
 		if pre == "" {
 			return p, false
 		}
+		for _, id := range strings.Split(pre, ".") {
+			if id == "" {
+				return p, false
+			}
+		}
 		p.pre = pre
 	}
 	return p, true
 }
 
 func allDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
 	for _, r := range s {
 		if r < '0' || r > '9' {
 			return false

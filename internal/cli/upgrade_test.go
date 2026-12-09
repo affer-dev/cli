@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -74,5 +75,58 @@ func TestSemverCompareOverflowAndBigPrerelease(t *testing.T) {
 	}
 	if got := semverCompare("1.0.0-0042", "1.0.0-42"); got != 0 {
 		t.Fatalf("leading-zero prerelease compare = %d, want 0", got)
+	}
+}
+
+func TestCmdUpgradeHelpFlags(t *testing.T) {
+	for _, flag := range []string{"-h", "--help"} {
+		var out, errBuf bytes.Buffer
+		c := &CLI{Stdout: &out, Stderr: &errBuf}
+		code := c.cmdUpgrade([]string{flag})
+		if code != ExitOK {
+			t.Fatalf("cmdUpgrade(%q) = %d, want ExitOK (%d); stderr=%q", flag, code, ExitOK, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "affer upgrade [--check] [--offline]") {
+			t.Fatalf("cmdUpgrade(%q) stdout = %q, missing usage", flag, out.String())
+		}
+		if errBuf.Len() != 0 {
+			t.Fatalf("cmdUpgrade(%q) unexpected stderr: %q", flag, errBuf.String())
+		}
+	}
+}
+
+func TestParseSemverAndCompareStrictPrereleaseAndBuild(t *testing.T) {
+	if allDigits("") {
+		t.Fatal("allDigits(\"\") must return false")
+	}
+
+	invalid := []string{
+		"1.0.0-alpha..1",
+		"1.0.0-.1",
+		"1.0.0-1.",
+		"1.0.0+",
+		"1.0.0+build..1",
+	}
+	for _, v := range invalid {
+		if _, ok := parseSemver(v); ok {
+			t.Errorf("parseSemver(%q) = ok, want invalid", v)
+		}
+		if got := semverCompare(v, "1.0.0"); got != -2 {
+			t.Errorf("semverCompare(%q, 1.0.0) = %d, want -2", v, got)
+		}
+	}
+
+	valid := []struct {
+		a, b string
+		want int
+	}{
+		{"1.0.0-rc.1", "1.0.0", -1},
+		{"1.0.0+build.1", "1.0.0", 0},
+		{"1.0.0-2", "1.0.0-10", -1},
+	}
+	for _, tc := range valid {
+		if got := semverCompare(tc.a, tc.b); got != tc.want {
+			t.Errorf("semverCompare(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
 	}
 }
