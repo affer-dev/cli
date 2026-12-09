@@ -12,7 +12,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/procenv"
 )
+
+const maxCommandFileBytes = 256 << 10
 
 // Command is a loaded custom command.
 type Command struct {
@@ -45,7 +49,7 @@ func Load(userDir, projectDir string) []Command {
 			rel = strings.TrimSuffix(rel, ".md")
 			parts := strings.Split(filepath.ToSlash(rel), "/")
 			name := prefix + ":" + strings.Join(parts, ":")
-			data, err := os.ReadFile(path)
+			data, err := readBoundedFile(path, maxCommandFileBytes)
 			if err != nil {
 				return nil
 			}
@@ -78,11 +82,50 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func normalizeLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func stripBalancedQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 // parseFrontmatter pulls an optional leading `---` YAML-style frontmatter map
 // and preserves backwards-compatible description extraction.
 func parseFrontmatter(text string) (body string, meta map[string]string) {
 	meta = map[string]string{}
-	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	norm := normalizeLineEndings(text)
+	lines := strings.Split(norm, "\n")
 	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
 		for i := 1; i < len(lines); i++ {
 			trimmed := strings.TrimSpace(lines[i])
@@ -91,7 +134,7 @@ func parseFrontmatter(text string) (body string, meta map[string]string) {
 					fl = strings.TrimSpace(fl)
 					if idx := strings.Index(fl, ":"); idx > 0 {
 						k := strings.ToLower(strings.TrimSpace(fl[:idx]))
-						v := strings.Trim(strings.TrimSpace(fl[idx+1:]), `"'`)
+						v := stripBalancedQuotes(strings.TrimSpace(fl[idx+1:]))
 						meta[k] = v
 					}
 				}
@@ -99,7 +142,7 @@ func parseFrontmatter(text string) (body string, meta map[string]string) {
 			}
 		}
 	}
-	return text, meta
+	return norm, meta
 }
 
 // Find looks up a command by name (case-insensitive).
@@ -236,7 +279,7 @@ func Expand(cmd Command, opts ExpandOptions) (string, error) {
 			kvMap[strings.ToUpper(kv[:idx])] = kv[idx+1:]
 		}
 	}
-	lines := strings.Split(cmd.Body, "\n")
+	lines := strings.Split(normalizeLineEndings(cmd.Body), "\n")
 	directive := make([]bool, len(lines))
 	var plain []string
 	for i, line := range lines {
@@ -433,6 +476,13 @@ func resolveExistingSymlinks(p string) string {
 	}
 }
 
+func normalizeWindowsDrive(p string) string {
+	if len(p) >= 2 && p[1] == ':' && p[0] >= 'a' && p[0] <= 'z' && (len(p) == 2 || p[2] == '\\' || p[2] == '/') {
+		return strings.ToUpper(p[:1]) + p[1:]
+	}
+	return p
+}
+
 func within(root, target string) bool {
 	if root == "" {
 		return false
@@ -442,6 +492,10 @@ func within(root, target string) bool {
 	}
 	rootAbs := resolveExistingSymlinks(root)
 	tAbs := resolveExistingSymlinks(target)
+	if runtime.GOOS == "windows" {
+		rootAbs = normalizeWindowsDrive(rootAbs)
+		tAbs = normalizeWindowsDrive(tAbs)
+	}
 	rel, err := filepath.Rel(rootAbs, tAbs)
 	if err != nil {
 		return false
@@ -477,12 +531,33 @@ func runShell(parent context.Context, command, dir string, timeout time.Duration
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	c := shellExec(ctx, command, dir)
+	prep, prepErr := prepareShell(ctx, command, dir)
+	if prep != nil && prep.Cleanup != nil {
+		defer prep.Cleanup()
+	}
+	if prepErr != nil {
+		return fmt.Sprintf("[command error: %v]", prepErr)
+	}
+	c := prep.Cmd
 	c.WaitDelay = time.Second
 	var out syncOut
 	c.Stdout = &out
 	c.Stderr = &out
-	if err := c.Run(); err != nil {
+	var err error
+	if startErr := c.Start(); startErr != nil {
+		err = startErr
+	} else {
+		done := make(chan error, 1)
+		go func() { done <- c.Wait() }()
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			procenv.KillTree(c)
+			<-done
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
 		_, _ = out.Write([]byte(fmt.Sprintf("\n[command error: %v]", err)))
 	}
 	out.mu.Lock()
