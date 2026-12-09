@@ -670,3 +670,122 @@ func TestResponsesSummaryCapabilityIsSeparateFromReasoning(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesFinishMalformedFunctionCallItemNoPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{name: "null", raw: json.RawMessage(`null`)},
+		{name: "empty", raw: json.RawMessage(``)},
+		{name: "malformed", raw: json.RawMessage(`{"type":`)},
+		{name: "array", raw: json.RawMessage(`["not","an","object"]`)},
+		{name: "string", raw: json.RawMessage(`"not-an-object"`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := make(chan schema.AiEvent, 8)
+			st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch).(*responsesStream)
+			st.items[0] = tc.raw
+			st.calls[0] = &responsesItem{
+				Type:      "function_call",
+				ID:        "fc_1",
+				CallID:    "call_1",
+				Name:      "read",
+				Arguments: `{"path":"a.go"}`,
+				Status:    "completed",
+			}
+
+			if cont := st.finish("response.completed", &responsesResult{Status: "completed"}); cont {
+				t.Fatal("finish returned true, want false")
+			}
+			close(ch)
+			events := collect(ch)
+			var gotErr *schema.AiEvent
+			for i := range events {
+				if events[i].Type == "tool_call" {
+					t.Fatalf("unexpected tool_call emitted for malformed item: %+v", events[i])
+				}
+				if events[i].Type == "error" {
+					gotErr = &events[i]
+				}
+			}
+			if gotErr == nil || !strings.Contains(gotErr.Message, "invalid function call item") {
+				t.Fatalf("expected invalid function call item error event, got %+v", events)
+			}
+		})
+	}
+
+	t.Run("sse_null_output_item_done", func(t *testing.T) {
+		ch := make(chan schema.AiEvent, 8)
+		st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch).(*responsesStream)
+		st.HandlePayload(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":""}}`)
+		st.HandlePayload(`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":\"a.go\"}"}`)
+		st.HandlePayload(`{"type":"response.output_item.done","output_index":0,"item":null}`)
+		st.HandlePayload(`{"type":"response.completed","response":{"status":"completed"}}`)
+		close(ch)
+		events := collect(ch)
+		var gotErr bool
+		for _, ev := range events {
+			if ev.Type == "tool_call" {
+				t.Fatalf("unexpected tool_call emitted: %+v", ev)
+			}
+			if ev.Type == "error" && strings.Contains(ev.Message, "invalid function call item") {
+				gotErr = true
+			}
+		}
+		if !gotErr {
+			t.Fatalf("expected invalid function call item error, got %+v", events)
+		}
+	})
+}
+
+func TestResponsesFinishFunctionCallFallbackPreservesUnknownFields(t *testing.T) {
+	ch := make(chan schema.AiEvent, 8)
+	st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch).(*responsesStream)
+
+	st.HandlePayload(`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read","arguments":"","status":"completed","custom_meta":"keep-me"}}`)
+	st.HandlePayload(`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\"path\":"}`)
+	st.HandlePayload(`{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"\"main.go\"}"}`)
+	// Omit output_item.done and omit response.output so finish reconstructs from st.items[0].
+	st.HandlePayload(`{"type":"response.completed","response":{"status":"completed"}}`)
+	close(ch)
+
+	events := collect(ch)
+	if stopOf(events) != schema.StopToolUse {
+		t.Fatalf("stop = %v, want StopToolUse (events=%+v)", stopOf(events), events)
+	}
+	var gotCall *schema.AiEvent
+	var replayOutput []json.RawMessage
+	for i := range events {
+		if events[i].Type == "tool_call" {
+			gotCall = &events[i]
+		}
+		if events[i].Type == "reasoning_delta" {
+			if ec, ok := events[i].ExtraContent.(map[string]any); ok {
+				if rep, ok := ec[responsesReplayKey].(responsesReplay); ok {
+					replayOutput = rep.Output
+				}
+			}
+		}
+	}
+	if gotCall == nil || gotCall.CallID != "call_1" || gotCall.Tool != "read" {
+		t.Fatalf("missing or wrong tool_call: %+v", gotCall)
+	}
+	args, ok := gotCall.Args.(map[string]any)
+	if !ok || args["path"] != "main.go" {
+		t.Fatalf("tool_call args = %#v, want path=main.go", gotCall.Args)
+	}
+	if len(replayOutput) != 1 {
+		t.Fatalf("replay output len = %d, want 1", len(replayOutput))
+	}
+	var replayed map[string]any
+	if err := json.Unmarshal(replayOutput[0], &replayed); err != nil {
+		t.Fatalf("unmarshal replay item: %v", err)
+	}
+	if replayed["custom_meta"] != "keep-me" {
+		t.Errorf("unknown field custom_meta lost: %#v", replayed)
+	}
+	if replayed["arguments"] != `{"path":"main.go"}` {
+		t.Errorf("replayed arguments = %#v, want %q", replayed["arguments"], `{"path":"main.go"}`)
+	}
+}

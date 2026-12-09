@@ -229,9 +229,18 @@ func (st *responsesStream) finish(eventType string, result *responsesResult) boo
 				// Preserve any unknown fields from the full item while applying
 				// finalized arguments when output_item.done was not delivered.
 				var fields map[string]any
-				_ = json.Unmarshal(item, &fields)
+				if err := json.Unmarshal(item, &fields); err != nil {
+					return st.fail("invalid_response", "invalid function call item: "+err.Error())
+				}
+				if fields == nil {
+					return st.fail("invalid_response", "invalid function call item: expected JSON object")
+				}
 				fields["arguments"] = call.Arguments
-				item, _ = json.Marshal(fields)
+				encoded, err := json.Marshal(fields)
+				if err != nil {
+					return st.fail("invalid_response", "marshal function call item: "+err.Error())
+				}
+				item = encoded
 			}
 			output = append(output, item)
 		}
