@@ -1,12 +1,18 @@
 package paths
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
+)
+
+const (
+	maxGitIgnoreBytes        = 256 << 10
+	maxGitIgnoreCacheEntries = 512
 )
 
 type gitIgnoreRule struct {
@@ -43,15 +49,15 @@ type gitIgnoreStack struct {
 }
 
 // newGitIgnoreStack initializes the .gitignore stack for walkRoot inside a git
-// repository, loading .git/info/exclude and ancestor .gitignore files from the
-// repo root down to walkRoot (exclusive of walkRoot itself, which is pushed
-// when walking walkRoot).
+// repository, loading .git/info/exclude (and worktree commondir info/exclude)
+// and ancestor .gitignore files from the repo root down to walkRoot (exclusive
+// of walkRoot itself, which is pushed when walking walkRoot).
 func newGitIgnoreStack(walkRoot string) *gitIgnoreStack {
 	absWalk, err := filepath.Abs(walkRoot)
 	if err != nil {
 		return nil
 	}
-	repoRoot, gitDir := findGitWorktreeRoot(absWalk)
+	repoRoot, gitDir, commonDir := findGitWorktreeRoot(absWalk)
 	if repoRoot == "" {
 		return nil
 	}
@@ -70,7 +76,12 @@ func newGitIgnoreStack(walkRoot string) *gitIgnoreStack {
 		walkRel:  walkRel,
 	}
 
-	// Load .git/info/exclude if present.
+	// Load shared worktree commondir info/exclude and per-worktree gitDir info/exclude.
+	if commonDir != "" && commonDir != gitDir {
+		if rules := loadGitIgnoreFile(filepath.Join(commonDir, "info", "exclude")); len(rules) > 0 {
+			st.layers = append(st.layers, gitIgnoreFile{baseRel: "", rules: rules})
+		}
+	}
 	if gitDir != "" {
 		if rules := loadGitIgnoreFile(filepath.Join(gitDir, "info", "exclude")); len(rules) > 0 {
 			st.layers = append(st.layers, gitIgnoreFile{baseRel: "", rules: rules})
@@ -199,6 +210,9 @@ func loadGitIgnoreFile(path string) []gitIgnoreRule {
 		return nil
 	}
 	size := info.Size()
+	if size > maxGitIgnoreBytes {
+		return nil
+	}
 	mtime := info.ModTime().UnixNano()
 
 	gitIgnoreMu.Lock()
@@ -208,13 +222,23 @@ func loadGitIgnoreFile(path string) []gitIgnoreRule {
 	}
 	gitIgnoreMu.Unlock()
 
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxGitIgnoreBytes+1))
+	_ = f.Close()
+	if err != nil || len(raw) > maxGitIgnoreBytes {
 		return nil
 	}
 	rules := parseGitIgnore(string(raw))
 
 	gitIgnoreMu.Lock()
+	if len(gitIgnoreCache) >= maxGitIgnoreCacheEntries {
+		if _, exists := gitIgnoreCache[path]; !exists {
+			gitIgnoreCache = make(map[string]gitIgnoreCacheEntry, maxGitIgnoreCacheEntries/2)
+		}
+	}
 	gitIgnoreCache[path] = gitIgnoreCacheEntry{size: size, mtime: mtime, rules: rules}
 	gitIgnoreMu.Unlock()
 	return rules
@@ -232,7 +256,8 @@ func parseGitIgnore(content string) []gitIgnoreRule {
 		if strings.HasPrefix(line, "!") {
 			negated = true
 			line = line[1:]
-		} else if strings.HasPrefix(line, `\#`) || strings.HasPrefix(line, `\!`) {
+		}
+		if strings.HasPrefix(line, `\#`) || strings.HasPrefix(line, `\!`) {
 			line = line[1:]
 		}
 		if line == "" {
@@ -269,8 +294,12 @@ func parseGitIgnore(content string) []gitIgnoreRule {
 func trimUnescapedTrailingSpaces(s string) string {
 	end := len(s)
 	for end > 0 && (s[end-1] == ' ' || s[end-1] == '\t') {
-		if end >= 2 && s[end-2] == '\\' {
-			// Preserve escaped trailing space, drop the backslash.
+		bs := 0
+		for i := end - 2; i >= 0 && s[i] == '\\'; i-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			// Odd number of backslashes: the final backslash escapes this space.
 			return s[:end-2] + s[end-1:end]
 		}
 		end--
@@ -278,16 +307,17 @@ func trimUnescapedTrailingSpaces(s string) string {
 	return s[:end]
 }
 
-// findGitWorktreeRoot walks upward from absDir to locate the repo root and its
-// resolved .git directory (handling worktree .git pointer files).
-func findGitWorktreeRoot(absDir string) (repoRoot, gitDir string) {
+// findGitWorktreeRoot walks upward from absDir to locate the repo root, its
+// resolved .git directory (handling worktree .git pointer files), and any
+// shared commondir referenced by <gitDir>/commondir.
+func findGitWorktreeRoot(absDir string) (repoRoot, gitDir, commonDir string) {
 	dir := filepath.Clean(absDir)
 	for {
 		dotGit := filepath.Join(dir, ".git")
 		info, err := os.Stat(dotGit)
 		if err == nil {
 			if info.IsDir() {
-				return dir, dotGit
+				return dir, dotGit, ""
 			}
 			if data, rerr := os.ReadFile(dotGit); rerr == nil {
 				line := strings.TrimSpace(string(data))
@@ -296,14 +326,25 @@ func findGitWorktreeRoot(absDir string) (repoRoot, gitDir string) {
 					if !filepath.IsAbs(target) {
 						target = filepath.Join(dir, target)
 					}
-					return dir, filepath.Clean(target)
+					resolvedGitDir := filepath.Clean(target)
+					var resolvedCommon string
+					if cdRaw, cerr := os.ReadFile(filepath.Join(resolvedGitDir, "commondir")); cerr == nil {
+						cd := strings.TrimSpace(string(cdRaw))
+						if cd != "" {
+							if !filepath.IsAbs(cd) {
+								cd = filepath.Join(resolvedGitDir, cd)
+							}
+							resolvedCommon = filepath.Clean(cd)
+						}
+					}
+					return dir, resolvedGitDir, resolvedCommon
 				}
 			}
-			return dir, ""
+			return dir, "", ""
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", ""
+			return "", "", ""
 		}
 		dir = parent
 	}
