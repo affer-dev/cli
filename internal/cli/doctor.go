@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -24,8 +22,14 @@ import (
 func (c *CLI) cmdDoctor(args []string) int {
 	asJSON := false
 	for _, a := range args {
-		if a == "--json" {
+		switch a {
+		case "--json":
 			asJSON = true
+		case "--offline":
+			c.Offline = true
+		default:
+			fmt.Fprintf(c.err(), "affer doctor: unknown flag or argument %q\n", a)
+			return ExitUsage
 		}
 	}
 	type check struct {
@@ -62,7 +66,11 @@ func (c *CLI) cmdDoctor(args []string) int {
 		if len(names) == 0 {
 			emit("providers", "PASS", "no custom providers; presets used on demand")
 		}
-		auth, _ := config.LoadAuth(paths.AuthPath())
+		authPath := paths.AuthPath()
+		auth, _ := config.LoadAuth(authPath)
+		if auth == nil {
+			auth = config.AuthStore{}
+		}
 		for _, name := range names {
 			p := cfg.Providers[name]
 			if p.Disabled {
@@ -70,7 +78,7 @@ func (c *CLI) cmdDoctor(args []string) int {
 				continue
 			}
 			aiCfg := aiProviderConfig(name, p)
-			if aiCfg.NoAuth || aiCfg.APIKey != "" || config.ResolveKey(name, cfg, auth, paths.AuthPath()).Key != "" {
+			if aiCfg.NoAuth || aiCfg.APIKey != "" || config.ResolveKey(name, cfg, auth, authPath).Key != "" {
 				emit("provider."+name, "PASS", aiCfg.Type)
 				continue
 			}
@@ -88,6 +96,12 @@ func (c *CLI) cmdDoctor(args []string) int {
 			if mc.Disabled {
 				emit("mcp."+name, "PASS", "disabled")
 				continue
+			}
+			if (cfg.Offline || c.Offline) && (mc.Transport == "http" || mc.Transport == "sse") && mc.URL != "" {
+				if err := local.CheckEndpointAllowed(mc.URL, true); err != nil {
+					emit("mcp."+name, "PASS", "skipped remote probe in offline mode")
+					continue
+				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			conn, err := mcp.Connect(ctx, mc)
@@ -153,12 +167,20 @@ func (c *CLI) cmdDoctor(args []string) int {
 	}
 	// Bootstrap the data dir if missing so a fresh install passes doctor.
 	_ = os.MkdirAll(dataDir, 0o755)
-	probe := filepath.Join(dataDir, ".doctor-write-probe")
-	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+	if f, err := os.CreateTemp(dataDir, ".doctor-write-probe-*"); err != nil {
 		emit("data-dir", "FAIL", fmt.Sprintf("%s: %v", dataDir, err))
 	} else {
-		os.Remove(probe)
-		emit("data-dir", "PASS", dataDir)
+		probePath := f.Name()
+		_, werr := f.Write([]byte("ok"))
+		cerr := f.Close()
+		_ = os.Remove(probePath)
+		if werr != nil {
+			emit("data-dir", "FAIL", fmt.Sprintf("%s: %v", dataDir, werr))
+		} else if cerr != nil {
+			emit("data-dir", "FAIL", fmt.Sprintf("%s: %v", dataDir, cerr))
+		} else {
+			emit("data-dir", "PASS", dataDir)
+		}
 	}
 	if cfg != nil {
 		tStatus, tDetail := formatTelemetryDoctorDetail(cfg, dataDir, c.NoTelemetry)
@@ -206,7 +228,3 @@ func (c *CLI) cmdDoctor(args []string) int {
 	}
 	return ExitOK
 }
-
-var _ = http.StatusOK
-var _ = sort.Strings
-var _ = strings.TrimSpace

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/affer-dev/affer/internal/config"
@@ -734,5 +735,85 @@ func TestAuthHardening(t *testing.T) {
 		} else if got != firstOut {
 			t.Fatalf("auth status output not deterministic on run %d:\ngot:\n%s\nwant:\n%s", i, got, firstOut)
 		}
+	}
+}
+
+func TestDoctorReliabilityAndOffline(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", dataDir)
+	t.Setenv("HOME", tmp)
+	t.Setenv("NO_COLOR", "1")
+
+	// 1. Unknown flag returns ExitUsage.
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"doctor", "--bogus"})
+	if code := c.Run(); code != ExitUsage {
+		t.Fatalf("doctor --bogus code=%d want %d (err=%q)", code, ExitUsage, errOut.String())
+	}
+
+	// 2. --offline skips remote HTTP MCP probe without outbound connection.
+	cfgPath := filepath.Join(tmp, "offline-mcp.json")
+	cfgJSON := `{
+  "mcpServers": {
+    "remote-svc": {
+      "transport": "http",
+      "url": "https://203.0.113.10:8443/mcp"
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	c2 := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--config", cfgPath, "doctor", "--offline", "--json",
+	})
+	if code := c2.Run(); code != ExitOK {
+		t.Fatalf("doctor --offline --json code=%d err=%q out=%s", code, errOut.String(), out.String())
+	}
+	var checks []struct {
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Detail string `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &checks); err != nil {
+		t.Fatalf("invalid doctor JSON: %v\n%s", err, out.String())
+	}
+	foundMCP := false
+	for _, chk := range checks {
+		if chk.Name == "mcp.remote-svc" {
+			foundMCP = true
+			if chk.Status != "PASS" || !strings.Contains(strings.ToLower(chk.Detail), "offline") {
+				t.Fatalf("unexpected remote MCP check in offline mode: %+v", chk)
+			}
+		}
+	}
+	if !foundMCP {
+		t.Fatalf("missing mcp.remote-svc check in doctor output: %+v", checks)
+	}
+
+	// 3. Concurrent doctor runs on the same dataDir do not collide on probe files.
+	var wg sync.WaitGroup
+	errs := make(chan string, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var o, e strings.Builder
+			dc := New(IO{Stdout: &o, Stderr: &e, Stdin: strings.NewReader("")}, []string{
+				"--config", cfgPath, "--data-dir", dataDir, "doctor", "--offline", "--json",
+			})
+			if code := dc.Run(); code != ExitOK {
+				errs <- "exit=" + strings.TrimSpace(e.String()) + " out=" + o.String()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Errorf("concurrent doctor failed: %s", msg)
 	}
 }
