@@ -388,3 +388,160 @@ func TestPinAndForkRejectMalformedJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestUnboundServerAllowsCrossProjectSessions(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "sess-a", ProjectDir: "/proj-a", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(&schema.Session{ID: "sess-b", ProjectDir: "/proj-b", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unbound server (serve --no-project, ProjectDir == "").
+	ag := &fakeAgent{events: []schema.AgentEvent{{Type: "complete", Reason: schema.CompleteDone}}}
+	unbound, uTok := newTestServer(t, ag, st, "")
+
+	// GET /sessions?all=1 lists both projects.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sessions?all=1", nil)
+	req.Header.Set("Authorization", "Bearer "+uTok)
+	unbound.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unbound GET /sessions?all=1 = %d", rec.Code)
+	}
+	var list []*schema.Session
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("unbound GET /sessions?all=1 len = %d, want 2", len(list))
+	}
+
+	// GET /sessions/{id} and /messages succeed for both projects.
+	for _, path := range []string{"/sessions/sess-a", "/sessions/sess-b", "/sessions/sess-b/messages"} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+uTok)
+		unbound.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unbound GET %s = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// POST /run succeeds against any project's session in unbound mode.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(`{"session_id":"sess-b","prompt":"hello"}`))
+	req.Header.Set("Authorization", "Bearer "+uTok)
+	unbound.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unbound POST /run = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Project-scoped server still enforces 403 isolation for foreign sessions.
+	scoped, sTok := newTestServer(t, ag, st, "/proj-a")
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodGet, "/sessions/sess-b", ""},
+		{http.MethodPost, "/run", `{"session_id":"sess-b","prompt":"hello"}`},
+	} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+sTok)
+		scoped.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("scoped %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+}
+
+func TestTurnsAndItemsPaginationClamped(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BeginTurn("mine", "turn-1", "hi", "m", "p", "/proj"); err != nil {
+		t.Fatal(err)
+	}
+
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+
+	cases := []struct {
+		path       string
+		wantLimit  int
+		wantOffset int
+	}{
+		{"/sessions/mine/turns?limit=99999&offset=-10", 200, 0},
+		{"/sessions/mine/turns?limit=-5&offset=-1", 50, 0},
+		{"/sessions/mine/turns?limit=0&offset=3", 50, 3},
+		{"/sessions/mine/items?limit=99999&offset=-10", 200, 0},
+		{"/sessions/mine/items?limit=-5&offset=-1", 100, 0},
+		{"/sessions/mine/items?limit=0&offset=2", 100, 2},
+	}
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (body=%s)", tc.path, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Limit  int `json:"limit"`
+			Offset int `json:"offset"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatalf("GET %s decode: %v", tc.path, err)
+		}
+		if page.Limit != tc.wantLimit || page.Offset != tc.wantOffset {
+			t.Errorf("GET %s -> limit=%d offset=%d, want limit=%d offset=%d",
+				tc.path, page.Limit, page.Offset, tc.wantLimit, tc.wantOffset)
+		}
+	}
+}
+
+func TestPostBodyTooLargeErrorCode(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+	huge := strings.Repeat("x", 1<<20+1024)
+	for _, tc := range []struct{ path, body string }{
+		{"/run", `{"session_id":"mine","prompt":"` + huge + `"}`},
+		{"/sessions/mine/queue", `{"prompt":"` + huge + `"}`},
+		{"/sessions/mine/pin", `{"pinned":true,"pad":"` + huge + `"}`},
+		{"/sessions/mine/fork", `{"before_turn_id":"t","title":"` + huge + `"}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s status = %d, want 400", tc.path, rec.Code)
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("POST %s decode: %v", tc.path, err)
+		}
+		if resp["error"] != "body_too_large" {
+			t.Errorf("POST %s error = %q, want body_too_large", tc.path, resp["error"])
+		}
+	}
+}

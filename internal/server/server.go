@@ -220,6 +220,44 @@ func sameProjectDir(a, b string) bool {
 	return ca == cb
 }
 
+// allowsProject reports whether the server is permitted to access a session
+// belonging to sessionProjectDir. An unbound server (ProjectDir == "", e.g.
+// `serve --no-project`) may access sessions from any project; a project-scoped
+// server may only access sessions matching its configured ProjectDir.
+func (s *Server) allowsProject(sessionProjectDir string) bool {
+	return s.deps.ProjectDir == "" || sameProjectDir(sessionProjectDir, s.deps.ProjectDir)
+}
+
+func clampLimit(n, def int) int {
+	if n <= 0 {
+		return def
+	}
+	if n > 200 {
+		return 200
+	}
+	return n
+}
+
+func clampOffset(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, http.StatusBadRequest, "body_too_large")
+		} else {
+			writeErr(w, http.StatusBadRequest, "invalid_json")
+		}
+		return false
+	}
+	return true
+}
+
 // handleHealth is unauthenticated.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -305,7 +343,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if !sameProjectDir(sess.ProjectDir, s.deps.ProjectDir) {
+	if !s.allowsProject(sess.ProjectDir) {
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return
 	}
@@ -348,7 +386,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
 		}
-		page, err := s.deps.Store.ListTurns(id, parseIntParam("limit", 50), parseIntParam("offset", 0))
+		page, err := s.deps.Store.ListTurns(id, clampLimit(parseIntParam("limit", 50), 50), clampOffset(parseIntParam("offset", 0)))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -361,7 +399,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
 		}
-		page, err := s.deps.Store.ListItems(id, q.Get("turn_id"), parseIntParam("limit", 100), parseIntParam("offset", 0))
+		page, err := s.deps.Store.ListItems(id, q.Get("turn_id"), clampLimit(parseIntParam("limit", 100), 100), clampOffset(parseIntParam("offset", 0)))
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -384,8 +422,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 				Prompt string `json:"prompt"`
 				Mode   string `json:"mode"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				writeErr(w, http.StatusBadRequest, "invalid_json")
+			if !decodeJSONBody(w, r, &body) {
 				return
 			}
 			qi, err := s.deps.Store.EnqueueItem(id, body.Prompt, body.Mode)
@@ -434,13 +471,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Pinned bool `json:"pinned"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
-				writeErr(w, http.StatusBadRequest, "body_too_large")
-			} else {
-				writeErr(w, http.StatusBadRequest, "invalid_json")
-			}
+		if !decodeJSONBody(w, r, &body) {
 			return
 		}
 		updated, err := s.deps.Store.PinSession(id, body.Pinned)
@@ -460,13 +491,7 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			BeforeTurnID string `json:"before_turn_id"`
 			Title        string `json:"title"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
-				writeErr(w, http.StatusBadRequest, "body_too_large")
-			} else {
-				writeErr(w, http.StatusBadRequest, "invalid_json")
-			}
+		if !decodeJSONBody(w, r, &body) {
 			return
 		}
 		forked, err := s.deps.Store.ForkSessionAt(id, store.NewUUIDv7(), body.BeforeTurnID, body.Title)
@@ -491,13 +516,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		SessionID string `json:"session_id"`
 		Prompt    string `json:"prompt"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			writeErr(w, http.StatusBadRequest, "body_too_large")
-		} else {
-			writeErr(w, http.StatusBadRequest, "invalid_json")
-		}
+	if !decodeJSONBody(w, r, &body) {
 		return
 	}
 	if body.SessionID == "" || body.Prompt == "" {
@@ -513,7 +532,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		sess, err := s.deps.Store.GetSession(body.SessionID)
 		switch {
 		case err == nil && sess != nil:
-			if !sameProjectDir(sess.ProjectDir, s.deps.ProjectDir) {
+			if !s.allowsProject(sess.ProjectDir) {
 				writeErr(w, http.StatusForbidden, "forbidden")
 				return
 			}
@@ -591,13 +610,19 @@ func (s *Server) Serve(port int) error {
 		return fmt.Errorf("server: token: %w", err)
 	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	srv := &http.Server{Addr: addr, Handler: s.handler, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- srv.ListenAndServe()
 	}()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, os.Interrupt, syscall.SIGINT)
+	defer signal.Stop(sig)
 	select {
 	case err := <-errCh:
 		return err
