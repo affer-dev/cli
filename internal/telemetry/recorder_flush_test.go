@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -195,5 +198,86 @@ func TestFlushAndCloseSerializeConcurrentDelivery(t *testing.T) {
 	defer mu.Unlock()
 	if len(received) != 2 || received[0] != "first" || received[1] != "second" {
 		t.Fatalf("received commands = %v, want [first second]", received)
+	}
+}
+
+func TestMarkNoticeShownCreatesMissingParentDir(t *testing.T) {
+	freshDataDir := filepath.Join(t.TempDir(), "nested", "new-data-dir")
+	rec := NewRecorder(&config.TelemetryConfig{
+		Enabled: true,
+		Mode:    ModeLocal,
+	}, freshDataDir, "test")
+
+	if !rec.NoticePending() {
+		t.Fatal("expected NoticePending() == true on fresh nonexistent dataDir")
+	}
+	rec.MarkNoticeShown()
+	if rec.NoticePending() {
+		t.Fatal("expected NoticePending() == false after MarkNoticeShown()")
+	}
+}
+
+func TestFlushFailureDoesNotRestoreQueueAfterConcurrentDisable(t *testing.T) {
+	inHandler := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(inHandler)
+		<-release
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	rec := NewRecorder(&config.TelemetryConfig{
+		Enabled:  true,
+		Mode:     ModeRemote,
+		Endpoint: srv.URL,
+	}, t.TempDir(), "test")
+
+	for i := 0; i < 5; i++ {
+		rec.RecordCLICommand("run", 0, time.Millisecond, false)
+	}
+	if got := rec.QueuedCount(); got != 5 {
+		t.Fatalf("QueuedCount()=%d, want 5", got)
+	}
+
+	flushErr := make(chan error, 1)
+	go func() {
+		flushErr <- rec.Flush(context.Background())
+	}()
+
+	<-inHandler
+	// Disable telemetry while Flush is in-flight.
+	rec.SetPolicy(&config.TelemetryConfig{Enabled: false, Mode: ModeOff})
+	close(release)
+
+	if err := <-flushErr; err == nil {
+		t.Fatal("expected Flush to return HTTP 503 error")
+	}
+	if got := rec.QueuedCount(); got != 0 {
+		t.Fatalf("expected QueuedCount()==0 after concurrent disable, got %d", got)
+	}
+}
+
+func TestWriteInstallIDAtomicOverwritesAndBoundedReadRejectsOversized(t *testing.T) {
+	dir := t.TempDir()
+	idPath := filepath.Join(dir, "telemetry", "install-id")
+
+	if err := writeInstallIDAtomic(idPath, "first-id"); err != nil {
+		t.Fatalf("first writeInstallIDAtomic: %v", err)
+	}
+	if err := writeInstallIDAtomic(idPath, "second-id"); err != nil {
+		t.Fatalf("second writeInstallIDAtomic overwrite: %v", err)
+	}
+	got, err := readBoundedInstallID(idPath)
+	if err != nil || got != "second-id" {
+		t.Fatalf("readBoundedInstallID() = (%q, %v), want (%q, nil)", got, err, "second-id")
+	}
+
+	// Oversized (>1 KiB) file must be rejected by readBoundedInstallID.
+	if err := os.WriteFile(idPath, []byte(strings.Repeat("x", maxInstallIDBytes+16)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedInstallID(idPath); err == nil {
+		t.Fatal("expected error reading oversized install-id file")
 	}
 }

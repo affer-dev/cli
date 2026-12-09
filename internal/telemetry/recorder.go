@@ -25,9 +25,10 @@ import (
 )
 
 const (
-	maxLocalLogBytes = 10 * 1024 * 1024
-	maxRemoteQueue   = 256
-	defaultFlushWait = 1500 * time.Millisecond
+	maxLocalLogBytes  = 10 * 1024 * 1024
+	maxRemoteQueue    = 256
+	maxInstallIDBytes = 1024
+	defaultFlushWait  = 1500 * time.Millisecond
 )
 
 var (
@@ -202,6 +203,29 @@ func (r *Recorder) InstallID() string {
 	return r.ensureInstallIDLocked()
 }
 
+func readBoundedInstallID(idPath string) (string, error) {
+	f, err := os.Open(idPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxInstallIDBytes {
+		return "", errors.New("install-id invalid or exceeds size limit")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxInstallIDBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(b)) > maxInstallIDBytes {
+		return "", errors.New("install-id exceeds size limit")
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
 func (r *Recorder) ensureInstallIDLocked() string {
 	if r.installID != "" {
 		return r.installID
@@ -210,20 +234,16 @@ func (r *Recorder) ensureInstallIDLocked() string {
 	if idPath == "" {
 		idPath = paths.TelemetryInstallIDPath(r.dataDir)
 	}
-	if b, err := os.ReadFile(idPath); err == nil {
-		if parsed := strings.TrimSpace(string(b)); parsed != "" {
-			r.installID = parsed
-			return r.installID
-		}
+	if parsed, err := readBoundedInstallID(idPath); err == nil && parsed != "" {
+		r.installID = parsed
+		return r.installID
 	}
 	id := uuid.NewString()
 	if err := writeInstallIDAtomic(idPath, id); err != nil {
 		// Another process may have created idPath concurrently; re-read if available.
-		if b, rerr := os.ReadFile(idPath); rerr == nil {
-			if parsed := strings.TrimSpace(string(b)); parsed != "" {
-				r.installID = parsed
-				return r.installID
-			}
+		if parsed, rerr := readBoundedInstallID(idPath); rerr == nil && parsed != "" {
+			r.installID = parsed
+			return r.installID
 		}
 	}
 	r.installID = id
@@ -259,7 +279,19 @@ func writeInstallIDAtomic(idPath, id string) error {
 		return err
 	}
 	if err := os.Rename(tmpPath, idPath); err != nil {
-		return err
+		if runtime.GOOS != "windows" {
+			return err
+		}
+		backup := idPath + ".bak." + uuid.NewString()
+		if berr := os.Rename(idPath, backup); berr == nil {
+			if rerr := os.Rename(tmpPath, idPath); rerr != nil {
+				_ = os.Rename(backup, idPath)
+				return rerr
+			}
+			_ = os.Remove(backup)
+		} else if rerr := os.Rename(tmpPath, idPath); rerr != nil {
+			return rerr
+		}
 	}
 	cleanup = false
 	return nil
@@ -446,6 +478,7 @@ func (r *Recorder) Flush(ctx context.Context) error {
 		return nil
 	}
 	batch := append([]Event(nil), r.queue...)
+	clear(r.queue)
 	r.queue = r.queue[:0]
 	endpoint := pol.Endpoint
 	cliVer := r.cliVersion
@@ -456,14 +489,17 @@ func (r *Recorder) Flush(ctx context.Context) error {
 	for i := 0; i < len(batch); i += maxRemoteBatch {
 		end := min(len(batch), i+maxRemoteBatch)
 		if err := sendBatch(ctx, client, endpoint, cliVer, batch[i:end]); err != nil {
-			// Restore only the unsent tail up to queue cap on transient delivery failure.
+			// Restore only the unsent tail up to queue cap on transient delivery failure,
+			// unless telemetry was disabled or switched out of remote mode concurrently.
 			remaining := batch[i:]
 			r.mu.Lock()
-			merged := append(remaining, r.queue...)
-			if len(merged) > maxRemoteQueue {
-				merged = merged[len(merged)-maxRemoteQueue:]
+			if cur := r.currentPolicy(); cur.Enabled && cur.Mode == ModeRemote {
+				merged := append(remaining, r.queue...)
+				if len(merged) > maxRemoteQueue {
+					merged = append([]Event(nil), merged[len(merged)-maxRemoteQueue:]...)
+				}
+				r.queue = merged
 			}
-			r.queue = merged
 			r.mu.Unlock()
 			return err
 		}
@@ -504,7 +540,9 @@ func (r *Recorder) MarkNoticeShown() {
 	if r == nil {
 		return
 	}
-	_ = os.WriteFile(r.noticePath(), []byte("shown\n"), 0o600)
+	p := r.noticePath()
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	_ = os.WriteFile(p, []byte("shown\n"), 0o600)
 }
 
 func sendBatch(ctx context.Context, client *http.Client, endpoint, cliVer string, events []Event) error {
