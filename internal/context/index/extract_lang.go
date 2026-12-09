@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Lightweight deterministic extractors for TypeScript/JavaScript, Python, and
@@ -106,7 +107,7 @@ func extractPython(relPath string, src []byte) FileEntry {
 func extractRust(relPath string, src []byte) FileEntry {
 	entry := FileEntry{Path: relPath, Language: "rs"}
 	text := strings.ReplaceAll(string(src), "\r\n", "\n")
-	cleaned := stripCCommentsAndStrings(text)
+	cleaned := stripRustCommentsAndStrings(text)
 
 	impSet := map[string]bool{}
 	defined := map[string]bool{}
@@ -154,6 +155,178 @@ func mapTSKind(raw string) string {
 	default:
 		return "const"
 	}
+}
+
+// stripRustCommentsAndStrings strips Rust line comments, nested block comments,
+// raw strings (r"...", r#"..."#, br#"..."#, cr#"..."#), quoted strings, and
+// character literals while leaving lifetime annotations ('a, 'static, '_) and
+// loop labels intact so symbol extraction is not truncated.
+func stripRustCommentsAndStrings(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inLine := false
+	blockDepth := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inLine {
+			if c == '\n' {
+				inLine = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if blockDepth > 0 {
+			if c == '/' && i+1 < len(s) && s[i+1] == '*' {
+				blockDepth++
+				i++
+				continue
+			}
+			if c == '*' && i+1 < len(s) && s[i+1] == '/' {
+				blockDepth--
+				i++
+				continue
+			}
+			if c == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				inLine = true
+				i++
+				continue
+			}
+			if s[i+1] == '*' {
+				blockDepth = 1
+				i++
+				continue
+			}
+		}
+		// Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+		if end, ok := matchRustRawString(s, i); ok {
+			for j := i; j < end; j++ {
+				if s[j] == '\n' {
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteByte(' ')
+			i = end - 1
+			continue
+		}
+		// Double-quoted strings (including b"..." and c"...")
+		if c == '"' {
+			b.WriteByte(' ')
+			i++
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					if s[i+1] == '\n' {
+						b.WriteByte('\n')
+					}
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					break
+				}
+				if s[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			continue
+		}
+		// Character literals vs lifetimes ('a, 'static, '_)
+		if c == '\'' {
+			if end, ok := matchRustCharLiteral(s, i); ok {
+				b.WriteByte(' ')
+				i = end - 1
+				continue
+			}
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func isRustIdentContinue(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// matchRustRawString matches r"...", r#"..."#, br#"..."#, cr#"..."# starting at i.
+func matchRustRawString(s string, i int) (int, bool) {
+	if i > 0 && isRustIdentContinue(s[i-1]) {
+		return 0, false
+	}
+	j := i
+	if s[j] == 'b' || s[j] == 'c' {
+		if j+1 >= len(s) || s[j+1] != 'r' {
+			return 0, false
+		}
+		j++
+	} else if s[j] != 'r' {
+		return 0, false
+	}
+	j++ // past 'r'
+	hashes := 0
+	for j < len(s) && s[j] == '#' {
+		hashes++
+		j++
+	}
+	if j >= len(s) || s[j] != '"' {
+		return 0, false
+	}
+	j++ // past opening '"'
+	for j < len(s) {
+		if s[j] == '"' {
+			k := j + 1
+			matched := 0
+			for matched < hashes && k < len(s) && s[k] == '#' {
+				matched++
+				k++
+			}
+			if matched == hashes {
+				return k, true
+			}
+		}
+		j++
+	}
+	return len(s), true
+}
+
+// matchRustCharLiteral matches a Rust character literal ('x', '\”, '\n',
+// '\x7f', '\u{1F600}') starting at i, returning false for lifetimes ('a, 'static, '_).
+func matchRustCharLiteral(s string, i int) (int, bool) {
+	if i+2 >= len(s) || s[i] != '\'' {
+		return 0, false
+	}
+	next := s[i+1]
+	if next == '\n' || next == '\r' || next == '\'' {
+		return 0, false
+	}
+	if next == '\\' {
+		// Escaped char literal: scan up to closing ''' on the same line (bounded).
+		limit := i + 16
+		if limit > len(s) {
+			limit = len(s)
+		}
+		for j := i + 3; j < limit; j++ {
+			if s[j] == '\n' || s[j] == '\r' {
+				return 0, false
+			}
+			if s[j] == '\'' {
+				return j + 1, true
+			}
+		}
+		return 0, false
+	}
+	_, size := utf8.DecodeRuneInString(s[i+1:])
+	if i+1+size < len(s) && s[i+1+size] == '\'' {
+		return i + 1 + size + 1, true
+	}
+	return 0, false
 }
 
 func stripCCommentsAndStrings(s string) string {

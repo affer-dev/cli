@@ -13,16 +13,109 @@ import (
 	"time"
 )
 
-func readGitHead(ctx context.Context, root string) string {
-	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(gctx, "git", "rev-parse", "HEAD")
-	cmd.Dir = root
-	out, err := cmd.Output()
+// findGitDir locates the .git directory for root by walking upward,
+// resolving .git worktree/submodule pointer files without spawning git.
+func findGitDir(root string) string {
+	dir := filepath.Clean(root)
+	for {
+		dotGit := filepath.Join(dir, ".git")
+		info, err := os.Stat(dotGit)
+		if err == nil {
+			if info.IsDir() {
+				return dotGit
+			}
+			data, rerr := os.ReadFile(dotGit)
+			if rerr == nil {
+				line := strings.TrimSpace(string(data))
+				if strings.HasPrefix(line, "gitdir:") {
+					target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(dir, target)
+					}
+					return filepath.Clean(target)
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func resolveGitCommonDir(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	rel := strings.TrimSpace(string(data))
+	if rel == "" {
+		return gitDir
+	}
+	if filepath.IsAbs(rel) {
+		return filepath.Clean(rel)
+	}
+	return filepath.Clean(filepath.Join(gitDir, rel))
+}
+
+func readPackedRef(gitDir, ref string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "packed-refs"))
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == ref {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// readGitHead resolves HEAD directly from .git/HEAD (and its symbolic ref or
+// packed-refs) without spawning a git subprocess.
+func readGitHead(_ context.Context, root string) string {
+	gitDir := findGitDir(root)
+	if gitDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(string(data))
+	if head == "" {
+		return ""
+	}
+	if !strings.HasPrefix(head, "ref:") {
+		return head
+	}
+	ref := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	if ref == "" {
+		return ""
+	}
+	refRel := filepath.FromSlash(ref)
+	if b, err := os.ReadFile(filepath.Join(gitDir, refRel)); err == nil {
+		return strings.TrimSpace(string(b))
+	}
+	commonDir := resolveGitCommonDir(gitDir)
+	if commonDir != gitDir {
+		if b, err := os.ReadFile(filepath.Join(commonDir, refRel)); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	if sha := readPackedRef(gitDir, ref); sha != "" {
+		return sha
+	}
+	if commonDir != gitDir {
+		return readPackedRef(commonDir, ref)
+	}
+	return ""
 }
 
 func readGitChurn(ctx context.Context, root string) map[string]int {

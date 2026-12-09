@@ -81,3 +81,38 @@ func TestRepoMapEnforcesCanReadPath(t *testing.T) {
 		t.Fatalf("repomap leaked denied path:\n%s", res.Output)
 	}
 }
+
+func TestRepoMapDefaultDataDirFallbackPopulatesCache(t *testing.T) {
+	xdgData := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgData)
+
+	if got := defaultDataDirFallback(); got == "" {
+		t.Fatal("defaultDataDirFallback() returned empty string")
+	}
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\nfunc MainEntry() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := &Context{
+		Root:      root,
+		MapBudget: 1000,
+	}
+	res := NewRegistry().Run(ctx, "repomap", `{}`)
+	if res.IsErr {
+		t.Fatalf("repomap failed: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "MainEntry") {
+		t.Fatalf("expected MainEntry in output:\n%s", res.Output)
+	}
+
+	cacheDir := filepath.Join(defaultDataDirFallback(), "index")
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		t.Fatalf("expected repomap cache dir at %s: %v", cacheDir, err)
+	}
+	if len(entries) == 0 {
+		t.Fatalf("expected at least one cache file in %s", cacheDir)
+	}
+}

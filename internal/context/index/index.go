@@ -7,8 +7,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/affer-dev/affer/internal/paths"
@@ -117,6 +120,11 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 		budget = DefaultBudgetTokens
 	}
 
+	scope := strings.Trim(filepath.ToSlash(strings.TrimSpace(opts.ScopePath)), "/")
+	if scope == "." {
+		scope = ""
+	}
+
 	gitHead := readGitHead(ctx, absRoot)
 	cached, _ := loadCache(opts.DataDir, absRoot)
 
@@ -130,102 +138,206 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 	if walker == nil {
 		walker = paths.DefaultWalker()
 	}
+
+	// Scope early during directory traversal so scoped repomap calls do not
+	// walk or parse files outside the requested subtree.
 	var sourceFiles []diskFile
-	err = walker.Walk(ctx, paths.WalkRequest{
-		Root:          absRoot,
-		Policy:        opts.Policy,
-		ExtraSkipDirs: indexExtraSkipDirs,
-	}, func(e paths.WalkEntry) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	walkRoot := absRoot
+	relPrefix := ""
+	singleFileScope := false
+	if scope != "" {
+		scopedAbs := filepath.Join(absRoot, filepath.FromSlash(scope))
+		if info, serr := os.Stat(scopedAbs); serr != nil {
+			// Non-existent scope yields an empty map without erroring.
+			singleFileScope = true
+		} else if !info.IsDir() {
+			singleFileScope = true
+			if lang := languageForPath(scope); lang != "" &&
+				!strings.HasSuffix(scope, ".min.js") && !strings.HasSuffix(scope, ".d.ts") &&
+				info.Mode().IsRegular() && info.Size() <= 512*1024 &&
+				(opts.Policy == nil || opts.Policy.AllowPath(scopedAbs)) {
+				sourceFiles = append(sourceFiles, diskFile{
+					rel:   scope,
+					lang:  lang,
+					size:  info.Size(),
+					mtime: info.ModTime().UnixNano(),
+				})
+			}
+		} else {
+			walkRoot = scopedAbs
+			relPrefix = scope + "/"
 		}
-		if e.DirEntry.IsDir() {
+	}
+
+	if !singleFileScope {
+		err = walker.Walk(ctx, paths.WalkRequest{
+			Root:          walkRoot,
+			Policy:        opts.Policy,
+			ExtraSkipDirs: indexExtraSkipDirs,
+		}, func(e paths.WalkEntry) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if e.DirEntry.IsDir() {
+				return nil
+			}
+			lang := languageForPath(e.Rel)
+			if lang == "" {
+				return nil
+			}
+			slashRel := relPrefix + filepath.ToSlash(e.Rel)
+			if strings.HasSuffix(slashRel, ".min.js") || strings.HasSuffix(slashRel, ".d.ts") {
+				return nil
+			}
+			info, ierr := e.DirEntry.Info()
+			if ierr != nil || !info.Mode().IsRegular() || info.Size() > 512*1024 {
+				return nil
+			}
+			sourceFiles = append(sourceFiles, diskFile{
+				rel:   slashRel,
+				lang:  lang,
+				size:  info.Size(),
+				mtime: info.ModTime().UnixNano(),
+			})
 			return nil
-		}
-		lang := languageForPath(e.Rel)
-		if lang == "" {
-			return nil
-		}
-		slashRel := filepath.ToSlash(e.Rel)
-		if strings.HasSuffix(slashRel, ".min.js") || strings.HasSuffix(slashRel, ".d.ts") {
-			return nil
-		}
-		info, ierr := e.DirEntry.Info()
-		if ierr != nil || !info.Mode().IsRegular() || info.Size() > 512*1024 {
-			return nil
-		}
-		sourceFiles = append(sourceFiles, diskFile{
-			rel:   slashRel,
-			lang:  lang,
-			size:  info.Size(),
-			mtime: info.ModTime().UnixNano(),
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	sort.Slice(sourceFiles, func(i, j int) bool { return sourceFiles[i].rel < sourceFiles[j].rel })
 
-	entries := make([]FileEntry, 0, len(sourceFiles))
-	nextCacheFiles := make(map[string]FileEntry, len(sourceFiles))
-	hits, misses := 0, 0
-	for _, df := range sourceFiles {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+	slots := make([]FileEntry, len(sourceFiles))
+	valid := make([]bool, len(sourceFiles))
+	var missIndices []int
+	hits := 0
+	for i, df := range sourceFiles {
 		if cached != nil {
 			if ce, ok := cached.Files[df.rel]; ok && ce.SizeBytes == df.size && ce.ModTimeUnixNano == df.mtime {
-				entries = append(entries, ce)
-				nextCacheFiles[df.rel] = ce
+				slots[i] = ce
+				valid[i] = true
 				hits++
 				continue
 			}
 		}
-		absFile := filepath.Join(absRoot, filepath.FromSlash(df.rel))
-		data, rerr := os.ReadFile(absFile)
-		if rerr != nil {
+		missIndices = append(missIndices, i)
+	}
+
+	// Parse cache misses concurrently with a bounded worker pool while
+	// preserving deterministic file ordering via disjoint slot writes.
+	misses := 0
+	if len(missIndices) > 0 {
+		parseOne := func(slotIdx int) {
+			if ctx.Err() != nil {
+				return
+			}
+			df := sourceFiles[slotIdx]
+			absFile := filepath.Join(absRoot, filepath.FromSlash(df.rel))
+			data, rerr := os.ReadFile(absFile)
+			if rerr != nil {
+				return
+			}
+			entry := extractEntry(df.rel, df.lang, data)
+			entry.SizeBytes = df.size
+			entry.ModTimeUnixNano = df.mtime
+			slots[slotIdx] = entry
+			valid[slotIdx] = true
+		}
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 2 {
+			workers = 2
+		}
+		if workers > 8 {
+			workers = 8
+		}
+		if len(missIndices) <= 2 {
+			for _, idx := range missIndices {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				parseOne(idx)
+			}
+		} else {
+			if workers > len(missIndices) {
+				workers = len(missIndices)
+			}
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						k := int(nextIdx.Add(1) - 1)
+						if k >= len(missIndices) || ctx.Err() != nil {
+							return
+						}
+						parseOne(missIndices[k])
+					}
+				}()
+			}
+			wg.Wait()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		for _, idx := range missIndices {
+			if valid[idx] {
+				misses++
+			}
+		}
+	}
+
+	entries := make([]FileEntry, 0, hits+misses)
+	nextCacheFiles := make(map[string]FileEntry, hits+misses)
+	for i, ok := range valid {
+		if !ok {
 			continue
 		}
-		entry := extractEntry(df.rel, df.lang, data)
-		entry.SizeBytes = df.size
-		entry.ModTimeUnixNano = df.mtime
-		entries = append(entries, entry)
-		nextCacheFiles[df.rel] = entry
-		misses++
+		entries = append(entries, slots[i])
+		nextCacheFiles[slots[i].Path] = slots[i]
 	}
 
 	var churn map[string]int
-	if cached != nil && cached.GitHead != "" && cached.GitHead == gitHead && cached.GitChurn != nil && misses == 0 {
+	if cached != nil && cached.GitHead != "" && cached.GitHead == gitHead && cached.GitChurn != nil {
 		churn = cached.GitChurn
-	} else {
+	} else if gitHead != "" {
 		churn = readGitChurn(ctx, absRoot)
+	} else {
+		churn = map[string]int{}
 	}
 
-	cacheUnchanged := cached != nil && misses == 0 && cached.GitHead == gitHead && len(cached.Files) == len(nextCacheFiles)
+	// Preserve existing full-repo cache entries on scoped builds and skip disk
+	// writes completely when nothing changed.
+	var cacheToSave map[string]FileEntry
+	cacheUnchanged := cached != nil && misses == 0 && cached.GitHead == gitHead
+	if scope != "" {
+		if !cacheUnchanged && opts.DataDir != "" {
+			cacheToSave = make(map[string]FileEntry, len(nextCacheFiles))
+			if cached != nil {
+				for k, v := range cached.Files {
+					cacheToSave[k] = v
+				}
+			}
+			for k, v := range nextCacheFiles {
+				cacheToSave[k] = v
+			}
+		}
+	} else {
+		cacheUnchanged = cacheUnchanged && len(cached.Files) == len(nextCacheFiles)
+		cacheToSave = nextCacheFiles
+	}
 	if opts.DataDir != "" && !cacheUnchanged {
 		_ = saveCache(opts.DataDir, absRoot, cachePayload{
 			Version:   cacheFormatVersion,
 			GitHead:   gitHead,
 			UpdatedAt: time.Now().UnixMilli(),
 			GitChurn:  churn,
-			Files:     nextCacheFiles,
+			Files:     cacheToSave,
 		})
 	}
 
-	ranked := rankFiles(absRoot, entries, churn, opts)
-
-	scope := strings.Trim(filepath.ToSlash(strings.TrimSpace(opts.ScopePath)), "/")
-	if scope == "." {
-		scope = ""
-	}
-	filtered := make([]RankedFile, 0, len(ranked))
-	for _, rf := range ranked {
-		if scope != "" && rf.Entry.Path != scope && !strings.HasPrefix(rf.Entry.Path, scope+"/") {
-			continue
-		}
-		filtered = append(filtered, rf)
-	}
+	filtered := rankFiles(absRoot, entries, churn, opts)
 
 	rendered, included, usedTok := formatMap(filtered, budget, opts.Query)
 	return &RepoMap{

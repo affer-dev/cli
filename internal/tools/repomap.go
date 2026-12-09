@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/affer-dev/affer/internal/context/index"
+	"github.com/affer-dev/affer/internal/paths"
 )
 
 func registerRepoMap(r *Registry) {
@@ -82,5 +83,5 @@ func registerRepoMap(r *Registry) {
 }
 
 func defaultDataDirFallback() string {
-	return ""
+	return paths.DataDir()
 }
