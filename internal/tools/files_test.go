@@ -151,3 +151,69 @@ func TestSimilarFilesCappedAndDeterministic(t *testing.T) {
 		t.Fatalf("similarFiles:\n got: %q\nwant: %q", got, want)
 	}
 }
+
+func TestDecodeTextUTF32AndBinaryFastReject(t *testing.T) {
+	// UTF-32LE BOM must not be misclassified as UTF-16LE.
+	utf32LE := []byte{0xff, 0xfe, 0x00, 0x00, 'A', 0x00, 0x00, 0x00}
+	if _, err := DecodeText(utf32LE); err == nil || !strings.Contains(strings.ToLower(err.Error()), "utf-32") {
+		t.Fatalf("DecodeText(utf32LE) err = %v, want unsupported utf-32 error", err)
+	}
+
+	// UTF-32BE BOM must return unsupported utf-32 error.
+	utf32BE := []byte{0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 'A'}
+	if _, err := DecodeText(utf32BE); err == nil || !strings.Contains(strings.ToLower(err.Error()), "utf-32") {
+		t.Fatalf("DecodeText(utf32BE) err = %v, want unsupported utf-32 error", err)
+	}
+
+	// Binary payload (PNG header + invalid UTF-8 + NUL) must be rejected cleanly.
+	pngBin := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0xff, 0xfe}
+	if _, err := DecodeText(pngBin); err == nil || !strings.Contains(strings.ToLower(err.Error()), "binary") {
+		t.Fatalf("DecodeText(pngBin) err = %v, want binary rejection error", err)
+	}
+
+	// Valid GBK ("你好") still decodes accurately.
+	gbkBytes := []byte{0xc4, 0xe3, 0xba, 0xc3}
+	gotGBK, err := DecodeText(gbkBytes)
+	if err != nil {
+		t.Fatalf("DecodeText(GBK): %v", err)
+	}
+	if gotGBK != "你好" {
+		t.Fatalf("DecodeText(GBK) = %q, want %q", gotGBK, "你好")
+	}
+
+	// Valid Windows-1252 ("café") still decodes accurately.
+	win1252 := []byte{'c', 'a', 'f', 0xe9}
+	gotW, err := DecodeText(win1252)
+	if err != nil {
+		t.Fatalf("DecodeText(Windows-1252): %v", err)
+	}
+	if gotW != "café" {
+		t.Fatalf("DecodeText(Windows-1252) = %q, want %q", gotW, "café")
+	}
+}
+
+func TestUnifiedDiffTruncationNoPhantomEmptyLine(t *testing.T) {
+	// Measure header overhead for path "f.txt" and construct lines so the first
+	// emitted line lands right at maxReadPageBytes-128, forcing truncation on line 2.
+	header := "--- a/f.txt\n+++ b/f.txt\n@@ -0,0 +1,2 @@\n"
+	target := maxReadPageBytes - 128
+	// Line 1 contributes "+" + line1 + "\n" = len(line1) + 2 bytes.
+	line1Len := target - len(header) - 2
+	if line1Len <= 0 {
+		t.Fatalf("unexpected non-positive line1Len=%d", line1Len)
+	}
+	newContent := strings.Repeat("a", line1Len) + "\nsecond-line-payload\n"
+	diff := UnifiedDiff("", newContent, "f.txt")
+
+	const marker = "\n[... diff truncated"
+	idx := strings.Index(diff, marker)
+	if idx < 0 {
+		t.Fatalf("expected diff truncation marker, got len=%d", len(diff))
+	}
+	before := diff[:idx]
+	lines := strings.Split(strings.TrimSuffix(before, "\n"), "\n")
+	lastLine := lines[len(lines)-1]
+	if lastLine == "+" || lastLine == "-" || lastLine == " " {
+		t.Fatalf("phantom bare diff line %q emitted right before truncation marker", lastLine)
+	}
+}

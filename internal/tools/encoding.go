@@ -26,6 +26,10 @@ func decodeFileText(raw []byte, hint string) (string, textFormat, error) {
 	hint = strings.ToLower(strings.ReplaceAll(hint, "_", "-"))
 	if hint == "" || hint == "auto" {
 		switch {
+		case bytes.HasPrefix(raw, []byte{0xff, 0xfe, 0x00, 0x00}):
+			return "", textFormat{name: "utf-32le"}, fmt.Errorf("unsupported text encoding %q", "utf-32le")
+		case bytes.HasPrefix(raw, []byte{0x00, 0x00, 0xfe, 0xff}):
+			return "", textFormat{name: "utf-32be"}, fmt.Errorf("unsupported text encoding %q", "utf-32be")
 		case bytes.HasPrefix(raw, []byte{0xff, 0xfe}):
 			hint = "utf-16le"
 		case bytes.HasPrefix(raw, []byte{0xfe, 0xff}):
@@ -39,6 +43,9 @@ func decodeFileText(raw []byte, hint string) (string, textFormat, error) {
 				hint = "utf-16le"
 			}
 		default:
+			if bytes.IndexByte(raw, 0) >= 0 {
+				return "", format, fmt.Errorf("file contains binary NUL bytes; refusing to render")
+			}
 			hint = "windows-1252"
 			candidate, _ := simplifiedchinese.GBK.NewDecoder().Bytes(raw)
 			if !bytes.Contains(candidate, []byte("\uFFFD")) {

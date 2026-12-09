@@ -103,7 +103,11 @@ func unifiedDiff(oldS, newS, path string) string {
 		for x := h.start; x < h.end; x++ {
 			if emitted >= diffCtxLines || b.Len()+len(script[x].line)+2 > maxReadPageBytes-128 {
 				if emitted < diffCtxLines {
-					fmt.Fprintf(&b, "%c%s\n", script[x].kind, utf8Prefix(script[x].line, max(0, maxReadPageBytes-b.Len()-128)))
+					if rem := maxReadPageBytes - b.Len() - 128; rem > 0 {
+						if prefix := utf8Prefix(script[x].line, rem); prefix != "" {
+							fmt.Fprintf(&b, "%c%s\n", script[x].kind, prefix)
+						}
+					}
 				}
 				return b.String() + shortened
 			}
