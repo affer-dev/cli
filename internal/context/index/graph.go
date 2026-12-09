@@ -133,7 +133,7 @@ func readGitChurn(ctx context.Context, root string) map[string]int {
 		if len(fields) != 3 {
 			continue
 		}
-		rel := filepath.ToSlash(strings.TrimSpace(fields[2]))
+		rel := normalizeGitNumstatPath(fields[2])
 		if rel == "" {
 			continue
 		}
@@ -147,6 +147,28 @@ func readGitChurn(ctx context.Context, root string) map[string]int {
 		churn[rel] += weight
 	}
 	return churn
+}
+
+func normalizeGitNumstatPath(raw string) string {
+	p := filepath.ToSlash(strings.TrimSpace(raw))
+	if p == "" {
+		return ""
+	}
+	if open := strings.IndexByte(p, '{'); open >= 0 {
+		if closeIdx := strings.LastIndexByte(p, '}'); closeIdx > open {
+			inner := p[open+1 : closeIdx]
+			if _, after, ok := strings.Cut(inner, "=>"); ok {
+				p = p[:open] + strings.TrimSpace(after) + p[closeIdx+1:]
+			}
+		}
+	} else if _, after, ok := strings.Cut(p, " => "); ok {
+		p = strings.TrimSpace(after)
+	}
+	p = strings.TrimPrefix(path.Clean(p), "/")
+	if p == "." || p == "" {
+		return ""
+	}
+	return p
 }
 
 func readGoModulePath(root string) string {
@@ -225,15 +247,9 @@ func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Opti
 					}
 				}
 			case "py":
-				modPath := strings.ReplaceAll(strings.TrimLeft(imp, "."), ".", "/")
-				if modPath != "" {
-					for _, cand := range []string{modPath + ".py", modPath + "/__init__.py"} {
-						if t, ok := pathToIdx[cand]; ok {
-							addEdge(i, t, 2.0)
-							break
-						}
-					}
-				}
+				resolvePythonImport(e.Path, imp, pathToIdx, func(t int) {
+					addEdge(i, t, 2.0)
+				})
 			case "rs":
 				resolveRustImport(e.Path, imp, pathToIdx, func(t int) {
 					addEdge(i, t, 2.0)
@@ -294,6 +310,13 @@ func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Opti
 	}
 
 	queryTerms := splitQueryTerms(opts.Query)
+	var queryMatched []bool
+	if len(queryTerms) > 0 {
+		queryMatched = make([]bool, n)
+		for i, e := range entries {
+			queryMatched[i] = matchesQuery(e, queryTerms)
+		}
+	}
 	prior := make([]float64, n)
 	var priorSum float64
 	for i, e := range entries {
@@ -307,7 +330,7 @@ func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Opti
 		} else if isTestPath(e.Path) {
 			w *= 0.35
 		}
-		if len(queryTerms) > 0 && matchesQuery(e, queryTerms) {
+		if len(queryMatched) > 0 && queryMatched[i] {
 			w *= 3.5
 		}
 		prior[i] = w
@@ -356,7 +379,7 @@ func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Opti
 		// Combine graph authority with normalized prior so isolated recent/high-churn
 		// files still surface sensibly above stale utilities.
 		score := rank[i]
-		if len(queryTerms) > 0 && matchesQuery(e, queryTerms) {
+		if len(queryMatched) > 0 && queryMatched[i] {
 			score *= 2.0
 		}
 		out[i] = RankedFile{
@@ -433,14 +456,63 @@ func splitQueryTerms(q string) []string {
 	return out
 }
 
-func matchesQuery(e FileEntry, terms []string) bool {
-	haystack := strings.ToLower(e.Path + " " + e.Role)
-	for _, s := range e.Symbols {
-		haystack += " " + strings.ToLower(s.Name)
+func resolvePythonImport(srcPath, imp string, pathToIdx map[string]int, onTarget func(int)) {
+	trimmed := strings.TrimLeft(imp, ".")
+	dots := len(imp) - len(trimmed)
+	relMod := strings.ReplaceAll(trimmed, ".", "/")
+	var candidates []string
+	if dots > 0 {
+		baseDir := path.Dir(srcPath)
+		for up := 1; up < dots; up++ {
+			if baseDir == "." || baseDir == "" || baseDir == "/" {
+				return
+			}
+			baseDir = path.Dir(baseDir)
+		}
+		if relMod != "" {
+			target := path.Join(baseDir, relMod)
+			candidates = []string{target + ".py", target + "/__init__.py"}
+		} else {
+			candidates = []string{path.Join(baseDir, "__init__.py")}
+		}
+	} else if relMod != "" {
+		candidates = []string{relMod + ".py", relMod + "/__init__.py"}
 	}
+	for _, cand := range candidates {
+		if t, ok := pathToIdx[cand]; ok {
+			onTarget(t)
+			return
+		}
+	}
+}
+
+func matchesQuery(e FileEntry, terms []string) bool {
+	if len(terms) == 0 {
+		return false
+	}
+	lowPath := strings.ToLower(e.Path)
 	for _, term := range terms {
-		if strings.Contains(haystack, term) {
+		if strings.Contains(lowPath, term) {
 			return true
+		}
+	}
+	if e.Role != "" {
+		lowRole := strings.ToLower(e.Role)
+		for _, term := range terms {
+			if strings.Contains(lowRole, term) {
+				return true
+			}
+		}
+	}
+	for _, s := range e.Symbols {
+		if s.Name == "" {
+			continue
+		}
+		lowName := strings.ToLower(s.Name)
+		for _, term := range terms {
+			if strings.Contains(lowName, term) {
+				return true
+			}
 		}
 	}
 	return false
