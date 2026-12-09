@@ -249,29 +249,34 @@ var writeClipboard = func(text string) error {
 	return writeSystemClipboard(ctx, runtime.GOOS, text)
 }
 
-func writeSystemClipboard(ctx context.Context, goos, text string) error {
-	var name string
-	var args []string
+const maxClipboardStderrBytes = 4 * 1024
+
+func writeClipboardCommand(goos string, wayland bool) (string, []string, error) {
 	switch goos {
 	case "windows":
-		name = "powershell.exe"
-		args = []string{"-NoProfile", "-NonInteractive", "-Command",
-			"[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"}
+		return "powershell.exe", []string{"-NoProfile", "-NonInteractive", "-STA", "-Command",
+			"[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"}, nil
 	case "darwin":
-		name, args = "pbcopy", nil
+		return "pbcopy", nil, nil
 	case "linux":
-		if os.Getenv("WAYLAND_DISPLAY") != "" {
-			name, args = "wl-copy", nil
-		} else {
-			name, args = "xclip", []string{"-selection", "clipboard"}
+		if wayland {
+			return "wl-copy", nil, nil
 		}
+		return "xclip", []string{"-selection", "clipboard"}, nil
 	default:
-		return fmt.Errorf("clipboard copy is not supported on %s", goos)
+		return "", nil, fmt.Errorf("clipboard copy is not supported on %s", goos)
+	}
+}
+
+func writeSystemClipboard(ctx context.Context, goos, text string) error {
+	name, args, err := writeClipboardCommand(goos, os.Getenv("WAYLAND_DISPLAY") != "")
+	if err != nil {
+		return err
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader(text)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &cappedStderrBuffer{limit: maxClipboardStderrBytes}
+	cmd.Stderr = stderr
 	cmd.WaitDelay = 250 * time.Millisecond
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -289,13 +294,38 @@ func writeSystemClipboard(ctx context.Context, goos, text string) error {
 	return nil
 }
 
-type clipboardBuffer struct {
+type cappedStderrBuffer struct {
 	buffer bytes.Buffer
 	limit  int
 }
 
+func (b *cappedStderrBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	if rem := b.limit - b.buffer.Len(); rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buffer.Write(p)
+		} else {
+			_, _ = b.buffer.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedStderrBuffer) String() string {
+	return b.buffer.String()
+}
+
+type clipboardBuffer struct {
+	buffer     bytes.Buffer
+	limit      int
+	overflowed bool
+}
+
 func (b *clipboardBuffer) Write(p []byte) (int, error) {
 	if len(p) > b.limit-b.buffer.Len() {
+		b.overflowed = true
 		return 0, errClipboardTooLarge
 	}
 	return b.buffer.Write(p)
@@ -304,13 +334,25 @@ func (b *clipboardBuffer) Write(p []byte) (int, error) {
 func runClipboardCommand(ctx context.Context, limit int, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	out := &clipboardBuffer{limit: limit}
+	stderr := &cappedStderrBuffer{limit: maxClipboardStderrBytes}
 	cmd.Stdout = out
+	cmd.Stderr = stderr
 	cmd.WaitDelay = 250 * time.Millisecond
 	if err := cmd.Run(); err != nil {
+		if out.overflowed {
+			return nil, errClipboardTooLarge
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("%s: %w", name, err)
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		return nil, fmt.Errorf("%s: %w: %s", name, err, detail)
 	}
 	return out.buffer.Bytes(), nil
 }

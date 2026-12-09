@@ -470,10 +470,105 @@ func TestClipboardCommandHelperProcess(t *testing.T) {
 	if os.Getenv("AFFER_TEST_CLIPBOARD_HELPER") != "1" {
 		return
 	}
-	if os.Args[len(os.Args)-1] == "wait" {
+	switch os.Args[len(os.Args)-1] {
+	case "wait":
 		time.Sleep(30 * time.Second)
-	} else {
+	case "stderr_fail":
+		_, _ = os.Stderr.WriteString("Clipboard image exceeds 10 MiB\n" + strings.Repeat("x", maxClipboardStderrBytes*2))
+		os.Exit(1)
+	case "overflow_exit":
+		_, _ = os.Stdout.WriteString("1234567890")
+		os.Exit(2)
+	default:
 		_, _ = os.Stdout.WriteString("12345")
 	}
 	os.Exit(0)
+}
+
+func TestCappedStderrBuffer(t *testing.T) {
+	b := &cappedStderrBuffer{limit: maxClipboardStderrBytes}
+	chunk := bytes.Repeat([]byte("e"), maxClipboardStderrBytes+512)
+	n, err := b.Write(chunk)
+	if err != nil || n != len(chunk) {
+		t.Fatalf("Write returned (%d, %v), want (%d, nil)", n, err, len(chunk))
+	}
+	if b.buffer.Len() != maxClipboardStderrBytes {
+		t.Fatalf("retained %d bytes, want %d", b.buffer.Len(), maxClipboardStderrBytes)
+	}
+	n2, err2 := b.Write([]byte("more"))
+	if err2 != nil || n2 != 4 || b.buffer.Len() != maxClipboardStderrBytes {
+		t.Fatalf("second Write returned (%d, %v) len=%d", n2, err2, b.buffer.Len())
+	}
+}
+
+func TestRunClipboardCommandStderrOverflowAndNotFound(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AFFER_TEST_CLIPBOARD_HELPER", "1")
+	args := []string{"-test.run=^TestClipboardCommandHelperProcess$", "--"}
+
+	// Overflow + non-zero exit still deterministically returns errClipboardTooLarge.
+	if _, err := runClipboardCommand(context.Background(), 4, exe, append(args, "overflow_exit")...); !errors.Is(err, errClipboardTooLarge) {
+		t.Fatalf("expected errClipboardTooLarge on overflow+exit, got %v", err)
+	}
+
+	// Non-zero exit surfaces bounded stderr diagnostic.
+	_, err = runClipboardCommand(context.Background(), 64, exe, append(args, "stderr_fail")...)
+	if err == nil || !strings.Contains(err.Error(), "Clipboard image exceeds 10 MiB") {
+		t.Fatalf("expected stderr diagnostic in error, got %v", err)
+	}
+	if len(err.Error()) > maxClipboardStderrBytes+256 {
+		t.Fatalf("error message was not bounded: len=%d", len(err.Error()))
+	}
+
+	// Missing binary preserves exec.ErrNotFound.
+	_, err = runClipboardCommand(context.Background(), 64, "affer-nonexistent-clipboard-helper-xyz")
+	if !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected exec.ErrNotFound, got %v", err)
+	}
+}
+
+func TestWriteClipboardCommandArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		goos    string
+		wayland bool
+		wantCmd string
+		wantSTA bool
+		wantErr bool
+	}{
+		{name: "windows", goos: "windows", wantCmd: "powershell.exe", wantSTA: true},
+		{name: "darwin", goos: "darwin", wantCmd: "pbcopy"},
+		{name: "linux_x11", goos: "linux", wayland: false, wantCmd: "xclip"},
+		{name: "linux_wayland", goos: "linux", wayland: true, wantCmd: "wl-copy"},
+		{name: "unsupported", goos: "plan9", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, args, err := writeClipboardCommand(tc.goos, tc.wayland)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %s", tc.goos)
+				}
+				return
+			}
+			if err != nil || cmd != tc.wantCmd {
+				t.Fatalf("writeClipboardCommand(%q, %v) = (%q, %v, %v), want cmd %q", tc.goos, tc.wayland, cmd, args, err, tc.wantCmd)
+			}
+			if tc.wantSTA {
+				hasSTA := false
+				for _, a := range args {
+					if a == "-STA" {
+						hasSTA = true
+						break
+					}
+				}
+				if !hasSTA {
+					t.Fatalf("expected -STA in Windows powershell args, got %v", args)
+				}
+			}
+		})
+	}
 }
