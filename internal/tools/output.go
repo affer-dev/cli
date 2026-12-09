@@ -114,6 +114,7 @@ func pruneToolOutput(dir, keep string, force bool) {
 		mod  time.Time
 	}
 	var files []saved
+	var removed []string
 	cutoff := time.Now().Add(-spillMaxAge)
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".txt") {
@@ -128,7 +129,10 @@ func pruneToolOutput(dir, keep string, force bool) {
 			continue
 		}
 		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(p)
+			key := paths.CanonicalPath(p)
+			if err := os.Remove(p); err == nil || os.IsNotExist(err) {
+				removed = append(removed, key)
+			}
 			continue
 		}
 		files = append(files, saved{p, info.ModTime()})
@@ -136,8 +140,18 @@ func pruneToolOutput(dir, keep string, force bool) {
 	if extra := len(files) - (spillMaxFiles - 1); extra > 0 {
 		sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
 		for _, f := range files[:extra] {
-			_ = os.Remove(f.path)
+			key := paths.CanonicalPath(f.path)
+			if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
+				removed = append(removed, key)
+			}
 		}
+	}
+	if len(removed) > 0 {
+		spillState.Lock()
+		for _, key := range removed {
+			delete(spillState.files, key)
+		}
+		spillState.Unlock()
 	}
 }
 
@@ -203,6 +217,9 @@ func cutTail(s string, n int) string {
 // a marker naming the omitted lines. headShare is the head's part of the
 // budget; 1 keeps only the head.
 func excerpt(full string, limit int, headShare float64, marker func(first, last, bytes int) string) string {
+	if limit <= 0 {
+		return ""
+	}
 	if len(full) <= limit {
 		return full
 	}
@@ -227,7 +244,12 @@ func excerpt(full string, limit int, headShare float64, marker func(first, last,
 		if len(out) <= limit || tail == "" {
 			return utf8Prefix(out, limit)
 		}
-		tail = utf8Suffix(tail, len(tail)-(len(out)-limit))
+		nextTail := len(tail) - (len(out) - limit)
+		if nextTail <= 0 {
+			tail = ""
+		} else {
+			tail = utf8Suffix(tail, nextTail)
+		}
 	}
 }
 
@@ -262,11 +284,29 @@ func (c *Context) replaySafeWithLimit(tool, body, suffix string, limit int) stri
 	if len(body)+len(suffix) <= limit {
 		return body + suffix
 	}
-	full, wrapped := spillText(body + suffix)
-	shownBody, _ := spillText(body) // a prefix of full: line numbers agree
+	var full, shownBody string
+	var wrapped bool
+	switch {
+	case suffix == "":
+		shownBody, wrapped = spillText(body)
+		full = shownBody
+	case strings.HasPrefix(suffix, "\n"):
+		var bodyWrapped, suffixWrapped bool
+		shownBody, bodyWrapped = spillText(body)
+		spilledSuffix, suffixWrapped := spillText(suffix)
+		full = shownBody + spilledSuffix
+		wrapped = bodyWrapped || suffixWrapped
+	default:
+		full, wrapped = spillText(body + suffix)
+		shownBody, _ = spillText(body) // a prefix of full: line numbers agree
+	}
 	path, err := c.saveFullOutput(tool, full)
+	avail := limit - len(suffix)
+	if avail <= 0 {
+		return utf8Prefix(suffix, limit)
+	}
 	total := strings.Count(full, "\n") + 1
-	return excerpt(shownBody, limit-len(suffix), 0.6, func(first, last, bytes int) string {
+	return excerpt(shownBody, avail, 0.6, func(first, last, bytes int) string {
 		return omittedNote(first, last, bytes, total, len(full), path, wrapped, err)
 	}) + suffix
 }

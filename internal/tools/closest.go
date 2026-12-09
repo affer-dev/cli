@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+func packBigram(a, b rune) uint64 {
+	return uint64(uint32(a))<<32 | uint64(uint32(b))
+}
+
 func closestContext(text, needle string) string {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	first := ""
@@ -19,11 +23,12 @@ func closestContext(text, needle string) string {
 	}
 	first = strings.ToLower(prefixRunes(strings.Join(strings.Fields(first), " "), 300))
 	words := strings.Fields(first)
-	grams := map[string]int{}
 	target := []rune(first)
+	grams := make(map[uint64]int, max(0, len(target)-1))
 	for i := 1; i < len(target); i++ {
-		grams[string(target[i-1:i+1])]++
+		grams[packBigram(target[i-1], target[i])]++
 	}
+	seen := make(map[uint64]int, len(grams))
 	best, bestScore := 0, -1
 	for i, line := range lines {
 		line = strings.ToLower(prefixRunes(strings.Join(strings.Fields(line), " "), 300))
@@ -40,11 +45,11 @@ func closestContext(text, needle string) string {
 		// when no whole token matches. Avoid quadratic edit-distance work on
 		// every source line, especially for generated or minified files.
 		runes := []rune(line)
-		seen := map[string]int{}
+		clear(seen)
 		common := 0
 		for j := 1; j < len(runes); j++ {
-			gram := string(runes[j-1 : j+1])
-			if seen[gram] < grams[gram] {
+			gram := packBigram(runes[j-1], runes[j])
+			if want := grams[gram]; want > 0 && seen[gram] < want {
 				common++
 				seen[gram]++
 			}
