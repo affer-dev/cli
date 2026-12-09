@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,9 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/bmatcuk/doublestar/v4"
@@ -273,8 +276,15 @@ func registerGrep(r *Registry) {
 		if statErr != nil {
 			return Result{IsErr: true, Output: statErr.Error()}
 		}
+		var litBytes []byte
+		if !caseIns {
+			if lp, _ := re.LiteralPrefix(); len(lp) > 0 {
+				litBytes = []byte(lp)
+			}
+		}
 		count, files, lines := 0, map[string]bool{}, 0
 		displayFull := false
+		earlyStopped := false
 		var out strings.Builder
 		var searchErr error
 		if !info.IsDir() {
@@ -284,7 +294,7 @@ func registerGrep(r *Registry) {
 			if ctx.CanReadPath != nil && !ctx.CanReadPath(root) {
 				return Result{IsErr: true, Output: "read access denied: " + root}
 			}
-			searchErr = scanFileContext(searchCtx, root, re, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
+			searchErr = scanFileContextPre(searchCtx, root, re, litBytes, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
 		} else {
 			includePattern := ""
 			if include != "" {
@@ -295,7 +305,66 @@ func registerGrep(r *Registry) {
 					includePattern = "**/" + inc
 				}
 			}
-			searchErr = ctx.walker().Walk(searchCtx, paths.WalkRequest{
+			// Bounded parallel file scanning preserving deterministic walk order.
+			// Early-stop ceilings (for non-count modes) keep exact totals up to
+			// 1000 matching lines / 500 matching files while stopping huge-repo
+			// walks promptly once display limits are well exceeded.
+			earlyLineCap := max(headLimit*2+250, 1000)
+			earlyFileCap := max(headLimit+100, 500)
+			workers := runtime.NumCPU()
+			if workers < 2 {
+				workers = 2
+			}
+			if workers > 8 {
+				workers = 8
+			}
+
+			batchCtx, cancelBatch := context.WithCancel(searchCtx)
+			defer cancelBatch()
+
+			type scanFuture struct {
+				path string
+				done chan struct{}
+				res  fileMatchResult
+			}
+			sem := make(chan struct{}, workers)
+			queue := make(chan *scanFuture, workers*4)
+			var scanWG sync.WaitGroup
+
+			consumeDone := make(chan struct{})
+			var consumeErr error
+			go func() {
+				defer close(consumeDone)
+				for fut := range queue {
+					<-fut.done
+					if earlyStopped {
+						continue
+					}
+					if fut.res.err != nil {
+						if errors.Is(fut.res.err, fs.ErrPermission) || errors.Is(fut.res.err, fs.ErrNotExist) {
+							continue
+						}
+						if consumeErr == nil {
+							consumeErr = fut.res.err
+						}
+						cancelBatch()
+						continue
+					}
+					if !fut.res.matched {
+						continue
+					}
+					applyFileMatchResult(fut.path, fut.res, re, mode, &out, &count, &lines, headLimit, files, &displayFull, before, after)
+					if mode == "files" && len(files) >= earlyFileCap {
+						earlyStopped = true
+						cancelBatch()
+					} else if mode == "content" && (lines >= headLimit || displayFull) && count >= earlyLineCap {
+						earlyStopped = true
+						cancelBatch()
+					}
+				}
+			}()
+
+			searchErr = ctx.walker().Walk(batchCtx, paths.WalkRequest{
 				Root:           root,
 				Policy:         ctx.compilePathPolicy(),
 				Pattern:        includePattern,
@@ -308,12 +377,36 @@ func registerGrep(r *Registry) {
 				if include != "" && !matchInclude(include, e.Rel) {
 					return nil
 				}
-				serr := scanFileContext(searchCtx, e.Abs, re, mode, &out, &count, &lines, headLimit, e.Abs, files, &displayFull, before, after)
-				if serr != nil && (errors.Is(serr, fs.ErrPermission) || errors.Is(serr, fs.ErrNotExist)) {
-					return nil
+				fut := &scanFuture{path: e.Abs, done: make(chan struct{})}
+				select {
+				case queue <- fut:
+				case <-batchCtx.Done():
+					return batchCtx.Err()
 				}
-				return serr
+				select {
+				case sem <- struct{}{}:
+					scanWG.Add(1)
+					go func(f *scanFuture) {
+						defer scanWG.Done()
+						defer func() { <-sem }()
+						defer close(f.done)
+						f.res = scanFileForGrep(batchCtx, f.path, re, litBytes, mode)
+					}(fut)
+				case <-batchCtx.Done():
+					close(fut.done)
+					return batchCtx.Err()
+				}
+				return nil
 			})
+			close(queue)
+			scanWG.Wait()
+			<-consumeDone
+			if earlyStopped && errors.Is(searchErr, context.Canceled) && searchCtx.Err() == nil {
+				searchErr = nil
+			}
+			if consumeErr != nil && searchErr == nil {
+				searchErr = consumeErr
+			}
 		}
 		if searchErr != nil && !walkPartial(searchErr) {
 			return Result{IsErr: true, Output: out.String() + walkNote(searchErr)}
@@ -338,8 +431,12 @@ func registerGrep(r *Registry) {
 				out.WriteString(path + "\n")
 				shown++
 			}
-			if shown < total {
-				fmt.Fprintf(&out, "[showing first %d of %d matching files; narrow path/include or increase head_limit]\n", shown, total)
+			if shown < total || earlyStopped {
+				plus := ""
+				if earlyStopped {
+					plus = "+"
+				}
+				fmt.Fprintf(&out, "[showing first %d of %d%s matching files; narrow path/include or increase head_limit]\n", shown, total, plus)
 			}
 			return Result{Output: strings.TrimSuffix(out.String(), "\n") + note}
 		case "count":
@@ -348,8 +445,12 @@ func registerGrep(r *Registry) {
 			if count == 0 {
 				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern) + note}
 			}
-			if count > lines {
-				fmt.Fprintf(&out, "[showing first %d of %d matching lines across %d files; narrow path/include or increase head_limit]\n", lines, count, len(files))
+			if count > lines || earlyStopped {
+				plus := ""
+				if earlyStopped {
+					plus = "+"
+				}
+				fmt.Fprintf(&out, "[showing first %d of %d%s matching lines across %d%s files; narrow path/include or increase head_limit]\n", lines, count, plus, len(files), plus)
 			}
 			return Result{Output: out.String() + note}
 		}
@@ -371,47 +472,130 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 	return scanFileContext(context.Background(), path, re, mode, out, count, lines, headLimit, display, files, displayFull, contextLines...)
 }
 
-func scanFileContext(ctx context.Context, path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
+type fileMatchResult struct {
+	matched     bool
+	sourceLines []string
+	matchCount  int
+	err         error
+}
+
+// scanFileForGrep reads path and pre-filters raw UTF-8 bytes before decoding,
+// CRLF normalization, or line splitting so non-matching files incur near-zero
+// allocation overhead.
+func scanFileForGrep(ctx context.Context, path string, re *regexp.Regexp, litBytes []byte, mode string) fileMatchResult {
 	data, err := readSearchFile(ctx, path)
 	if err != nil {
-		return err
+		return fileMatchResult{err: err}
 	}
-	decoded, _, err := decodeFileText(data, "auto")
-	if err != nil {
-		return nil // binary/unsupported text is deliberately excluded
+	if len(data) == 0 {
+		return fileMatchResult{}
 	}
-	text := strings.ReplaceAll(decoded, "\r\n", "\n")
+
+	var text string
+	if !bytes.HasPrefix(data, []byte{0xff, 0xfe}) && !bytes.HasPrefix(data, []byte{0xfe, 0xff}) && !isBinary(data) && utf8.Valid(data) {
+		raw := data
+		if bytes.HasPrefix(raw, []byte{0xef, 0xbb, 0xbf}) {
+			raw = raw[3:]
+		}
+		// Raw-byte pre-filter: skip decoding/splitting completely on non-matches.
+		if len(litBytes) > 0 && !bytes.Contains(raw, litBytes) {
+			return fileMatchResult{}
+		}
+		if !re.Match(raw) {
+			return fileMatchResult{}
+		}
+		if hasForbiddenControl(raw) {
+			return fileMatchResult{}
+		}
+		text = string(raw)
+	} else {
+		decoded, _, derr := decodeFileText(data, "auto")
+		if derr != nil {
+			return fileMatchResult{} // binary/unsupported text is deliberately excluded
+		}
+		if len(litBytes) > 0 && !strings.Contains(decoded, string(litBytes)) {
+			return fileMatchResult{}
+		}
+		if !re.MatchString(decoded) {
+			return fileMatchResult{}
+		}
+		text = decoded
+	}
+
+	if strings.Contains(text, "\r\n") {
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+	}
 	sourceLines := strings.Split(text, "\n")
-	if sourceLines[len(sourceLines)-1] == "" {
+	if len(sourceLines) > 0 && sourceLines[len(sourceLines)-1] == "" {
 		sourceLines = sourceLines[:len(sourceLines)-1]
 	}
-	before, after := 0, 0
-	if len(contextLines) == 2 {
-		before, after = contextLines[0], contextLines[1]
+
+	if mode == "files" {
+		for _, line := range sourceLines {
+			if err := ctx.Err(); err != nil {
+				return fileMatchResult{err: err}
+			}
+			if re.MatchString(line) {
+				return fileMatchResult{matched: true}
+			}
+		}
+		return fileMatchResult{}
+	}
+	if mode == "count" {
+		mc := 0
+		for _, line := range sourceLines {
+			if err := ctx.Err(); err != nil {
+				return fileMatchResult{err: err}
+			}
+			if re.MatchString(line) {
+				mc++
+			}
+		}
+		return fileMatchResult{matched: mc > 0, matchCount: mc}
+	}
+
+	// Verify at least one individual line matches (patterns like a\nb do not match single lines).
+	hasMatch := false
+	for _, line := range sourceLines {
+		if err := ctx.Err(); err != nil {
+			return fileMatchResult{err: err}
+		}
+		if re.MatchString(line) {
+			hasMatch = true
+			break
+		}
+	}
+	if !hasMatch {
+		return fileMatchResult{}
+	}
+	return fileMatchResult{matched: true, sourceLines: sourceLines}
+}
+
+func applyFileMatchResult(display string, res fileMatchResult, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, files map[string]bool, displayFull *bool, before, after int) {
+	if mode == "files" {
+		*count++
+		files[display] = true
+		return
+	}
+	if mode == "count" {
+		*count += res.matchCount
+		files[display] = true
+		return
 	}
 	lastPrinted := -1
-	for i, line := range sourceLines {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	for i, line := range res.sourceLines {
 		if re.MatchString(line) {
 			*count++
 			files[display] = true
-			if mode == "files" {
-				return nil
-			}
 			if *displayFull || *lines >= headLimit && i > lastPrinted {
 				continue
 			}
-			if mode == "count" {
-				continue
-			}
-			for j := max(lastPrinted+1, i-before); j <= min(len(sourceLines)-1, i+after); j++ {
-				match := re.MatchString(sourceLines[j])
+			for j := max(lastPrinted+1, i-before); j <= min(len(res.sourceLines)-1, i+after); j++ {
+				match := re.MatchString(res.sourceLines[j])
 				if match && *lines >= headLimit {
 					break
 				}
-				value := sourceLines[j]
+				value := res.sourceLines[j]
 				if len(value) > 400 {
 					value = utf8Prefix(value, 400) + "…"
 				}
@@ -432,6 +616,25 @@ func scanFileContext(ctx context.Context, path string, re *regexp.Regexp, mode s
 			}
 		}
 	}
+}
+
+func scanFileContext(ctx context.Context, path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
+	return scanFileContextPre(ctx, path, re, nil, mode, out, count, lines, headLimit, display, files, displayFull, contextLines...)
+}
+
+func scanFileContextPre(ctx context.Context, path string, re *regexp.Regexp, litBytes []byte, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
+	res := scanFileForGrep(ctx, path, re, litBytes, mode)
+	if res.err != nil {
+		return res.err
+	}
+	if !res.matched {
+		return nil
+	}
+	before, after := 0, 0
+	if len(contextLines) == 2 {
+		before, after = contextLines[0], contextLines[1]
+	}
+	applyFileMatchResult(display, res, re, mode, out, count, lines, headLimit, files, displayFull, before, after)
 	return nil
 }
 

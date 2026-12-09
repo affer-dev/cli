@@ -2,7 +2,6 @@ package paths
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -150,12 +149,16 @@ func (OSWalker) Walk(ctx context.Context, req WalkRequest, fn WalkFunc) error {
 	}
 
 	inGit := !req.IncludeIgnored && hasGitWorktree(req.Root)
-	if inGit && !req.IncludeEmptyDirs {
+	// Shallow listings (depth <= 3, e.g. ls and shallow glob) and empty-dir
+	// listings use direct parallel os.ReadDir with cached pure-Go .gitignore
+	// matching instead of spawning full-repo `git ls-files`.
+	shallow := req.MaxDepth > 0 && req.MaxDepth <= 3
+	if inGit && !req.IncludeEmptyDirs && !shallow {
 		if handled, err := gitFileWalk(ctx, req, fn); handled {
 			return err
 		}
 	}
-	return parallelDirWalk(ctx, req, inGit && req.IncludeEmptyDirs, fn)
+	return parallelDirWalk(ctx, req, inGit, fn)
 }
 
 func shouldSkipDir(name string, extra map[string]bool) bool {
@@ -276,8 +279,13 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 		return nil
 	}
 
-	var walkDir func(dir, rel string, depth int, fut *readDirFuture) error
-	walkDir = func(dir, rel string, depth int, fut *readDirFuture) error {
+	var rootIgnore *gitIgnoreStack
+	if filterGitIgnore {
+		rootIgnore = newGitIgnoreStack(req.Root)
+	}
+
+	var walkDir func(dir, rel string, depth int, fut *readDirFuture, ig *gitIgnoreStack) error
+	walkDir = func(dir, rel string, depth int, fut *readDirFuture, ig *gitIgnoreStack) error {
 		if err := walkCtx.Err(); err != nil {
 			return err
 		}
@@ -298,9 +306,8 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 			return readErr
 		}
 
-		var ignored map[string]bool
-		if filterGitIgnore && len(entries) > 0 {
-			ignored = gitCheckIgnored(walkCtx, req.Root, rel, entries)
+		if ig != nil {
+			ig = ig.pushDir(dir, rel)
 		}
 
 		// First pass: determine which child directories will be descended into
@@ -325,7 +332,7 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 				if rel != "" {
 					childRel = rel + "/" + name
 				}
-				if ignored[childRel] {
+				if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 					continue
 				}
 				childAbs := filepath.Join(dir, name)
@@ -358,7 +365,7 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 				if rel != "" {
 					childRel = rel + "/" + name
 				}
-				if ignored[childRel] {
+				if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 					continue
 				}
 				childAbs := filepath.Join(dir, name)
@@ -389,7 +396,7 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 			if rel != "" {
 				childRel = rel + "/" + name
 			}
-			if ignored[childRel] {
+			if ig != nil && ig.isIgnored(childRel, e.IsDir()) {
 				continue
 			}
 			childAbs := filepath.Join(dir, name)
@@ -422,7 +429,7 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 					}
 				}
 				if canDescend {
-					if err := walkDir(childAbs, childRel, depth+1, prefetched[i]); err != nil {
+					if err := walkDir(childAbs, childRel, depth+1, prefetched[i], ig); err != nil {
 						return err
 					}
 				}
@@ -454,43 +461,7 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 		return walkCtx.Err()
 	}
 
-	return walkDir(req.Root, "", 0, nil)
-}
-
-// gitCheckIgnored runs a single batched `git check-ignore --stdin -z` for one
-// directory's immediate entries so `ls` respects nested .gitignore rules in a
-// single pass without a full-repo `git ls-files` + `addEmptyDirs` double-walk.
-func gitCheckIgnored(ctx context.Context, root, parentRel string, entries []os.DirEntry) map[string]bool {
-	gctx, cancel := context.WithTimeout(ctx, gitWalkTimeout)
-	defer cancel()
-	var stdin bytes.Buffer
-	for _, e := range entries {
-		rel := e.Name()
-		if parentRel != "" {
-			rel = parentRel + "/" + rel
-		}
-		stdin.WriteString(rel)
-		if e.IsDir() {
-			stdin.WriteByte('/')
-		}
-		stdin.WriteByte(0)
-	}
-	cmd := exec.CommandContext(gctx, "git", "check-ignore", "--stdin", "-z")
-	cmd.Dir = root
-	cmd.Stdin = &stdin
-	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
-		return nil
-	}
-	ignored := make(map[string]bool)
-	for _, raw := range bytes.Split(out, []byte{0}) {
-		if len(raw) == 0 {
-			continue
-		}
-		s := strings.TrimSuffix(filepath.ToSlash(string(raw)), "/")
-		ignored[s] = true
-	}
-	return ignored
+	return walkDir(req.Root, "", 0, nil, rootIgnore)
 }
 
 func gitFileWalk(ctx context.Context, req WalkRequest, fn WalkFunc) (bool, error) {
