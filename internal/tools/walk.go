@@ -277,9 +277,19 @@ func registerGrep(r *Registry) {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		include := argStr(args, "include")
+		if include != "" {
+			if _, err := doublestar.Match(filepath.ToSlash(include), ""); err != nil {
+				return Result{IsErr: true, Output: "invalid include glob: " + err.Error()}
+			}
+		}
 		mode := argStr(args, "output_mode")
 		if mode == "" {
 			mode = "content"
+		}
+		switch mode {
+		case "content", "files", "count":
+		default:
+			return Result{IsErr: true, Output: fmt.Sprintf("invalid output_mode %q (want content, files, or count)", mode)}
 		}
 		headLimit := 200
 		if v, ok := argInt(args, "head_limit"); ok && v > 0 {
@@ -312,9 +322,6 @@ func registerGrep(r *Registry) {
 		var out strings.Builder
 		var searchErr error
 		if !info.IsDir() {
-			if err := ctx.CheckWorkspace(root); err != nil {
-				return Result{IsErr: true, Output: err.Error()}
-			}
 			if ctx.CanReadPath != nil && !ctx.CanReadPath(root) {
 				return Result{IsErr: true, Output: "read access denied: " + root}
 			}
@@ -399,6 +406,7 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 type fileMatchResult struct {
 	matched     bool
 	sourceLines []string
+	lineMatches []bool
 	matchCount  int
 	err         error
 }
@@ -478,21 +486,23 @@ func scanFileForGrep(ctx context.Context, path string, re *regexp.Regexp, litByt
 		return fileMatchResult{matched: mc > 0, matchCount: mc}
 	}
 
-	// Verify at least one individual line matches (patterns like a\nb do not match single lines).
+	// Evaluate single-line matches once on the worker goroutine so the
+	// consumer does not re-run regex matching for matches or context windows.
+	lineMatches := make([]bool, len(sourceLines))
 	hasMatch := false
-	for _, line := range sourceLines {
+	for i, line := range sourceLines {
 		if err := ctx.Err(); err != nil {
 			return fileMatchResult{err: err}
 		}
 		if re.MatchString(line) {
+			lineMatches[i] = true
 			hasMatch = true
-			break
 		}
 	}
 	if !hasMatch {
 		return fileMatchResult{}
 	}
-	return fileMatchResult{matched: true, sourceLines: sourceLines}
+	return fileMatchResult{matched: true, sourceLines: sourceLines, lineMatches: lineMatches}
 }
 
 func applyFileMatchResult(display string, res fileMatchResult, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, files map[string]bool, displayFull *bool, before, after int) {
@@ -506,16 +516,23 @@ func applyFileMatchResult(display string, res fileMatchResult, re *regexp.Regexp
 		files[display] = true
 		return
 	}
+	hasPrecomputed := len(res.lineMatches) == len(res.sourceLines)
+	isMatch := func(idx int) bool {
+		if hasPrecomputed {
+			return res.lineMatches[idx]
+		}
+		return re.MatchString(res.sourceLines[idx])
+	}
 	lastPrinted := -1
-	for i, line := range res.sourceLines {
-		if re.MatchString(line) {
+	for i := range res.sourceLines {
+		if isMatch(i) {
 			*count++
 			files[display] = true
 			if *displayFull || *lines >= headLimit && i > lastPrinted {
 				continue
 			}
 			for j := max(lastPrinted+1, i-before); j <= min(len(res.sourceLines)-1, i+after); j++ {
-				match := re.MatchString(res.sourceLines[j])
+				match := isMatch(j)
 				if match && *lines >= headLimit {
 					break
 				}
@@ -581,6 +598,9 @@ func readSearchFile(ctx context.Context, path string) ([]byte, error) {
 		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxToolFileBytes)
 	}
 	var data []byte
+	if size := info.Size(); size > 0 && size <= maxToolFileBytes {
+		data = make([]byte, 0, int(size))
+	}
 	buf := make([]byte, 64*1024)
 	for {
 		if err := ctx.Err(); err != nil {

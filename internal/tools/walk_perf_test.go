@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -173,5 +175,107 @@ func BenchmarkLsShallowGitRepo(b *testing.B) {
 		if res.IsErr || !strings.Contains(res.Output, "empty_sub/") {
 			b.Fatalf("ls failed: %s", res.Output)
 		}
+	}
+}
+
+func TestGrepValidationAndContextWindows(t *testing.T) {
+	dir := t.TempDir()
+	sample := strings.Join([]string{
+		"line 1 alpha",
+		"line 2 MATCH_A",
+		"line 3 beta",
+		"line 4 MATCH_B",
+		"line 5 gamma",
+		"line 6 delta",
+		"line 7 MATCH_C",
+		"line 8 epsilon",
+	}, "\n") + "\n"
+	samplePath := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(samplePath, []byte(sample), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry()
+	ctx := &Context{Root: dir}
+
+	// 1. Invalid include glob fails fast with IsErr.
+	resBadInc := reg.Run(ctx, "grep", `{"pattern":"MATCH","include":"["}`)
+	if !resBadInc.IsErr || !strings.Contains(resBadInc.Output, "invalid include glob") {
+		t.Fatalf("expected invalid include glob error, got IsErr=%v Output=%q", resBadInc.IsErr, resBadInc.Output)
+	}
+
+	// 2. Invalid output_mode fails fast with IsErr.
+	for _, badMode := range []string{"file", "counts", "json"} {
+		resBadMode := reg.Run(ctx, "grep", fmt.Sprintf(`{"pattern":"MATCH","output_mode":%q}`, badMode))
+		if !resBadMode.IsErr || !strings.Contains(resBadMode.Output, "invalid output_mode") {
+			t.Fatalf("mode %q: expected invalid output_mode error, got IsErr=%v Output=%q", badMode, resBadMode.IsErr, resBadMode.Output)
+		}
+	}
+
+	// 3. Overlapping -B/-A context windows with head_limit preserve exact : / - delimiters.
+	resCtx := reg.Run(ctx, "grep", `{"pattern":"MATCH_","before_context":1,"after_context":1,"head_limit":2}`)
+	if resCtx.IsErr {
+		t.Fatalf("grep with context failed: %s", resCtx.Output)
+	}
+	wantLines := []string{
+		samplePath + "-1-line 1 alpha",
+		samplePath + ":2:line 2 MATCH_A",
+		samplePath + "-3-line 3 beta",
+		samplePath + ":4:line 4 MATCH_B",
+		samplePath + "-5-line 5 gamma",
+		"[showing first 2 of 3 matching lines across 1 files; narrow path/include or increase head_limit]",
+	}
+	gotLines := strings.Split(strings.TrimSuffix(resCtx.Output, "\n"), "\n")
+	if len(gotLines) != len(wantLines) {
+		t.Fatalf("context output lines mismatch:\ngot (%d):\n%s\nwant (%d):\n%s",
+			len(gotLines), resCtx.Output, len(wantLines), strings.Join(wantLines, "\n"))
+	}
+	for i := range wantLines {
+		if gotLines[i] != wantLines[i] {
+			t.Errorf("line %d = %q, want %q", i, gotLines[i], wantLines[i])
+		}
+	}
+}
+
+func TestReadSearchFileEmptyNormalOversized(t *testing.T) {
+	dir := t.TempDir()
+
+	// Empty file.
+	emptyPath := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotEmpty, err := readSearchFile(context.Background(), emptyPath)
+	if err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("empty file: len=%d err=%v", len(gotEmpty), err)
+	}
+
+	// Normal multi-chunk file (> 64 KiB) reads identically and preallocates.
+	payload := bytes.Repeat([]byte("hello search buffer line\n"), 4000) // ~100 KiB
+	normalPath := filepath.Join(dir, "normal.txt")
+	if err := os.WriteFile(normalPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotNormal, err := readSearchFile(context.Background(), normalPath)
+	if err != nil {
+		t.Fatalf("normal file err: %v", err)
+	}
+	if !bytes.Equal(gotNormal, payload) {
+		t.Fatalf("normal file mismatch: len=%d want=%d", len(gotNormal), len(payload))
+	}
+
+	// Oversized file (> maxToolFileBytes) returns safety error.
+	overPath := filepath.Join(dir, "oversized.bin")
+	f, err := os.Create(overPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxToolFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := readSearchFile(context.Background(), overPath); err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected safety limit error, got %v", err)
 	}
 }

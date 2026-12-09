@@ -98,3 +98,45 @@ func BenchmarkRepoMapLargeTree(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkGrepDirectory(b *testing.B) {
+	root := b.TempDir()
+	for pkg := 0; pkg < 20; pkg++ {
+		dir := filepath.Join(root, "pkg", fmt.Sprintf("mod%02d", pkg))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < 15; i++ {
+			p := filepath.Join(dir, fmt.Sprintf("file_%02d.go", i))
+			var sb [40]string
+			for ln := range sb {
+				if ln%10 == 5 {
+					sb[ln] = fmt.Sprintf("\t// targetMatchToken_%d_%d\n", pkg, i)
+				} else {
+					sb[ln] = fmt.Sprintf("\tval%d := computeStep(%d)\n", ln, ln)
+				}
+			}
+			content := "package mod\n\nfunc run() {\n"
+			for _, l := range sb {
+				content += l
+			}
+			content += "}\n"
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+
+	reg := NewRegistry()
+	ctx := &Context{Root: root}
+	args := `{"pattern":"targetMatchToken_[0-9]+","output_mode":"content","context":2,"head_limit":200}`
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res := reg.Run(ctx, "grep", args)
+		if res.IsErr {
+			b.Fatalf("grep error: %s", res.Output)
+		}
+	}
+}
