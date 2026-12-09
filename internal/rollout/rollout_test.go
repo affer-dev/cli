@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -174,4 +176,112 @@ func TestIndexAndAdvisoryLock(t *testing.T) {
 		t.Fatalf("expected PID in lock payload: %s", string(b))
 	}
 	_ = l2.Release()
+}
+
+func TestLockReleaseDoesNotDeleteReplacedStaleLock(t *testing.T) {
+	locksDir := t.TempDir()
+	l1, err := AcquireLock(locksDir, "sess-stale", time.Hour)
+	if err != nil {
+		t.Fatalf("AcquireLock l1: %v", err)
+	}
+	lockPath := l1.path
+
+	// Age l1's lock file so l2 treats it as stale and replaces it.
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(lockPath, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	l2, err := AcquireLock(locksDir, "sess-stale", time.Minute)
+	if err != nil {
+		t.Fatalf("AcquireLock l2: %v", err)
+	}
+
+	// Releasing l1 must not remove l2's lock file.
+	if err := l1.Release(); err != nil {
+		t.Fatalf("l1.Release: %v", err)
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("l2's lock file was unexpectedly removed: %v", err)
+	}
+	if _, err := AcquireLock(locksDir, "sess-stale", time.Hour); !errors.Is(err, ErrSessionLocked) {
+		t.Fatalf("expected ErrSessionLocked while l2 still holds lock, got %v", err)
+	}
+
+	if err := l2.Release(); err != nil {
+		t.Fatalf("l2.Release: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected lock file removed after l2.Release, got err=%v", err)
+	}
+}
+
+func TestLockConcurrentReleaseRaceSafe(t *testing.T) {
+	locksDir := t.TempDir()
+	l, err := AcquireLock(locksDir, "sess-race", time.Hour)
+	if err != nil {
+		t.Fatalf("AcquireLock: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := l.Release(); err != nil {
+				t.Errorf("concurrent Release: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestSanitizeIDForFilename(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"../escape", "_-escape"},
+		{"a:b*c?d", "a-b-c-d"},
+		{"", "unknown"},
+		{"   ", "unknown"},
+		{".", "unknown"},
+		{"a<b|c>d\"e", "a-b-c-d-e"},
+		{"foo\r\nbar\x00baz", "foo--bar-baz"},
+	}
+	for _, tc := range cases {
+		got := sanitizeIDForFilename(tc.in)
+		if got != tc.want {
+			t.Errorf("sanitizeIDForFilename(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(got, "..") || strings.ContainsAny(got, `:/\<>|?*"`+"\r\n\x00") {
+			t.Errorf("sanitizeIDForFilename(%q) left unsafe chars: %q", tc.in, got)
+		}
+	}
+}
+
+func TestReadIndexSkipsOversizedCorruptedLine(t *testing.T) {
+	dir := t.TempDir()
+	idxPath := filepath.Join(dir, "session_index.jsonl")
+
+	before := `{"id":"id-before","thread_name":"first","updated_at":"2026-12-01T00:00:00Z"}` + "\n"
+	oversized := `{"id":"id-huge","thread_name":"` + strings.Repeat("x", maxIndexLineBytes+4096) + `"}` + "\n"
+	after := `{"id":"id-after","thread_name":"second","updated_at":"2026-12-02T00:00:00Z"}`
+
+	if err := os.WriteFile(idxPath, []byte(before+oversized+after), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, latest, err := ReadIndex(idxPath)
+	if err != nil {
+		t.Fatalf("ReadIndex: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 valid entries around oversized line, got %d: %+v", len(entries), entries)
+	}
+	if latest["id-before"].ThreadName != "first" || latest["id-after"].ThreadName != "second" {
+		t.Fatalf("unexpected latest map: %+v", latest)
+	}
+	if _, ok := latest["id-huge"]; ok {
+		t.Fatalf("oversized entry should have been skipped")
+	}
 }

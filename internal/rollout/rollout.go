@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -170,10 +171,28 @@ func NewUUIDv7() string {
 	return u.String()
 }
 
+var sanitizeIDReplacer = strings.NewReplacer(
+	":", "-",
+	"/", "-",
+	"\\", "-",
+	"<", "-",
+	">", "-",
+	`"`, "-",
+	"|", "-",
+	"?", "-",
+	"*", "-",
+	"\r", "-",
+	"\n", "-",
+	"\x00", "-",
+	" ", "_",
+)
+
 func sanitizeIDForFilename(id string) string {
-	replacer := strings.NewReplacer(":", "-", "/", "-", "\\", "-", " ", "_")
-	s := replacer.Replace(strings.TrimSpace(id))
-	if s == "" {
+	s := sanitizeIDReplacer.Replace(strings.TrimSpace(id))
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", "_")
+	}
+	if s == "" || s == "." {
 		return "unknown"
 	}
 	return s
@@ -423,7 +442,19 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	if err := os.Rename(tmpName, dst); err != nil {
-		return err
+		if runtime.GOOS != "windows" {
+			return err
+		}
+		backup := dst + ".bak." + uuid.NewString()
+		if berr := os.Rename(dst, backup); berr == nil {
+			if rerr := os.Rename(tmpName, dst); rerr != nil {
+				_ = os.Rename(backup, dst)
+				return rerr
+			}
+			_ = os.Remove(backup)
+		} else if rerr := os.Rename(tmpName, dst); rerr != nil {
+			return rerr
+		}
 	}
 	renamed = true
 	return nil
@@ -551,6 +582,9 @@ func readBoundedJSONLLine(br *bufio.Reader, maxBytes int) (line []byte, readByte
 			continue
 		}
 		// EOF or read error before newline: treat partial trailing line as incomplete.
+		if errors.Is(rerr, io.EOF) && !tooLong {
+			return line, readBytes, false, false, rerr
+		}
 		return nil, readBytes, false, tooLong, rerr
 	}
 }
@@ -600,6 +634,8 @@ func AppendIndex(indexPath, id, threadName string, updatedAt time.Time) error {
 	return err
 }
 
+const maxIndexLineBytes = 64 << 10 // 64 KiB
+
 // ReadIndex reads session_index.jsonl and returns both raw entries and the latest entry per session ID.
 func ReadIndex(indexPath string) ([]IndexEntry, map[string]IndexEntry, error) {
 	if indexPath == "" {
@@ -609,26 +645,54 @@ func ReadIndex(indexPath string) ([]IndexEntry, map[string]IndexEntry, error) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	data, err := os.ReadFile(indexPath)
+	f, err := os.Open(indexPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, map[string]IndexEntry{}, nil
 		}
 		return nil, nil, err
 	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 8*1024)
 	var entries []IndexEntry
 	latest := make(map[string]IndexEntry)
-	for _, line := range bytes.Split(data, []byte{'\n'}) {
-		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
+	for {
+		line, _, complete, tooLong, rerr := readBoundedJSONLLine(br, maxIndexLineBytes)
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return nil, nil, rerr
+		}
+		if tooLong {
+			if !complete {
+				for {
+					_, derr := br.ReadSlice('\n')
+					if derr == nil {
+						break
+					}
+					if !errors.Is(derr, bufio.ErrBufferFull) {
+						if errors.Is(derr, io.EOF) {
+							return entries, latest, nil
+						}
+						return nil, nil, derr
+					}
+				}
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
 			continue
 		}
-		var e IndexEntry
-		if err := json.Unmarshal(line, &e); err != nil || e.ID == "" {
-			continue
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var e IndexEntry
+			if uerr := json.Unmarshal(trimmed, &e); uerr == nil && e.ID != "" {
+				entries = append(entries, e)
+				latest[e.ID] = e
+			}
 		}
-		entries = append(entries, e)
-		latest[e.ID] = e
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
 	}
 	return entries, latest, nil
 }
@@ -682,7 +746,9 @@ type lockFilePayload struct {
 
 // Lock represents an acquired advisory lock file for a session ID.
 type Lock struct {
+	mu   sync.Mutex
 	path string
+	info os.FileInfo
 }
 
 // AcquireLock creates <locksDir>/<sessionID>.lock exclusively, failing with ErrSessionLocked if already held.
@@ -712,11 +778,12 @@ func AcquireLock(locksDir, sessionID string, staleAfter time.Duration) (*Lock, e
 				_ = os.Remove(p)
 				return nil, fmt.Errorf("rollout lock write: %w", werr)
 			}
+			info, _ := f.Stat()
 			if cerr := f.Close(); cerr != nil {
 				_ = os.Remove(p)
 				return nil, fmt.Errorf("rollout lock close: %w", cerr)
 			}
-			return &Lock{path: p}, nil
+			return &Lock{path: p, info: info}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
@@ -736,13 +803,36 @@ func AcquireLock(locksDir, sessionID string, staleAfter time.Duration) (*Lock, e
 	return nil, ErrSessionLocked
 }
 
-// Release removes the advisory lock file. Safe to call multiple times or on a nil Lock.
+// Release removes the advisory lock file if it is still owned by this Lock.
+// Safe to call concurrently, multiple times, or on a nil Lock.
 func (l *Lock) Release() error {
-	if l == nil || l.path == "" {
+	if l == nil {
 		return nil
 	}
+	l.mu.Lock()
 	p := l.path
+	info := l.info
 	l.path = ""
+	l.info = nil
+	l.mu.Unlock()
+	if p == "" {
+		return nil
+	}
+	mu := lockForPath(p)
+	mu.Lock()
+	defer mu.Unlock()
+	if info != nil {
+		curInfo, statErr := os.Stat(p)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil
+			}
+			return statErr
+		}
+		if !os.SameFile(info, curInfo) {
+			return nil
+		}
+	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
