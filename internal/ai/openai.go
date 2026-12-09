@@ -53,7 +53,7 @@ func (p *openaiProvider) headers() map[string]string {
 type openaiToolAcc struct {
 	id   string
 	name string
-	args string
+	args strings.Builder
 }
 
 type openaiStream struct {
@@ -89,7 +89,8 @@ func (st *openaiStream) Finish() {
 		return
 	}
 	for _, acc := range st.order {
-		raw := strings.TrimSpace(acc.args)
+		rawArgs := acc.args.String()
+		raw := strings.TrimSpace(rawArgs)
 		if raw == "" {
 			sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name, Args: map[string]any{}})
 			continue
@@ -112,7 +113,7 @@ func (st *openaiStream) Finish() {
 		ev := schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name}
 		var args any
 		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			ev.InvalidArgs = acc.args
+			ev.InvalidArgs = rawArgs
 		} else {
 			ev.Args = args
 		}
@@ -163,15 +164,12 @@ func (st *openaiStream) handle(payload string) bool {
 	}
 
 	if chunk.Usage != nil {
-		in := chunk.Usage.PromptTokens
+		promptTok := max(chunk.Usage.PromptTokens, 0)
 		var cached int
 		if chunk.Usage.PromptTokensDetails != nil {
-			cached = chunk.Usage.PromptTokensDetails.CachedTokens
-			in -= cached
+			cached = min(max(chunk.Usage.PromptTokensDetails.CachedTokens, 0), promptTok)
 		}
-		if in < 0 {
-			in = 0
-		}
+		in := max(promptTok-cached, 0)
 		st.usage.Input = in
 		st.usage.CacheRead = cached
 		st.usage.Output = chunk.Usage.CompletionTokens
@@ -216,12 +214,10 @@ func (st *openaiStream) handle(payload string) bool {
 			}
 			// Guard against gateways reusing the same index/id for a subsequent
 			// parallel call once the prior JSON object is already complete.
-			if isCompleteJSONObject(acc.args) {
-				inTrim := strings.TrimSpace(tc.Function.Arguments)
-				newName := tc.Function.Name != "" && !sameOrExtendsName(acc.name, tc.Function.Name)
-				if strings.HasPrefix(inTrim, "{") || newName {
-					reusedCompleted = true
-				}
+			inTrim := strings.TrimSpace(tc.Function.Arguments)
+			newName := tc.Function.Name != "" && !sameOrExtendsName(acc.name, tc.Function.Name)
+			if (strings.HasPrefix(inTrim, "{") || newName) && acc.args.Len() > 0 && isCompleteJSONObject(acc.args.String()) {
+				reusedCompleted = true
 			}
 			if reusedCompleted {
 				newID := tc.ID
@@ -240,7 +236,7 @@ func (st *openaiStream) handle(payload string) bool {
 			if tc.Function.Name != "" {
 				acc.name = mergeToolName(acc.name, tc.Function.Name)
 			}
-			acc.args += tc.Function.Arguments
+			acc.args.WriteString(tc.Function.Arguments)
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			st.stop = mapOpenAIFinish(*c.FinishReason)
