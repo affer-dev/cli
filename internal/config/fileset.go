@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,37 @@ import (
 
 	"github.com/affer-dev/affer/internal/schema"
 )
+
+// readBoundedRegularFile opens path, verifies it is a regular file within
+// maxBytes, and reads its contents without allocating unbounded memory.
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, fmt.Errorf("read %s: file exceeds %d-byte limit", path, maxBytes)
+	}
+	if maxBytes <= 0 {
+		return io.ReadAll(f)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: file exceeds %d-byte limit", path, maxBytes)
+	}
+	return data, nil
+}
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
@@ -28,9 +60,14 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op after a successful rename
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -45,15 +82,22 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Chmod(path, 0o600)
-			_ = os.Remove(path)
-			if err2 := os.Rename(tmpName, path); err2 == nil {
-				return nil
-			}
+		if runtime.GOOS != "windows" {
+			return err
 		}
-		return err
+		_ = os.Chmod(path, 0o600)
+		backup := tmpName + ".bak"
+		if berr := os.Rename(path, backup); berr == nil {
+			if rerr := os.Rename(tmpName, path); rerr != nil {
+				_ = os.Rename(backup, path)
+				return rerr
+			}
+			_ = os.Remove(backup)
+		} else if rerr := os.Rename(tmpName, path); rerr != nil {
+			return rerr
+		}
 	}
+	cleanup = false
 	return nil
 }
 

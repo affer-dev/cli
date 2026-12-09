@@ -15,6 +15,8 @@ type AuthStore map[string]string
 // LoadAuth reads the auth.json store at path, enforcing 0600 file mode:
 // if the file has group/other permission bits set they are tightened to
 // 0600 before reading. A missing file yields an empty store.
+const maxAuthFileBytes = 1 << 20 // 1 MiB
+
 func LoadAuth(path string) (AuthStore, error) {
 	store := AuthStore{}
 	info, err := os.Stat(path)
@@ -24,6 +26,12 @@ func LoadAuth(path string) (AuthStore, error) {
 		}
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("read %s: not a regular file", path)
+	}
+	if info.Size() > maxAuthFileBytes {
+		return nil, fmt.Errorf("read %s: file exceeds %d-byte limit", path, maxAuthFileBytes)
+	}
 	if runtime.GOOS != "windows" {
 		if perm := info.Mode().Perm(); perm&0o077 != 0 {
 			if err := os.Chmod(path, 0o600); err != nil {
@@ -31,7 +39,7 @@ func LoadAuth(path string) (AuthStore, error) {
 			}
 		}
 	}
-	data, err := os.ReadFile(path)
+	data, err := readBoundedRegularFile(path, maxAuthFileBytes)
 	if err != nil {
 		return nil, err
 	}

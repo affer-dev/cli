@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -144,5 +145,25 @@ func TestResolveKeyReportsMalformedAuthStore(t *testing.T) {
 	r := ResolveKey("anthropic", NewDefault(), nil, path)
 	if r.Err == nil || r.Key != "" {
 		t.Fatalf("malformed auth store was silently ignored: %+v", r)
+	}
+}
+
+func TestLoadAuthRejectsOversizedAndHandlesMissing(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing file returns empty store without error.
+	empty, err := LoadAuth(filepath.Join(dir, "missing.json"))
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("missing auth file = (%v, %v), want empty store and nil err", empty, err)
+	}
+
+	// Oversized (>1 MiB) auth.json must be rejected cleanly.
+	hugePath := filepath.Join(dir, "huge-auth.json")
+	payload := `{"openai":"` + strings.Repeat("a", maxAuthFileBytes+16) + `"}`
+	if err := os.WriteFile(hugePath, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadAuth(hugePath); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("expected size-limit error for oversized auth.json, got %v", err)
 	}
 }
