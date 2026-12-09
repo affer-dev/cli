@@ -77,3 +77,93 @@ Project review guide.`), 0o644); err != nil {
 		t.Fatalf("expected top-level .md skill, got %+v ok=%v", qk, ok)
 	}
 }
+
+func TestSkillBalancedQuoteStripping(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "preserves inner and trailing quotes in unquoted description",
+			raw:  "---\ndescription: Use \"go test\"\n---\nBody",
+			want: `Use "go test"`,
+		},
+		{
+			name: "strips matched double quotes",
+			raw:  "---\ndescription: \"Run unit tests\"\n---\nBody",
+			want: "Run unit tests",
+		},
+		{
+			name: "strips matched single quotes",
+			raw:  "---\ndescription: 'Check lints'\n---\nBody",
+			want: "Check lints",
+		},
+		{
+			name: "does not strip mismatched quotes",
+			raw:  "---\ndescription: \"mismatched'\n---\nBody",
+			want: `"mismatched'`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sk := parseSkillContent("demo", tc.raw, "", "project")
+			if sk.Description != tc.want {
+				t.Fatalf("Description = %q, want %q", sk.Description, tc.want)
+			}
+		})
+	}
+}
+
+func TestSkillOversizedFileSkipped(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "huge"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hugeBody := "---\nname: huge-skill\ndescription: Too large\n---\n" + strings.Repeat("a", maxSkillFileBytes+1024)
+	if err := os.WriteFile(filepath.Join(dir, "huge", "SKILL.md"), []byte(hugeBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ok.md"), []byte("---\nname: ok-skill\ndescription: Small\n---\nHello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := Load("", dir)
+	if _, ok := Find(loaded, "huge-skill"); ok {
+		t.Fatal("oversized SKILL.md should have been skipped")
+	}
+	if _, ok := Find(loaded, "ok-skill"); !ok {
+		t.Fatal("normal skill should still load when another file is oversized")
+	}
+}
+
+func TestSkillFrontmatterDisableKeyVariantsAndLineEndings(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "kebab-case LF",
+			raw:  "---\nname: s1\ndisable-model-invocation: true\n---\nBody 1",
+		},
+		{
+			name: "camelCase CRLF",
+			raw:  "---\r\nname: s2\r\ndisableModelInvocation: TRUE\r\n---\r\nBody 2\r\nLine 2",
+		},
+		{
+			name: "snake_case CR-only",
+			raw:  "---\rname: s3\rdisable_model_invocation: true\r---\rBody 3\rLine 2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sk := parseSkillContent("id", tc.raw, "", "project")
+			if !sk.DisableModelInvocation {
+				t.Fatalf("expected DisableModelInvocation=true for %s, got %+v", tc.name, sk)
+			}
+			if strings.Contains(sk.Body, "\r") {
+				t.Fatalf("body still contains CR: %q", sk.Body)
+			}
+		})
+	}
+}

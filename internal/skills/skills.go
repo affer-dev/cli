@@ -3,13 +3,17 @@
 package skills
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 )
 
-const maxScanDepth = 6
+const (
+	maxScanDepth      = 6
+	maxSkillFileBytes = 256 << 10
+)
 
 // Skill is one discovered SKILL.md instruction module.
 type Skill struct {
@@ -143,8 +147,17 @@ func Find(list []Skill, name string) (Skill, bool) {
 }
 
 func parseSkillFile(root, path, source string) (Skill, bool) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return Skill{}, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || info.Size() > maxSkillFileBytes {
+		return Skill{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSkillFileBytes+1))
+	if err != nil || len(data) > maxSkillFileBytes {
 		return Skill{}, false
 	}
 	dir := filepath.Dir(path)
@@ -165,6 +178,13 @@ func parseSkillContent(id, raw, path, source string) Skill {
 	if name == "" {
 		name = id
 	}
+	disableVal := meta["disable-model-invocation"]
+	if disableVal == "" {
+		disableVal = meta["disable_model_invocation"]
+	}
+	if disableVal == "" {
+		disableVal = meta["disablemodelinvocation"]
+	}
 	return Skill{
 		ID:                     id,
 		Name:                   name,
@@ -172,12 +192,20 @@ func parseSkillContent(id, raw, path, source string) Skill {
 		Body:                   strings.TrimSpace(body),
 		Path:                   path,
 		Source:                 source,
-		DisableModelInvocation: strings.EqualFold(strings.TrimSpace(meta["disable-model-invocation"]), "true"),
+		DisableModelInvocation: strings.EqualFold(strings.TrimSpace(disableVal), "true"),
 	}
 }
 
+func stripBalancedQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 func splitFrontmatter(raw string) (map[string]string, string) {
-	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	norm := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(norm, "\n")
 	meta := map[string]string{}
 	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
@@ -188,7 +216,7 @@ func splitFrontmatter(raw string) (map[string]string, string) {
 					fl = strings.TrimSpace(fl)
 					if j := strings.Index(fl, ":"); j > 0 {
 						k := strings.ToLower(strings.TrimSpace(fl[:j]))
-						v := strings.Trim(strings.TrimSpace(fl[j+1:]), `"'`)
+						v := stripBalancedQuotes(fl[j+1:])
 						meta[k] = v
 					}
 				}
