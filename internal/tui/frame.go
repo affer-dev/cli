@@ -82,6 +82,79 @@ type frameStamp struct {
 	pricingUnknown     bool
 }
 
+// bodyCacheKey captures all inputs that determine the rendered banner +
+// conversation body lines. When unchanged (e.g. during scroll wheel ticks,
+// composer typing, or spinner ticks with no running tools), buildFrameMut
+// reuses the previously split bodyLines slice in O(1).
+type bodyCacheKey struct {
+	width        int
+	themeName    string
+	noColor      bool
+	rawMode      bool
+	hideThinking bool
+	modelRef     string
+	root         string
+	effort       string
+	introFrame   int
+	introActive  bool
+	spin         string
+	vm           *ViewModel
+	vmRev        uint64
+	vmMsgCount   int
+	vmNotice     string
+	vmError      string
+}
+
+func vmHasRunningTool(vm *ViewModel) bool {
+	if vm == nil {
+		return false
+	}
+	for i := len(vm.Messages) - 1; i >= 0; i-- {
+		for _, r := range vm.Messages[i].ToolRows {
+			if r.State == ToolRunning {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m model) currentBodyKey(t Theme, spin string) bodyCacheKey {
+	effort := ""
+	if ag, ok := m.app.Cfg.Agents["main"]; ok {
+		effort = ag.ReasoningEffort
+	}
+	introFrame := 0
+	if m.introActive {
+		introFrame = m.introFrame
+	}
+	activeSpin := ""
+	if spin != "" && vmHasRunningTool(m.app.VM) {
+		activeSpin = spin
+	}
+	key := bodyCacheKey{
+		width:        m.width,
+		themeName:    t.Palette.Name,
+		noColor:      t.NoColor,
+		rawMode:      m.app.IsRawMode(),
+		hideThinking: m.app.IsThinkingHidden(),
+		modelRef:     m.app.ModelRef(),
+		root:         m.app.Root,
+		effort:       effort,
+		introFrame:   introFrame,
+		introActive:  m.introActive,
+		spin:         activeSpin,
+		vm:           m.app.VM,
+	}
+	if m.app.VM != nil {
+		key.vmRev = m.app.VM.rev
+		key.vmMsgCount = len(m.app.VM.Messages)
+		key.vmNotice = m.app.VM.Notice
+		key.vmError = m.app.VM.Error
+	}
+	return key
+}
+
 // FrameSnapshot is an immutable, precomputed TUI frame built once per Update.
 // View() renders directly from this snapshot without recomputing layout,
 // visible message rows, status, or footer content.
@@ -261,23 +334,33 @@ func (m *model) buildFrameMut() *FrameSnapshot {
 	}
 
 	t := m.app.Theme
-	var topBuf strings.Builder
-	// Keep the welcome banner at the top of the scrollable transcript so
-	// scrolling up always reaches the header cleanly.
-	topBuf.WriteString(m.renderBanner(t))
 	spin := ""
 	if m.app.AnimationsEnabled() {
 		spin = spinnerFrames[m.spinner]
 	}
-	conv := RenderConversationCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
-	if conv != "" {
-		topBuf.WriteString("\n\n")
-		topBuf.WriteString(conv)
-	}
-	bodyStrRaw := strings.TrimSuffix(topBuf.String(), "\n")
 	var bodyLines []string
-	if bodyStrRaw != "" {
-		bodyLines = strings.Split(bodyStrRaw, "\n")
+	bodyKey := m.currentBodyKey(t, spin)
+	if m.renderCache != nil && m.renderCache.bodyValid && m.renderCache.bodyKey == bodyKey {
+		bodyLines = m.renderCache.bodyLines
+	} else {
+		var topBuf strings.Builder
+		// Keep the welcome banner at the top of the scrollable transcript so
+		// scrolling up always reaches the header cleanly.
+		topBuf.WriteString(m.renderBanner(t))
+		conv := RenderConversationCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
+		if conv != "" {
+			topBuf.WriteString("\n\n")
+			topBuf.WriteString(conv)
+		}
+		bodyStrRaw := strings.TrimSuffix(topBuf.String(), "\n")
+		if bodyStrRaw != "" {
+			bodyLines = strings.Split(bodyStrRaw, "\n")
+		}
+		if m.renderCache != nil {
+			m.renderCache.bodyKey = bodyKey
+			m.renderCache.bodyLines = bodyLines
+			m.renderCache.bodyValid = true
+		}
 	}
 
 	// Build footer prefix parts once and compute exact footer height.

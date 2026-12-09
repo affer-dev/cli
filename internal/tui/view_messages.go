@@ -10,8 +10,10 @@ import (
 // loopTickMsg wakes the UI loop to check whether a /loop interval fired.
 type loopTickMsg struct{}
 
+var loopTickInterval = time.Second
+
 func loopTick() tea.Cmd {
-	return tea.Tick(time.Second, func(time.Time) tea.Msg { return loopTickMsg{} })
+	return tea.Tick(loopTickInterval, func(time.Time) tea.Msg { return loopTickMsg{} })
 }
 
 type startupMsg struct {

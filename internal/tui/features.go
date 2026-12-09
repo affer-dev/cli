@@ -226,7 +226,7 @@ func parseLoopInterval(tok string) (time.Duration, string, string, error) {
 	case "h":
 		d = time.Duration(n * float64(time.Hour))
 	case "d":
-		d = time.Duration(n * float64(24 * time.Hour))
+		d = time.Duration(n * float64(24*time.Hour))
 	}
 	if d < 10*time.Second {
 		return 0, "", "", fmt.Errorf("interval too small (minimum 10s)")
@@ -270,7 +270,8 @@ func (a *App) LoopStatus() string {
 }
 
 // LoopDue reports the prompt to fire when the loop is due, advancing the
-// schedule. Returns ok=false when disabled or not yet due.
+// schedule. Returns ok=false when disabled, not yet due, or while the session
+// is busy (skipped fires are dropped while the schedule still advances).
 func (a *App) LoopDue() (string, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -282,6 +283,9 @@ func (a *App) LoopDue() (string, bool) {
 		return "", false
 	}
 	a.loopNext = now.Add(a.loopEvery)
+	if a.running || a.compacting || a.expanding {
+		return "", false
+	}
 	return a.loopPrompt, true
 }
 

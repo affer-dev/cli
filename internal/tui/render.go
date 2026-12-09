@@ -59,7 +59,8 @@ type renderCacheEntry struct {
 }
 
 // RenderCache caches styled message blocks keyed by content fingerprint so
-// 1,000+ line transcripts stay fast.
+// 1,000+ line transcripts stay fast, along with the split body lines for the
+// most recent frame so pure scroll/typing updates skip full transcript joins.
 type RenderCache struct {
 	entries  map[int]renderCacheEntry
 	prefixes map[int]renderCacheEntry
@@ -67,6 +68,10 @@ type RenderCache struct {
 	// A change resets the whole cache; spinnerFrame is per-row instead so
 	// spinner ticks don't invalidate every message.
 	cfg string
+
+	bodyKey   bodyCacheKey
+	bodyLines []string
+	bodyValid bool
 }
 
 // NewRenderCache returns an empty render cache.

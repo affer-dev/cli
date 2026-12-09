@@ -317,7 +317,7 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case loopTickMsg:
 		if prompt, ok := m.app.LoopDue(); ok {
 			m.app.Print("loop firing: " + previewLine(prompt, 60))
-			return m, m.startRun("[loop] " + prompt)
+			return m, tea.Batch(m.startRun("[loop] "+prompt), loopTick())
 		}
 		return m, loopTick()
 	case uiRequestMsg:
