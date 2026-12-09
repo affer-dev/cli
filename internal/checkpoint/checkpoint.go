@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,16 +53,13 @@ func SnapshotAfter(st *store.Store, sessionID, messageID, path string) (*schema.
 
 func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snapshot, error) {
 	path = filepath.Clean(path)
-	if info, err := os.Stat(path); err == nil && info.Size() > MaxSnapshotBytes {
-		return nil, nil
-	}
-	content, exists, err := readFileIfExists(path)
+	content, exists, tooLarge, err := readFileIfExists(path, MaxSnapshotBytes)
 	if err != nil {
 		return nil, err
 	}
-	// Only text is checkpointed: editing tools operate on text, and storing
-	// binary blobs in the snapshot column would bloat and corrupt rewinds.
-	if len(content) > MaxSnapshotBytes || !utf8.ValidString(content) {
+	// Only text within MaxSnapshotBytes is checkpointed: editing tools operate
+	// on text, and storing large or binary blobs would bloat and corrupt rewinds.
+	if tooLarge || !utf8.ValidString(content) {
 		return nil, nil
 	}
 	// Tool hooks do not need to know agent message IDs. Associate an otherwise
@@ -148,6 +146,12 @@ const (
 // the turn's own edits are kept and only later turns are undone. Unknown
 // checkpoint and message IDs are reported as errors rather than ignored.
 func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, sessionID, cutoffMessageID string) error {
+	switch mode {
+	case RewindCode, RewindConversation, RewindBoth:
+	default:
+		return fmt.Errorf("checkpoint: invalid rewind mode %q", mode)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -204,11 +208,6 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 	doCode := mode == RewindCode || mode == RewindBoth
 	doConv := mode == RewindConversation || mode == RewindBoth
 
-	if doCode {
-		if err := rewindFiles(st, root, sessionID, snaps, cutoffIdx); err != nil {
-			return err
-		}
-	}
 	if doConv {
 		if cutoffMsg == "" && checkpointID != "" && cutoffIdx < len(snaps) && snaps[cutoffIdx].MessageID != "" {
 			cutoffMsg = snaps[cutoffIdx].MessageID
@@ -216,6 +215,14 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 		if cutoffMsg == "" {
 			return fmt.Errorf("checkpoint: conversation rewind requires a message cutoff")
 		}
+	}
+
+	if doCode {
+		if err := rewindFiles(st, root, sessionID, snaps, cutoffIdx); err != nil {
+			return err
+		}
+	}
+	if doConv {
 		if err := st.DeleteMessagesAfter(sessionID, cutoffMsg); err != nil {
 			return err
 		}
@@ -314,7 +321,7 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 			}
 			continue
 		}
-		if cur, exists, err := readFileIfExists(full); err == nil && exists && cur == t.content {
+		if cur, exists, tooLarge, err := readFileIfExists(full, MaxSnapshotBytes); err == nil && exists && !tooLarge && cur == t.content {
 			continue // already in target state
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -402,7 +409,19 @@ func writeFileAtomicPreservePerm(full string, data []byte) error {
 	if err := os.Rename(tmpPath, full); err != nil {
 		_ = os.Chmod(full, 0o644)
 		if runtime.GOOS == "windows" {
-			_ = os.Remove(full)
+			// Windows os.Rename cannot replace an existing destination. Move
+			// the existing file aside instead of deleting it so a failed rename
+			// of tmpPath can roll back without data loss.
+			bak := fmt.Sprintf("%s.affer-rewind-%d.bak", full, time.Now().UnixNano())
+			if bakErr := os.Rename(full, bak); bakErr == nil {
+				if err2 := os.Rename(tmpPath, full); err2 != nil {
+					_ = os.Rename(bak, full)
+					return err2
+				}
+				_ = os.Remove(bak)
+				cleanup = false
+				return nil
+			}
 		}
 		if err2 := os.Rename(tmpPath, full); err2 != nil {
 			return err2
@@ -424,15 +443,33 @@ func resolvePath(root, p string) string {
 	return filepath.Join(root, p)
 }
 
-func readFileIfExists(path string) (string, bool, error) {
-	b, err := os.ReadFile(path)
+func readFileIfExists(path string, maxBytes int64) (content string, exists bool, tooLarge bool, err error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", false, nil
+			return "", false, false, nil
 		}
-		return "", false, fmt.Errorf("checkpoint: read %s: %w", path, err)
+		return "", false, false, fmt.Errorf("checkpoint: read %s: %w", path, err)
 	}
-	return string(b), true, nil
+	defer f.Close()
+	if maxBytes >= 0 {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+			return "", true, true, nil
+		}
+		b, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if readErr != nil {
+			return "", true, false, fmt.Errorf("checkpoint: read %s: %w", path, readErr)
+		}
+		if int64(len(b)) > maxBytes {
+			return "", true, true, nil
+		}
+		return string(b), true, false, nil
+	}
+	b, readErr := io.ReadAll(f)
+	if readErr != nil {
+		return "", true, false, fmt.Errorf("checkpoint: read %s: %w", path, readErr)
+	}
+	return string(b), true, false, nil
 }
 
 func shortPath(p string) string {

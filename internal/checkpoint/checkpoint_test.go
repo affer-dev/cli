@@ -356,3 +356,104 @@ func TestSnapshotSkipsOversizedAndBinary(t *testing.T) {
 		t.Fatalf("skipped files recorded %d snapshots", len(snaps))
 	}
 }
+
+func TestRewindInvalidModeReturnsError(t *testing.T) {
+	st, root := setup(t)
+	f := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(f, []byte("current"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m1")
+	sn, err := SnapshotBefore(st, "s1", "m1", f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte("modified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []RewindMode{"", "all", "invalid"} {
+		err := Rewind(st, root, bad, sn.ID, "s1", "m1")
+		if err == nil || !strings.Contains(err.Error(), "invalid rewind mode") {
+			t.Fatalf("Rewind(mode=%q) error = %v, want invalid rewind mode", bad, err)
+		}
+	}
+	if got, _ := readFile(t, f); got != "modified" {
+		t.Fatalf("invalid rewind mode must not touch files: got %q, want %q", got, "modified")
+	}
+}
+
+func TestRewindBothMissingMessageCutoffLeavesFilesUntouched(t *testing.T) {
+	st, root := setup(t)
+	f := filepath.Join(root, "doc.txt")
+	if err := os.WriteFile(f, []byte("v0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Take a snapshot with no messages in the session so MessageID remains empty.
+	sn, err := SnapshotBefore(st, "s1", "", f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn.MessageID != "" {
+		t.Fatalf("expected empty MessageID, got %q", sn.MessageID)
+	}
+	if err := os.WriteFile(f, []byte("v1-live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err = Rewind(st, root, RewindBoth, sn.ID, "s1", "")
+	if err == nil || !strings.Contains(err.Error(), "requires a message cutoff") {
+		t.Fatalf("RewindBoth without message cutoff error = %v, want message cutoff error", err)
+	}
+	if got, _ := readFile(t, f); got != "v1-live" {
+		t.Fatalf("failed RewindBoth mutated workspace file: got %q, want %q", got, "v1-live")
+	}
+}
+
+func TestReadFileIfExistsBounded(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(f, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, exists, tooLarge, err := readFileIfExists(f, 10)
+	if err != nil || !exists || tooLarge || got != "0123456789" {
+		t.Fatalf("exact-limit read = (%q, %v, %v, %v)", got, exists, tooLarge, err)
+	}
+
+	got, exists, tooLarge, err = readFileIfExists(f, 9)
+	if err != nil || !exists || !tooLarge || got != "" {
+		t.Fatalf("over-limit read = (%q, %v, %v, %v); want (\"\", true, true, nil)", got, exists, tooLarge, err)
+	}
+
+	got, exists, tooLarge, err = readFileIfExists(filepath.Join(dir, "missing.txt"), 10)
+	if err != nil || exists || tooLarge || got != "" {
+		t.Fatalf("missing read = (%q, %v, %v, %v); want (\"\", false, false, nil)", got, exists, tooLarge, err)
+	}
+}
+
+func TestRewindRestoresFileThatGrewPastMaxSnapshotBytes(t *testing.T) {
+	st, root := setup(t)
+	f := filepath.Join(root, "grow.txt")
+	if err := os.WriteFile(f, []byte("small-original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m1")
+	sn, err := SnapshotBefore(st, "s1", "m1", f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwrite with a file larger than MaxSnapshotBytes.
+	if err := os.WriteFile(f, bytes.Repeat([]byte("z"), MaxSnapshotBytes+64), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Rewind(st, root, RewindCode, sn.ID, "s1", ""); err != nil {
+		t.Fatalf("rewind oversized file: %v", err)
+	}
+	if got, _ := readFile(t, f); got != "small-original" {
+		t.Fatalf("restored content = %q, want %q", got, "small-original")
+	}
+}
