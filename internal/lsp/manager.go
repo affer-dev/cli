@@ -6,18 +6,37 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
-// Manager holds multiple named LSP server connections.
+const (
+	lspMaxRapidRestarts = 3
+	lspRestartWindow    = 60 * time.Second
+	lspRestartTimeout   = 5 * time.Second
+)
+
+type lspRestartState struct {
+	mu             sync.Mutex
+	recentRestarts []time.Time
+}
+
+// Manager holds multiple named LSP server connections with bounded auto-restart.
 type Manager struct {
-	mu    sync.Mutex
-	conns map[string]*Conn
-	root  string
+	mu       sync.Mutex
+	conns    map[string]*Conn
+	cfgs     map[string]ServerConfig
+	restarts map[string]*lspRestartState
+	root     string
 }
 
 // NewManager creates an empty manager rooted at root.
 func NewManager(root string) *Manager {
-	return &Manager{conns: map[string]*Conn{}, root: root}
+	return &Manager{
+		conns:    map[string]*Conn{},
+		cfgs:     map[string]ServerConfig{},
+		restarts: map[string]*lspRestartState{},
+		root:     root,
+	}
 }
 
 // StartAll connects every configured server concurrently.
@@ -26,6 +45,15 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 	m.mu.Lock()
 	if m.conns == nil {
 		m.conns = map[string]*Conn{}
+	}
+	if m.cfgs == nil {
+		m.cfgs = map[string]ServerConfig{}
+	}
+	if m.restarts == nil {
+		m.restarts = map[string]*lspRestartState{}
+	}
+	for _, cfg := range cfgs {
+		m.cfgs[cfg.Name] = cfg
 	}
 	m.mu.Unlock()
 	var errMu sync.Mutex
@@ -50,6 +78,106 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 	return errs
 }
 
+func (m *Manager) restartStateFor(name string) *lspRestartState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.restarts == nil {
+		m.restarts = map[string]*lspRestartState{}
+	}
+	rs, ok := m.restarts[name]
+	if !ok {
+		rs = &lspRestartState{}
+		m.restarts[name] = rs
+	}
+	return rs
+}
+
+// ensureAlive returns a live connection for name, transparently restarting a
+// crashed server from its stored ServerConfig within the bounded restart cap.
+func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
+	if cur != nil && cur.Alive() {
+		return cur, false
+	}
+	rs := m.restartStateFor(name)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+
+	m.mu.Lock()
+	if latest := m.conns[name]; latest != nil && latest != cur && latest.Alive() {
+		m.mu.Unlock()
+		return latest, true
+	}
+	cfg, ok := m.cfgs[name]
+	root := m.root
+	m.mu.Unlock()
+	if !ok {
+		return cur, false
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-lspRestartWindow)
+	kept := rs.recentRestarts[:0]
+	for _, ts := range rs.recentRestarts {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	rs.recentRestarts = kept
+	if len(rs.recentRestarts) >= lspMaxRapidRestarts {
+		if cur != nil {
+			_ = cur.Close()
+		}
+		return nil, false
+	}
+	rs.recentRestarts = append(rs.recentRestarts, now)
+
+	if cur != nil {
+		_ = cur.Close()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), lspRestartTimeout)
+	defer cancel()
+	fresh, err := StartWithRoot(ctx, cfg, root)
+	if err != nil {
+		m.mu.Lock()
+		if m.conns[name] == cur {
+			delete(m.conns, name)
+		}
+		m.mu.Unlock()
+		return nil, false
+	}
+	m.mu.Lock()
+	m.conns[name] = fresh
+	m.mu.Unlock()
+	return fresh, true
+}
+
+// liveConns returns all connections, restarting any dead configured servers
+// within the bounded restart cap.
+func (m *Manager) liveConns() (map[string]*Conn, map[string]bool) {
+	m.mu.Lock()
+	names := make(map[string]*Conn, len(m.conns)+len(m.cfgs))
+	for k := range m.cfgs {
+		names[k] = m.conns[k]
+	}
+	for k, v := range m.conns {
+		names[k] = v
+	}
+	m.mu.Unlock()
+
+	live := make(map[string]*Conn, len(names))
+	restarted := map[string]bool{}
+	for name, conn := range names {
+		if c, wasRestarted := m.ensureAlive(name, conn); c != nil {
+			live[name] = c
+			if wasRestarted {
+				restarted[name] = true
+			}
+		}
+	}
+	return live, restarted
+}
+
 // Conn returns the named connection, or nil.
 func (m *Manager) Conn(name string) *Conn {
 	m.mu.Lock()
@@ -68,23 +196,31 @@ func (m *Manager) Conns() map[string]*Conn {
 	return out
 }
 
-// DidOpenAll broadcasts didOpen to every server.
+// DidOpenAll broadcasts didOpen to every server, restarting dead ones first.
 func (m *Manager) DidOpenAll(uri, languageID, text string) {
-	for _, c := range m.Conns() {
+	conns, _ := m.liveConns()
+	for _, c := range conns {
 		_ = c.DidOpen(uri, languageID, text)
 	}
 }
 
-// DidChangeAll broadcasts didChange to every server.
+// DidChangeAll broadcasts didChange to every server, restarting dead ones and
+// re-opening the document on freshly restarted servers so diagnostics stay in sync.
 func (m *Manager) DidChangeAll(uri, newText string) {
-	for _, c := range m.Conns() {
+	conns, restarted := m.liveConns()
+	for name, c := range conns {
+		if restarted[name] {
+			_ = c.DidOpen(uri, "", newText)
+			continue
+		}
 		_ = c.DidChange(uri, newText)
 	}
 }
 
-// DidSaveAll broadcasts didSave to every server.
+// DidSaveAll broadcasts didSave to every server, restarting dead ones first.
 func (m *Manager) DidSaveAll(uri string) {
-	for _, c := range m.Conns() {
+	conns, _ := m.liveConns()
+	for _, c := range conns {
 		_ = c.DidSave(uri)
 	}
 }
@@ -108,7 +244,7 @@ func (m *Manager) Close() map[string]error {
 // <project_diagnostics> section listing all files with diagnostics, and a
 // <diagnostic_summary> count line.
 func (m *Manager) GetDiagnostics(path string) string {
-	conns := m.Conns()
+	conns, _ := m.liveConns()
 	names := make([]string, 0, len(conns))
 	for name := range conns {
 		names = append(names, name)

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/procenv"
 )
@@ -54,6 +55,8 @@ type Conn struct {
 
 	pending map[int64]chan rpcResult
 	pendMu  sync.Mutex
+	readErr error // set (under pendMu) once readLoop terminates
+	stderr  tailBuffer
 	seq     int64
 	seqMu   sync.Mutex
 	writeMu sync.Mutex
@@ -100,6 +103,69 @@ func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Cod
 
 var _ error = (*RPCError)(nil)
 
+const stderrTailBytes = 2048
+
+// tailBuffer retains the last stderrTailBytes written to it (UTF-8 safe, concurrency-safe).
+type tailBuffer struct {
+	mu   sync.Mutex
+	buf  []byte
+	done chan struct{} // closed when the stderr drainer reaches EOF
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if extra := len(t.buf) - stderrTailBytes; extra > 0 {
+		t.buf = append(t.buf[:0], t.buf[extra:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String(wait bool) string {
+	if wait && t.done != nil {
+		select {
+		case <-t.done:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := string(t.buf)
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(s, ""))
+}
+
+func (c *Conn) withStderr(err error, wait bool) error {
+	if err == nil || c.cmd == nil {
+		return err
+	}
+	if tail := c.stderr.String(wait); tail != "" {
+		return fmt.Errorf("%w\nserver stderr (last %d bytes max):\n%s", err, stderrTailBytes, tail)
+	}
+	return err
+}
+
+// Alive reports whether the LSP server connection is open and readLoop has not failed.
+func (c *Conn) Alive() bool {
+	if c == nil {
+		return false
+	}
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	return !c.closed && c.readErr == nil
+}
+
+// StderrTail returns the retained recent stderr output from the LSP server.
+func (c *Conn) StderrTail() string {
+	if c == nil {
+		return ""
+	}
+	return c.stderr.String(false)
+}
+
 // Start spawns the server process and performs the initialize handshake.
 func Start(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 	return StartWithRoot(ctx, cfg, "")
@@ -137,15 +203,12 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 	c.cmd = cmd
 	c.stdin = stdin
 	c.stdout = bufio.NewReaderSize(stdout, 1024*1024)
-	// Background stderr drainer: keep the pipe from filling and blocking the server.
+	// Background stderr drainer: capture bounded tail for diagnostics while keeping pipe drained.
 	if stderr != nil {
+		c.stderr.done = make(chan struct{})
 		go func() {
-			buf := make([]byte, 4096)
-			for {
-				if _, err := stderr.Read(buf); err != nil {
-					return
-				}
-			}
+			_, _ = io.Copy(&c.stderr, stderr)
+			close(c.stderr.done)
 		}()
 	}
 	go c.readLoop()
@@ -159,6 +222,9 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 		},
 	}); err != nil {
 		c.Close()
+		if !strings.Contains(err.Error(), "server stderr") {
+			err = c.withStderr(err, true)
+		}
 		return nil, fmt.Errorf("lsp initialize %q: %w", cfg.Name, err)
 	}
 	// initialized notification (per LSP spec, after receiving initialize result)
@@ -316,6 +382,9 @@ func (c *Conn) SetRoot(root string) {
 
 func (c *Conn) failPending(err error) {
 	c.pendMu.Lock()
+	if c.readErr == nil {
+		c.readErr = err
+	}
 	for id, ch := range c.pending {
 		ch <- rpcResult{connErr: err}
 		delete(c.pending, id)
@@ -343,18 +412,23 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 		c.pendMu.Unlock()
 		return nil, fmt.Errorf("connection closed")
 	}
+	if c.readErr != nil {
+		rerr := c.readErr
+		c.pendMu.Unlock()
+		return nil, c.withStderr(rerr, true)
+	}
 	c.pending[id] = ch
 	c.pendMu.Unlock()
 	if err := c.writeFrame(body); err != nil {
 		c.pendMu.Lock()
 		delete(c.pending, id)
 		c.pendMu.Unlock()
-		return nil, err
+		return nil, c.withStderr(err, true)
 	}
 	select {
 	case r := <-ch:
 		if r.connErr != nil {
-			return nil, r.connErr
+			return nil, c.withStderr(r.connErr, true)
 		}
 		if r.err != nil {
 			return nil, r.err
@@ -381,8 +455,22 @@ func (c *Conn) writeFrame(body []byte) error {
 }
 
 func (c *Conn) notify(method string, params any) error {
+	c.pendMu.Lock()
+	if c.closed {
+		c.pendMu.Unlock()
+		return fmt.Errorf("connection closed")
+	}
+	if c.readErr != nil {
+		rerr := c.readErr
+		c.pendMu.Unlock()
+		return c.withStderr(rerr, true)
+	}
+	c.pendMu.Unlock()
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
-	return c.writeFrame(body)
+	if err := c.writeFrame(body); err != nil {
+		return c.withStderr(err, true)
+	}
+	return nil
 }
 
 // languageIDs maps file extension -> LSP languageId.
@@ -557,7 +645,8 @@ func (c *Conn) Close() error {
 		id := c.nextID()
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": nil})
 		_ = c.writeFrame(body)
-		_ = c.notify("exit", nil)
+		exitBody, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "exit", "params": nil})
+		_ = c.writeFrame(exitBody)
 		c.writeMu.Lock()
 		_ = c.stdin.Close()
 		c.writeMu.Unlock()
@@ -573,6 +662,12 @@ func (c *Conn) Close() error {
 				procenv.KillTree(c.cmd)
 			}
 			err = <-waitDone
+		}
+	}
+	if c.stderr.done != nil {
+		select {
+		case <-c.stderr.done:
+		case <-time.After(250 * time.Millisecond):
 		}
 	}
 	return err
