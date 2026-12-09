@@ -30,13 +30,25 @@ func (c *CLI) cmdModels(args []string) int {
 				return ExitUsage
 			}
 			i++
-			provider = args[i]
+			provider = strings.ToLower(strings.TrimSpace(args[i]))
+			if provider == "" {
+				fmt.Fprintln(c.err(), "affer models: --provider requires a non-empty value")
+				return ExitUsage
+			}
+		case strings.HasPrefix(a, "--provider="):
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--provider=")))
+			if provider == "" {
+				fmt.Fprintln(c.err(), "affer models: --provider requires a non-empty value")
+				return ExitUsage
+			}
 		case a == "--all":
 			all = true
 		case a == "--json":
 			asJSON = true
 		case a == "--refresh":
 			refresh = true
+		case a == "--offline":
+			c.Offline = true
 		default:
 			fmt.Fprintf(c.err(), "affer models: unknown flag %q\n", a)
 			return ExitUsage
@@ -64,22 +76,30 @@ func (c *CLI) cmdModels(args []string) int {
 	}
 	// Configured custom IDs are discoverable even when the provider has no
 	// builtin catalog entry. Their price remains explicitly unknown.
-	if provider != "" {
-		if p := cfg.Providers[provider]; p != nil {
-			for _, id := range p.Models {
-				id = strings.TrimSpace(id)
-				if id == "" {
-					continue
-				}
-				if pref, bare := ai.ParseModelRef(id); pref == provider && bare != "" {
-					id = bare
-				}
-				ref := provider + "/" + id
-				if _, ok := catalog[ref]; !ok {
-					catalog[ref] = schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
-				}
+	injectProviderModels := func(name string, p *config.ProviderConfig, skipDisabled bool) {
+		if p == nil || (skipDisabled && p.Disabled) {
+			return
+		}
+		for _, id := range p.Models {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if pref, bare := ai.ParseModelRef(id); pref == name && bare != "" {
+				id = bare
+			}
+			ref := name + "/" + id
+			if _, ok := catalog[ref]; !ok {
+				catalog[ref] = schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
 			}
 		}
+	}
+	if all {
+		for _, name := range sortedKeys(cfg.Providers) {
+			injectProviderModels(name, cfg.Providers[name], true)
+		}
+	} else if provider != "" {
+		injectProviderModels(provider, cfg.Providers[provider], false)
 	}
 	if refresh && (cfg.Offline || c.Offline) && provider != "" {
 		baseURL := aiProviderConfig(provider, cfg.Providers[provider], cfg.Data.Directory).BaseURL
@@ -150,7 +170,11 @@ func (c *CLI) cmdModels(args []string) int {
 // fetchCatalog attempts a live /models fetch from the provider; failures
 // are non-fatal (offline environments fall back to builtins).
 func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schema.ModelPrice {
-	auth, _ := config.LoadAuth(paths.AuthPath())
+	authPath := paths.AuthPath()
+	auth, _ := config.LoadAuth(authPath)
+	if auth == nil {
+		auth = config.AuthStore{}
+	}
 	var provCfg *config.ProviderConfig
 	if cfg != nil {
 		provCfg = cfg.Providers[provider]
@@ -160,7 +184,7 @@ func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schem
 		return nil
 	}
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
-		if rr := config.ResolveKey(provider, cfg, auth, paths.AuthPath()); rr.Key != "" {
+		if rr := config.ResolveKey(provider, cfg, auth, authPath); rr.Key != "" {
 			aiCfg.APIKey = rr.Key
 		}
 	}

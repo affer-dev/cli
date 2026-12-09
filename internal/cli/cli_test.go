@@ -817,3 +817,92 @@ func TestDoctorReliabilityAndOffline(t *testing.T) {
 		t.Errorf("concurrent doctor failed: %s", msg)
 	}
 }
+
+func TestModelsFlagsAndCustomProviders(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	t.Setenv("NO_COLOR", "1")
+
+	// 1. --provider=openai and --provider=OpenAI list OpenAI models; --provider= returns ExitUsage.
+	for _, flag := range []string{"--provider=openai", "--provider=OpenAI"} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"models", flag})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("models %s failed code=%d err=%q", flag, code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "openai/") {
+			t.Fatalf("models %s missing openai/ entries:\n%s", flag, out.String())
+		}
+	}
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"models", "--provider="})
+		if code := c.Run(); code != ExitUsage {
+			t.Fatalf("models --provider= code=%d want %d (err=%q)", code, ExitUsage, errOut.String())
+		}
+	}
+
+	// 2. --all --json includes custom models configured across multiple non-disabled providers.
+	cfgPath := filepath.Join(tmp, "custom-models.json")
+	cfgJSON := `{
+  "providers": {
+    "custom-a": {
+      "type": "openai-compatible",
+      "baseURL": "https://a.example/v1",
+      "models": ["model-alpha"]
+    },
+    "custom-b": {
+      "type": "openai-compatible",
+      "baseURL": "https://b.example/v1",
+      "models": ["custom-b/model-beta"]
+    },
+    "custom-disabled": {
+      "type": "openai-compatible",
+      "baseURL": "https://c.example/v1",
+      "disabled": true,
+      "models": ["model-hidden"]
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+			"--config", cfgPath, "models", "--all", "--json",
+		})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("models --all --json code=%d err=%q", code, errOut.String())
+		}
+		var catalog map[string]any
+		if err := json.Unmarshal([]byte(out.String()), &catalog); err != nil {
+			t.Fatalf("invalid models JSON: %v\n%s", err, out.String())
+		}
+		if _, ok := catalog["custom-a/model-alpha"]; !ok {
+			t.Fatalf("missing custom-a/model-alpha in --all catalog")
+		}
+		if _, ok := catalog["custom-b/model-beta"]; !ok {
+			t.Fatalf("missing custom-b/model-beta in --all catalog")
+		}
+		if _, ok := catalog["custom-disabled/model-hidden"]; ok {
+			t.Fatalf("disabled provider model leaked into --all catalog")
+		}
+	}
+
+	// 3. --provider=openai --refresh --offline fails with ExitError blocking remote refresh.
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+			"models", "--provider=openai", "--refresh", "--offline",
+		})
+		if code := c.Run(); code != ExitError {
+			t.Fatalf("models --refresh --offline code=%d want %d (out=%q err=%q)", code, ExitError, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "blocked") {
+			t.Fatalf("expected blocked message on --refresh --offline, got %q", errOut.String())
+		}
+	}
+}
