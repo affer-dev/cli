@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,6 +24,8 @@ const (
 
 	// MaxProjectMemoryEntries caps how many durable notes a single project stores.
 	MaxProjectMemoryEntries = 50
+
+	maxProjectMemoryReadBytes = 64 * 1024
 
 	projectMemoryHeader = "# Project Memory\n\n"
 )
@@ -162,7 +165,9 @@ func (s *ProjectMemoryStore) Forget(selector string) (string, error) {
 		return "", ErrMemoryNotFound
 	}
 	removed := entries[idx]
-	remaining := append(entries[:idx], entries[idx+1:]...)
+	remaining := make([]string, 0, len(entries)-1)
+	remaining = append(remaining, entries[:idx]...)
+	remaining = append(remaining, entries[idx+1:]...)
 	if len(remaining) == 0 {
 		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 			return "", err
@@ -221,15 +226,30 @@ func (s *ProjectMemoryStore) Render() string {
 }
 
 func (s *ProjectMemoryStore) readLocked() ([]string, error) {
-	raw, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxProjectMemoryReadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxProjectMemoryReadBytes {
+		raw = raw[:maxProjectMemoryReadBytes]
+		for len(raw) > 0 && !utf8.Valid(raw) {
+			raw = raw[:len(raw)-1]
+		}
+		if nl := strings.LastIndexByte(string(raw), '\n'); nl >= 0 {
+			raw = raw[:nl]
+		}
+	}
 	var entries []string
-	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+	norm := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
+	for _, line := range strings.Split(norm, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "- ") {
 			note := normalizeMemoryNote(strings.TrimPrefix(trimmed, "- "))
@@ -270,12 +290,21 @@ func (s *ProjectMemoryStore) writeAtomicLocked(content string) error {
 	}
 	_ = os.Chmod(tmpPath, 0o600)
 	if err := os.Rename(tmpPath, s.path); err != nil {
-		// Windows os.Rename may fail if destination exists; remove and retry.
+		// Windows os.Rename may fail if destination exists; move existing file
+		// to a backup path first so a failed retry never loses user memories.
 		if runtime.GOOS == "windows" {
-			_ = os.Remove(s.path)
+			backupPath := s.path + ".bak"
+			_ = os.Remove(backupPath)
+			backedUp := os.Rename(s.path, backupPath) == nil
 			if rerr := os.Rename(tmpPath, s.path); rerr == nil {
+				if backedUp {
+					_ = os.Remove(backupPath)
+				}
 				cleanup = false
 				return nil
+			}
+			if backedUp {
+				_ = os.Rename(backupPath, s.path)
 			}
 		}
 		return err

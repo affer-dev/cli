@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestProjectMemoryPersistenceCRUDAndIsolation(t *testing.T) {
@@ -150,4 +151,111 @@ func TestProjectMemoryConcurrentAtomicWrites(t *testing.T) {
 	if len(items) != 12 {
 		t.Fatalf("expected 12 persisted notes, got %d: %#v", len(items), items)
 	}
+}
+
+func TestProjectMemoryBoundedOversizedFileReadAndRender(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	if err := os.MkdirAll(filepath.Dir(st.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Construct a >128 KiB file with UTF-8 entries.
+	var b strings.Builder
+	b.WriteString(projectMemoryHeader)
+	for i := 1; i <= 1500; i++ {
+		fmt.Fprintf(&b, "- note %04d: café %s\n", i, strings.Repeat("x", 90))
+	}
+	if b.Len() <= maxProjectMemoryReadBytes {
+		t.Fatalf("test file size %d should exceed maxProjectMemoryReadBytes (%d)", b.Len(), maxProjectMemoryReadBytes)
+	}
+	if err := os.WriteFile(st.Path(), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := st.List()
+	if err != nil {
+		t.Fatalf("List on oversized file failed: %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected bounded entries from oversized file")
+	}
+	if len(entries) >= 1500 {
+		t.Fatalf("expected bounded read to stop before all 1500 lines, got %d", len(entries))
+	}
+
+	rendered := st.Render()
+	if len(rendered) > MaxProjectMemoryBytes {
+		t.Fatalf("Render() length %d exceeds MaxProjectMemoryBytes (%d)", len(rendered), MaxProjectMemoryBytes)
+	}
+	if !utf8.ValidString(rendered) {
+		t.Fatal("Render() produced invalid UTF-8")
+	}
+	if !strings.Contains(rendered, "note 0001: café") {
+		t.Fatalf("Render() missing first entry: %q", rendered)
+	}
+}
+
+func TestProjectMemoryForgetNoCorruptionAndConcurrentCRUD(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	for _, note := range []string{"alpha one", "beta two", "gamma three", "delta four"} {
+		if _, err := st.Add(note); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Forget middle by index and verify adjacent entries remain intact.
+	removed, err := st.Forget("2")
+	if err != nil || removed != "beta two" {
+		t.Fatalf("Forget(2) = (%q, %v), want (beta two, nil)", removed, err)
+	}
+	got, err := st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"alpha one", "gamma three", "delta four"}
+	if len(got) != len(want) {
+		t.Fatalf("List() = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("List()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Forget by case-insensitive substring.
+	removed, err = st.Forget("GAMMA")
+	if err != nil || removed != "gamma three" {
+		t.Fatalf("Forget(GAMMA) = (%q, %v), want (gamma three, nil)", removed, err)
+	}
+	got, err = st.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "alpha one" || got[1] != "delta four" {
+		t.Fatalf("List() after substring forget = %#v", got)
+	}
+
+	// Concurrent Add / Forget / List / Render under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				tag := fmt.Sprintf("worker-%d-item-%d", id, i)
+				_, _ = st.Add(tag)
+				_, _ = st.List()
+				_ = st.Render()
+				if i%2 == 0 {
+					_, _ = st.Forget(tag)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
