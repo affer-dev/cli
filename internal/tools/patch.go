@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/affer-dev/affer/internal/paths"
 )
@@ -70,26 +72,45 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			return ops, nil
 		case !in:
 			continue
-		case strings.HasPrefix(ln, "*** Update File: "):
+		case strings.HasPrefix(ln, "*** Update File:"):
 			flushChunk()
 			anchor = ""
-			ops = append(ops, PatchOp{Kind: "update", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Update File: "))})
+			p := strings.TrimSpace(strings.TrimPrefix(ln, "*** Update File:"))
+			if p == "" {
+				return nil, fmt.Errorf("empty path in *** Update File: header")
+			}
+			ops = append(ops, PatchOp{Kind: "update", Path: p})
 			cur = &ops[len(ops)-1]
-		case strings.HasPrefix(ln, "*** Add File: "):
+		case strings.HasPrefix(ln, "*** Add File:"):
 			flushChunk()
 			anchor = ""
-			ops = append(ops, PatchOp{Kind: "add", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Add File: "))})
+			p := strings.TrimSpace(strings.TrimPrefix(ln, "*** Add File:"))
+			if p == "" {
+				return nil, fmt.Errorf("empty path in *** Add File: header")
+			}
+			ops = append(ops, PatchOp{Kind: "add", Path: p})
 			cur = &ops[len(ops)-1]
-		case strings.HasPrefix(ln, "*** Delete File: "):
+		case strings.HasPrefix(ln, "*** Delete File:"):
 			flushChunk()
 			anchor = ""
-			ops = append(ops, PatchOp{Kind: "delete", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Delete File: "))})
+			p := strings.TrimSpace(strings.TrimPrefix(ln, "*** Delete File:"))
+			if p == "" {
+				return nil, fmt.Errorf("empty path in *** Delete File: header")
+			}
+			ops = append(ops, PatchOp{Kind: "delete", Path: p})
 			cur = &ops[len(ops)-1]
-		case strings.HasPrefix(ln, "*** Move to: "):
+		case strings.HasPrefix(ln, "*** Move to:"):
 			if cur == nil {
 				return nil, fmt.Errorf("move-to without a preceding file header")
 			}
-			cur.MoveTo = strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to: "))
+			if cur.Kind != "update" {
+				return nil, fmt.Errorf("move-to is only valid after *** Update File: header, got %s", cur.Kind)
+			}
+			p := strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to:"))
+			if p == "" {
+				return nil, fmt.Errorf("empty path in *** Move to: header")
+			}
+			cur.MoveTo = p
 		case ln == "*** End of File":
 			atEnd = true
 		case strings.HasPrefix(ln, "@@"):
@@ -286,7 +307,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				moveSrc = abs
 			}
 			updated := orig
-			for _, ch := range op.Chunks {
+			for hunkIdx, ch := range op.Chunks {
 				oldNeedle := ch.Old
 				searchStart := 0
 				if ch.Anchor != "" {
@@ -307,18 +328,25 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				if oldNeedle == "" && ch.AtEnd {
 					searchStart = len(updated)
 				}
-				start, end, count := findPatchMatch(updated[searchStart:], oldNeedle, ch.AtEnd)
-				if count == 0 {
+				matches := findPatchMatches(updated[searchStart:], oldNeedle, ch.AtEnd)
+				if len(matches) == 0 {
 					// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
-					start, end, count = findFuzzedPatchMatch(updated[searchStart:], ch.Old, ch.AtEnd)
-					if count == 0 {
-						return "", fmt.Errorf("patch context not found in %s; re-read the target lines and include unique context (LF/CRLF differences are already tolerated)", op.Path)
+					matches = findFuzzedPatchMatches(updated[searchStart:], ch.Old, ch.AtEnd)
+					if len(matches) == 0 {
+						return "", fmt.Errorf("%s", diagnosePatchMismatch(updated, searchStart, ch.Old, hunkIdx+1, op.Path))
 					}
 				}
-				start, end = start+searchStart, end+searchStart
-				if count > 1 {
-					return "", fmt.Errorf("patch context matches %d times in %s (ambiguous)", count, op.Path)
+				if len(matches) > 1 {
+					lineNums := make([]int, len(matches))
+					for i, m := range matches {
+						lineNums[i] = 1 + strings.Count(updated[:searchStart+m.start], "\n")
+					}
+					return "", fmt.Errorf(
+						"patch hunk %d context matches %d times in %s (lines %s — add @@ <anchor> or more surrounding context)",
+						hunkIdx+1, len(matches), op.Path, formatLineList(lineNums, 5),
+					)
 				}
+				start, end := matches[0].start+searchStart, matches[0].end+searchStart
 				repl := replacementEndings(updated, start, end, ch.New)
 				if ch.New == "" && oldNeedle != "" {
 					// A deletion removes whole lines, including the final EOL
@@ -419,7 +447,15 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				rollback()
 				return "", err
 			}
-			if err := writeFileAtomic(p.path, []byte(p.content), 0o644); err != nil {
+			mode := os.FileMode(0o644)
+			if p.moveSrc != "" {
+				if meta := metas[p.moveSrc]; !meta.isLink && meta.mode != 0 {
+					mode = meta.mode
+				}
+			} else if meta := metas[p.path]; !meta.isLink && meta.mode != 0 {
+				mode = meta.mode
+			}
+			if err := writeFileAtomic(p.path, []byte(p.content), mode); err != nil {
 				rollback()
 				return "", err
 			}
@@ -448,8 +484,16 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 }
 
 func findPatchMatch(doc, needle string, atEnd ...bool) (int, int, int) {
+	matches := findPatchMatches(doc, needle, atEnd...)
+	if len(matches) == 0 {
+		return 0, 0, 0
+	}
+	return matches[0].start, matches[0].end, len(matches)
+}
+
+func findPatchMatches(doc, needle string, atEnd ...bool) []textMatch {
 	if needle == "" {
-		return 0, 0, 1
+		return []textMatch{{start: 0, end: 0}}
 	}
 	var matches []textMatch
 	for _, m := range textMatches(doc, needle) {
@@ -460,19 +504,24 @@ func findPatchMatch(doc, needle string, atEnd ...bool) (int, int, int) {
 			matches = append(matches, m)
 		}
 	}
+	return matches
+}
+
+func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
+	matches := findFuzzedPatchMatches(doc, rawOld, atEnd...)
 	if len(matches) == 0 {
 		return 0, 0, 0
 	}
 	return matches[0].start, matches[0].end, len(matches)
 }
 
-// findFuzzedPatchMatch performs line-level whitespace fuzzing (levels 1 and 2)
+// findFuzzedPatchMatches performs line-level whitespace fuzzing (levels 1 and 2)
 // and returns exact byte offsets in doc so indentation/endings outside the span stay intact.
-func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
+func findFuzzedPatchMatches(doc, rawOld string, atEnd ...bool) []textMatch {
 	oldNorm := strings.ReplaceAll(rawOld, "\r\n", "\n")
 	oldLines := strings.Split(oldNorm, "\n")
 	if len(oldLines) == 0 {
-		return 0, 0, 0
+		return nil
 	}
 	type lineSpan struct {
 		start int
@@ -499,9 +548,9 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 		pos = nextPos
 	}
 	if len(oldLines) > len(docLines) {
-		return 0, 0, 0
+		return nil
 	}
-	matchWith := func(norm func(string) string) (int, int, int) {
+	matchWith := func(norm func(string) string) []textMatch {
 		normDoc := make([]string, len(docLines))
 		for i := range docLines {
 			normDoc[i] = norm(docLines[i].raw)
@@ -510,7 +559,7 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 		for k := range oldLines {
 			normOld[k] = norm(oldLines[k])
 		}
-		firstStart, firstEnd, count := 0, 0, 0
+		var matches []textMatch
 		for i := 0; i <= len(docLines)-len(oldLines); i++ {
 			if !patchAtEnd(doc[docLines[i+len(oldLines)-1].end:], atEnd) {
 				continue
@@ -523,21 +572,178 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 				}
 			}
 			if ok {
-				if count == 0 {
-					firstStart = docLines[i].start
-					firstEnd = docLines[i+len(oldLines)-1].end
-				}
-				count++
+				matches = append(matches, textMatch{
+					start: docLines[i].start,
+					end:   docLines[i+len(oldLines)-1].end,
+				})
 			}
 		}
-		return firstStart, firstEnd, count
+		return matches
 	}
 	// Fuzz level 1: trailing whitespace.
-	if s, e, c := matchWith(func(l string) string { return strings.TrimRight(l, " \t") }); c > 0 {
-		return s, e, c
+	if m := matchWith(func(l string) string { return strings.TrimRight(l, " \t") }); len(m) > 0 {
+		return m
 	}
 	// Fuzz level 2: leading and trailing whitespace.
 	return matchWith(strings.TrimSpace)
+}
+
+func formatLineList(lines []int, maxShown int) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	limit := len(lines)
+	truncated := false
+	if maxShown > 0 && limit > maxShown {
+		limit = maxShown
+		truncated = true
+	}
+	parts := make([]string, 0, limit+1)
+	for _, n := range lines[:limit] {
+		parts = append(parts, strconv.Itoa(n))
+	}
+	if truncated {
+		parts = append(parts, "...")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
+}
+
+func patchTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			cur.WriteRune(unicode.ToLower(r))
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func diagnosePatchMismatch(doc string, searchStart int, rawOld string, hunkNum int, path string) string {
+	oldNorm := strings.ReplaceAll(rawOld, "\r\n", "\n")
+	searchedLine := ""
+	for _, ln := range strings.Split(oldNorm, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			searchedLine = t
+			break
+		}
+	}
+	var b strings.Builder
+	if searchedLine != "" {
+		fmt.Fprintf(&b, "patch hunk %d context not found in %s (first searched line: %q)", hunkNum, path, truncateRunes(searchedLine, 100))
+	} else {
+		fmt.Fprintf(&b, "patch hunk %d context not found in %s", hunkNum, path)
+	}
+
+	if searchedLine != "" && doc != "" {
+		docNorm := strings.ReplaceAll(doc, "\r\n", "\n")
+		docLines := strings.Split(docNorm, "\n")
+		startLine := strings.Count(doc[:searchStart], "\n")
+		if startLine < 0 {
+			startLine = 0
+		}
+		if startLine > len(docLines) {
+			startLine = len(docLines)
+		}
+
+		needleToks := patchTokens(searchedLine)
+		needleSet := make(map[string]struct{}, len(needleToks))
+		for _, t := range needleToks {
+			needleSet[t] = struct{}{}
+		}
+		scoreLine := func(line string) float64 {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				return 0
+			}
+			if strings.EqualFold(trimmed, searchedLine) {
+				return 1.0
+			}
+			if len(needleSet) == 0 {
+				return 0
+			}
+			lineToks := patchTokens(trimmed)
+			if len(lineToks) == 0 {
+				return 0
+			}
+			seen := make(map[string]struct{}, len(lineToks))
+			shared := 0
+			for _, t := range lineToks {
+				if _, ok := needleSet[t]; ok {
+					if _, dup := seen[t]; !dup {
+						seen[t] = struct{}{}
+						shared++
+					}
+				}
+			}
+			if shared == 0 {
+				return 0
+			}
+			if shared < 2 && !(len(needleSet) == 1 && len(needleToks[0]) >= 4) {
+				return 0
+			}
+			score := float64(shared) / float64(len(needleSet))
+			if score < 0.5 {
+				return 0
+			}
+			return score * 0.9 // keep below exact case-insensitive match
+		}
+
+		bestIdx := -1
+		bestScore := 0.0
+		scanRange := func(lo, hi int) {
+			for i := lo; i < hi; i++ {
+				if sc := scoreLine(docLines[i]); sc > bestScore {
+					bestScore = sc
+					bestIdx = i
+				}
+			}
+		}
+		scanRange(startLine, len(docLines))
+		if bestIdx < 0 && startLine > 0 {
+			scanRange(0, startLine)
+		}
+		if bestIdx >= 0 {
+			lo := bestIdx - 2
+			if lo < 0 {
+				lo = 0
+			}
+			hi := bestIdx + 2
+			if hi >= len(docLines) {
+				hi = len(docLines) - 1
+			}
+			fmt.Fprintf(&b, "\nnearest region in %s:", path)
+			for i := lo; i <= hi; i++ {
+				fmt.Fprintf(&b, "\n  %d: %s", i+1, truncateRunes(docLines[i], 120))
+			}
+		}
+	}
+
+	b.WriteString("; re-read the target lines and include unique context (LF/CRLF differences are already tolerated)")
+	return b.String()
 }
 
 func patchAtEnd(tail string, atEnd []bool) bool {
