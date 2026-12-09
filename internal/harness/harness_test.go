@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -130,5 +131,51 @@ func TestDefaultBasePromptCompactTokenBudget(t *testing.T) {
 		if !strings.Contains(strings.ToLower(DefaultBasePrompt), strings.ToLower(want)) {
 			t.Errorf("DefaultBasePrompt missing core guidance %q", want)
 		}
+	}
+}
+
+func TestLoadIgnoresOversizedHarnessFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "harness")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oversized := strings.Repeat("A", maxHarnessFileBytes+1024)
+	if err := os.WriteFile(filepath.Join(dir, "base.md"), []byte(oversized), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec := Load(dir, "")
+	if spec.Base != DefaultBasePrompt {
+		t.Fatalf("expected oversized base.md to be ignored and fall back to DefaultBasePrompt")
+	}
+}
+
+func TestScaffoldNoOverwriteConcurrentPreservesExisting(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "harness")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	custom := "CUSTOM BASE CONTENT\n"
+	if err := os.WriteFile(filepath.Join(dir, "base.md"), []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := Scaffold(dir, false); err != nil {
+				t.Errorf("concurrent Scaffold failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	got, err := os.ReadFile(filepath.Join(dir, "base.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != custom {
+		t.Fatalf("existing base.md was overwritten: got %q, want %q", string(got), custom)
 	}
 }

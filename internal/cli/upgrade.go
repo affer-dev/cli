@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -61,6 +62,7 @@ func fetchLatestRelease() string {
 		return ""
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "affer/"+Version)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -132,9 +134,9 @@ func parseSemver(s string) (semverParts, bool) {
 		if part == "" || !allDigits(part) {
 			return p, false
 		}
-		n := 0
-		for _, ch := range part {
-			n = n*10 + int(ch-'0')
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return p, false
 		}
 		p.nums[i] = n
 	}
@@ -167,13 +169,8 @@ func comparePrerelease(a, b string) int {
 		bNum := allDigits(bs[i])
 		switch {
 		case aNum && bNum:
-			x := atoi(as[i])
-			y := atoi(bs[i])
-			if x != y {
-				if x < y {
-					return -1
-				}
-				return 1
+			if c := compareDecimalStrings(as[i], bs[i]); c != 0 {
+				return c
 			}
 		case aNum && !bNum:
 			return -1 // numeric identifiers sort below alphanumeric
@@ -198,10 +195,23 @@ func comparePrerelease(a, b string) int {
 	}
 }
 
-func atoi(s string) int {
-	n := 0
-	for _, ch := range s {
-		n = n*10 + int(ch-'0')
+// compareDecimalStrings compares two non-empty ASCII digit strings numerically
+// without integer overflow.
+func compareDecimalStrings(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
 	}
-	return n
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
 }

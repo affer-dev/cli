@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -280,21 +281,45 @@ func Scaffold(dir string, overwrite bool) ([]string, error) {
 			return written, err
 		}
 		if !overwrite {
-			if _, err := os.Stat(dst); err == nil {
-				continue
+			fh, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			if err != nil {
+				if os.IsExist(err) {
+					continue
+				}
+				return written, err
 			}
-		}
-		if err := os.WriteFile(dst, []byte(f.content), 0o644); err != nil {
-			return written, err
+			_, werr := fh.WriteString(f.content)
+			cerr := fh.Close()
+			if werr != nil {
+				return written, werr
+			}
+			if cerr != nil {
+				return written, cerr
+			}
+		} else {
+			if err := os.WriteFile(dst, []byte(f.content), 0o644); err != nil {
+				return written, err
+			}
 		}
 		written = append(written, dst)
 	}
 	return written, nil
 }
 
+const maxHarnessFileBytes = 256 << 10
+
 func readHarnessFile(path string) (string, bool) {
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() > maxHarnessFileBytes {
+		return "", false
+	}
+	f, err := os.Open(path)
 	if err != nil {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxHarnessFileBytes+1))
+	_ = f.Close()
+	if err != nil || len(data) > maxHarnessFileBytes {
 		return "", false
 	}
 	return stripCommentsAndTrim(string(data)), true
