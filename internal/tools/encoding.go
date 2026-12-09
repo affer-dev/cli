@@ -129,17 +129,32 @@ func (f textFormat) encode(text string) ([]byte, error) {
 	return append(append([]byte(nil), f.bom...), data...), nil
 }
 func (c *Context) noteEncoding(path, name string) {
+	c.noteEncodingKey(paths.CanonicalPath(path), name)
+}
+
+func (c *Context) noteEncodingKey(key, name string) {
+	if c == nil {
+		return
+	}
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
 	if c.encodings == nil {
 		c.encodings = map[string]string{}
 	}
-	c.encodings[paths.CanonicalPath(path)] = name
+	c.encodings[key] = name
 }
+
 func (c *Context) fileEncoding(path string) string {
+	return c.fileEncodingKey(paths.CanonicalPath(path))
+}
+
+func (c *Context) fileEncodingKey(key string) string {
+	if c == nil {
+		return ""
+	}
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
-	return c.encodings[paths.CanonicalPath(path)]
+	return c.encodings[key]
 }
 
 func DecodeText(data []byte) (string, error) {

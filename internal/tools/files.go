@@ -1,18 +1,22 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"github.com/affer-dev/affer/internal/schema"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
 )
 
 const (
@@ -30,7 +34,13 @@ func (c *Context) noteRead(path string, mtime int64) {
 	if c == nil {
 		return
 	}
-	key := paths.CanonicalPath(path)
+	c.noteReadKey(paths.CanonicalPath(path), mtime)
+}
+
+func (c *Context) noteReadKey(key string, mtime int64) {
+	if c == nil {
+		return
+	}
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
@@ -43,7 +53,13 @@ func (c *Context) lastReadMtime(path string) (int64, bool) {
 	if c == nil {
 		return 0, false
 	}
-	key := paths.CanonicalPath(path)
+	return c.lastReadMtimeKey(paths.CanonicalPath(path))
+}
+
+func (c *Context) lastReadMtimeKey(key string) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
@@ -84,28 +100,9 @@ func registerRead(r *Registry) {
 		if info.IsDir() {
 			return Result{IsErr: true, Output: dirReadError(p)}
 		}
-		data, err := readFileBounded(p, maxToolFileBytes)
-		if err != nil {
-			return Result{IsErr: true, Output: err.Error()}
+		if info.Size() > maxToolFileBytes {
+			return Result{IsErr: true, Output: fmt.Sprintf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxToolFileBytes)}
 		}
-		if kind := imageKind(data); kind != "" {
-			if ctx.SupportsImages && len(data) <= 10*1024*1024 {
-				mime := "image/" + strings.ToLower(kind)
-				if kind == "JPEG" {
-					mime = "image/jpeg"
-				}
-				return Result{Output: fmt.Sprintf("Image %s (%s, %d bytes) attached for visual inspection.", p, kind, len(data)),
-					Attachments: []schema.AttachmentData{{Path: p, Mime: mime}}}
-			}
-			return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be a binary %s image (%d bytes); refusing to render as text", p, kind, len(data))}
-		}
-		decoded, format, err := decodeFileText(data, argStr(args, "encoding"))
-		if err != nil {
-			return Result{IsErr: true, Output: p + ": " + err.Error()}
-		}
-		ctx.noteEncoding(p, format.name)
-		text := strings.ReplaceAll(decoded, "\r\n", "\n")
-		lines := strings.Split(text, "\n")
 		offset := 1
 		if v, ok := argInt(args, "offset"); ok && v > 0 {
 			offset = v
@@ -114,6 +111,28 @@ func registerRead(r *Registry) {
 		if v, ok := argInt(args, "limit"); ok && v >= 1 && v <= 2000 {
 			limit = v
 		}
+		encArg := argStr(args, "encoding")
+		canon := paths.CanonicalPath(p)
+
+		// Fast streaming path: probe the initial 8 KiB to handle images and
+		// UTF-8 text files without reading the entire file into memory.
+		if res, handled := readStreaming(ctx, p, canon, info, offset, limit, encArg); handled {
+			return res
+		}
+
+		// Fallback for non-UTF-8 encodings (UTF-16, Windows-1252, GBK) or
+		// files requiring full decode/error diagnostics.
+		data, err := readFileBounded(p, maxToolFileBytes)
+		if err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
+		decoded, format, err := decodeFileText(data, encArg)
+		if err != nil {
+			return Result{IsErr: true, Output: p + ": " + err.Error()}
+		}
+		ctx.noteEncodingKey(canon, format.name)
+		text := strings.ReplaceAll(decoded, "\r\n", "\n")
+		lines := strings.Split(text, "\n")
 		if offset > len(lines) {
 			return Result{Output: fmt.Sprintf("[offset %d beyond end of file (%d lines)]", offset, len(lines))}
 		}
@@ -144,7 +163,7 @@ func registerRead(r *Registry) {
 		if format.name != "utf-8" && format.name != "utf8" {
 			fmt.Fprintf(&b, "[Decoded as %s; edits preserve this encoding.]\n", format.name)
 		}
-		ctx.noteRead(p, info.ModTime().UnixNano())
+		ctx.noteReadKey(canon, info.ModTime().UnixNano())
 		return Result{Output: b.String()}
 	})
 }
@@ -218,11 +237,15 @@ func similarFiles(p string) string {
 // staleReadError returns a non-empty error when an existing file has not
 // been read in this session or changed since the last read.
 func staleReadError(c *Context, path string) string {
+	return staleReadErrorKey(c, path, paths.CanonicalPath(path))
+}
+
+func staleReadErrorKey(c *Context, path, canonKey string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return ""
 	}
-	seen, ok := c.lastReadMtime(path)
+	seen, ok := c.lastReadMtimeKey(canonKey)
 	if !ok {
 		return "file has not been read in this session; read it before editing"
 	}
@@ -535,4 +558,298 @@ func editNotFoundError(path, orig, oldText string) string {
 
 	msg.WriteString(closestContext(orig, oldText))
 	return msg.String()
+}
+
+const exactLineCountMaxBytes = 256 * 1024
+
+// readStreaming handles image attachments and UTF-8 text files incrementally
+// without loading multi-megabyte files into memory. Returns (res, false) to
+// fall back to full decodeFileText for non-UTF-8 encodings or decode errors.
+func readStreaming(ctx *Context, p, canon string, info os.FileInfo, offset, limit int, encArg string) (Result, bool) {
+	f, err := os.Open(p)
+	if err != nil {
+		return Result{IsErr: true, Output: err.Error()}, true
+	}
+	defer f.Close()
+
+	probeBuf := make([]byte, 8192)
+	nProbe, readErr := io.ReadFull(f, probeBuf)
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		return Result{IsErr: true, Output: readErr.Error()}, true
+	}
+	probe := probeBuf[:nProbe]
+	eofInProbe := readErr == io.EOF || readErr == io.ErrUnexpectedEOF
+
+	if kind := imageKind(probe); kind != "" {
+		size := info.Size()
+		if ctx.SupportsImages && size <= 10*1024*1024 {
+			mime := "image/" + strings.ToLower(kind)
+			if kind == "JPEG" {
+				mime = "image/jpeg"
+			}
+			return Result{
+				Output:      fmt.Sprintf("Image %s (%s, %d bytes) attached for visual inspection.", p, kind, size),
+				Attachments: []schema.AttachmentData{{Path: p, Mime: mime}},
+			}, true
+		}
+		return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be a binary %s image (%d bytes); refusing to render as text", p, kind, size)}, true
+	}
+
+	hint := strings.ToLower(strings.ReplaceAll(encArg, "_", "-"))
+	if hint != "" && hint != "auto" && hint != "utf-8" && hint != "utf8" {
+		return Result{}, false
+	}
+	// UTF-16 BOM or NUL bytes require full decode / binary rejection.
+	if bytes.HasPrefix(probe, []byte{0xff, 0xfe}) || bytes.HasPrefix(probe, []byte{0xfe, 0xff}) || isBinary(probe) {
+		return Result{}, false
+	}
+	// Strip optional UTF-8 BOM.
+	if bytes.HasPrefix(probe, []byte{0xef, 0xbb, 0xbf}) {
+		probe = probe[3:]
+	}
+	// Validate probe UTF-8 (trimming up to 3 trailing split-rune bytes if more file follows).
+	checkProbe := probe
+	if !eofInProbe && len(checkProbe) > 0 {
+		trim := 0
+		for trim < 3 && trim < len(checkProbe) && !utf8.RuneStart(checkProbe[len(checkProbe)-1-trim]) {
+			trim++
+		}
+		if trim < len(checkProbe) {
+			r, sz := utf8.DecodeLastRune(checkProbe[:len(checkProbe)-trim])
+			if r == utf8.RuneError && sz == 1 {
+				checkProbe = checkProbe[:len(checkProbe)-trim-1]
+			} else if trim > 0 {
+				checkProbe = checkProbe[:len(checkProbe)-trim]
+			}
+		}
+	}
+	if !utf8.Valid(checkProbe) {
+		return Result{}, false
+	}
+	if hasForbiddenControl(checkProbe) {
+		return Result{IsErr: true, Output: p + ": file contains binary control characters; refusing to render"}, true
+	}
+
+	var reader io.Reader = bytes.NewReader(probe)
+	if !eofInProbe {
+		reader = io.MultiReader(reader, f)
+	}
+	br := bufio.NewReaderSize(reader, 32*1024)
+
+	var b strings.Builder
+	endLine := offset - 1 + limit
+	lineNum := 0
+	next := offset - 1
+	stoppedEarly := false
+	lastEndedWithLF := false
+	hitEOF := false
+
+	for {
+		lineBytes, endedWithLF, truncated, lerr := readBoundedLine(br, maxLineChars+4)
+		if lerr != nil {
+			if lerr == io.EOF {
+				if lineNum == 0 {
+					// Empty file behaves identically to strings.Split("", "\n") -> 1 empty line.
+					lineNum = 1
+					if offset == 1 {
+						b.WriteString(fmt.Sprintf("%6d\t\n", 1))
+						next = 1
+					}
+				} else if lastEndedWithLF {
+					// Trailing newline produces a final empty line matching strings.Split.
+					lineNum++
+					if lineNum >= offset && lineNum <= endLine {
+						rendered := fmt.Sprintf("%6d\t\n", lineNum)
+						if b.Len()+len(rendered) <= maxReadPageBytes {
+							b.WriteString(rendered)
+							next = lineNum
+						}
+					}
+				}
+				hitEOF = true
+				break
+			}
+			return Result{IsErr: true, Output: lerr.Error()}, true
+		}
+
+		if !utf8.Valid(lineBytes) {
+			return Result{}, false
+		}
+		if hasForbiddenControl(lineBytes) {
+			return Result{IsErr: true, Output: p + ": file contains binary control characters; refusing to render"}, true
+		}
+
+		lineNum++
+		lastEndedWithLF = endedWithLF
+
+		if lineNum < offset {
+			if !endedWithLF {
+				hitEOF = true
+				break
+			}
+			continue
+		}
+
+		if lineNum > endLine {
+			stoppedEarly = true
+			break
+		}
+
+		line := string(lineBytes)
+		if truncated || len(line) > maxLineChars {
+			line = utf8Prefix(line, maxLineChars) + "…[line truncated]"
+		}
+		rendered := fmt.Sprintf("%6d\t%s\n", lineNum, line)
+		if b.Len()+len(rendered) > maxReadPageBytes {
+			stoppedEarly = true
+			break
+		}
+		b.WriteString(rendered)
+		next = lineNum
+
+		if !endedWithLF {
+			hitEOF = true
+			break
+		}
+		if lineNum == endLine {
+			// Check whether another line exists without scanning the whole file.
+			stoppedEarly = true
+			break
+		}
+	}
+
+	if offset > lineNum && hitEOF {
+		return Result{Output: fmt.Sprintf("[offset %d beyond end of file (%d lines)]", offset, lineNum)}, true
+	}
+
+	encName := "utf-8"
+	if hint == "utf8" {
+		encName = "utf8"
+	}
+	ctx.noteEncodingKey(canon, encName)
+
+	if stoppedEarly {
+		if info.Size() <= exactLineCountMaxBytes {
+			remLF := countRemainingNewlines(br)
+			totalLines := lineNum
+			if lastEndedWithLF {
+				totalLines += 1 + remLF
+			}
+			if next < totalLines {
+				fmt.Fprintf(&b, "[showing lines %d-%d of %d; use offset=%d limit=%d; Continue with read offset=%d]\n",
+					offset, next, totalLines, next+1, limit, next+1)
+			} else if offset > 1 {
+				fmt.Fprintf(&b, "[showing lines %d-%d of %d; end of file]\n", offset, next, totalLines)
+			}
+		} else {
+			fmt.Fprintf(&b, "[showing lines %d-%d (file is %.1f MB); use offset=%d limit=%d; Continue with read offset=%d]\n",
+				offset, next, float64(info.Size())/(1024*1024), next+1, limit, next+1)
+		}
+	} else if offset > 1 {
+		fmt.Fprintf(&b, "[showing lines %d-%d of %d; end of file]\n", offset, next, lineNum)
+	}
+
+	ctx.noteReadKey(canon, info.ModTime().UnixNano())
+	return Result{Output: b.String()}, true
+}
+
+// readBoundedLine reads one line from br, returning up to keepBytes bytes
+// (excluding trailing \r\n or \n) while discarding any excess bytes on very
+// long lines so memory stays bounded.
+func readBoundedLine(br *bufio.Reader, keepBytes int) (line []byte, endedWithLF bool, truncated bool, err error) {
+	var buf []byte
+	gotAny := false
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			gotAny = true
+		}
+		if rerr == nil {
+			endedWithLF = true
+			// Strip trailing \n.
+			frag = frag[:len(frag)-1]
+			if len(buf) < keepBytes {
+				remain := keepBytes - len(buf)
+				if len(frag) > remain {
+					buf = append(buf, frag[:remain]...)
+					truncated = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			} else if len(frag) > 0 {
+				truncated = true
+			}
+			// Strip trailing \r if not truncated (part of \r\n).
+			if !truncated && len(buf) > 0 && buf[len(buf)-1] == '\r' {
+				buf = buf[:len(buf)-1]
+			}
+			return buf, true, truncated, nil
+		}
+		if rerr == bufio.ErrBufferFull {
+			if len(buf) < keepBytes {
+				remain := keepBytes - len(buf)
+				if len(frag) > remain {
+					buf = append(buf, frag[:remain]...)
+					truncated = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			} else if len(frag) > 0 {
+				truncated = true
+			}
+			continue
+		}
+		if rerr == io.EOF {
+			if !gotAny {
+				return nil, false, false, io.EOF
+			}
+			if len(buf) < keepBytes {
+				remain := keepBytes - len(buf)
+				if len(frag) > remain {
+					buf = append(buf, frag[:remain]...)
+					truncated = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			} else if len(frag) > 0 {
+				truncated = true
+			}
+			return buf, false, truncated, nil
+		}
+		return nil, false, false, rerr
+	}
+}
+
+func hasForbiddenControl(data []byte) bool {
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b < 0x80 {
+			if b == 0 || (b < 0x20 && b != '\n' && b != '\r' && b != '\t' && b != '\f' && b != 0x1b) || b == 0x7f {
+				return true
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(data[i:])
+		if unicode.IsControl(r) {
+			return true
+		}
+		i += sz
+	}
+	return false
+}
+
+func countRemainingNewlines(r io.Reader) int {
+	var buf [32 * 1024]byte
+	total := 0
+	for {
+		n, err := r.Read(buf[:])
+		if n > 0 {
+			total += bytes.Count(buf[:n], []byte{'\n'})
+		}
+		if err != nil {
+			break
+		}
+	}
+	return total
 }

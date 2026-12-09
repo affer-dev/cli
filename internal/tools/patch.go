@@ -187,8 +187,18 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		metas[path] = meta
 	}
 	seenPaths := map[string]bool{}
+	canonByAbs := map[string]string{}
+	canonFor := func(abs string) string {
+		if c, ok := canonByAbs[abs]; ok {
+			return c
+		}
+		c := paths.CanonicalPath(abs)
+		canonByAbs[abs] = c
+		return c
+	}
 	for _, path := range PatchPaths(ops) {
-		key := paths.CanonicalPath(absPath(ctx, path))
+		abs := absPath(ctx, path)
+		key := canonFor(abs)
 		if seenPaths[key] {
 			return "", fmt.Errorf("patch touches %s more than once; combine its changes in one file operation", path)
 		}
@@ -218,7 +228,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				plan[len(plan)-1].content += "\n"
 			}
 		case "delete":
-			if msg := staleReadError(ctx, abs); msg != "" {
+			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("delete file: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
@@ -230,7 +240,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			captureMeta(abs)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
-			if msg := staleReadError(ctx, abs); msg != "" {
+			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("move: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
@@ -249,7 +259,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			plan = append(plan, pending{path: dst, content: string(data), write: true, moveSrc: abs})
 		case "update":
-			if msg := staleReadError(ctx, abs); msg != "" {
+			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("update file: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
@@ -258,7 +268,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			rawOrigs[abs] = string(data)
 			captureMeta(abs)
-			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
+			orig, format, err := decodeFileText(data, ctx.fileEncodingKey(canonFor(abs)))
 			if err != nil {
 				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
@@ -414,7 +424,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", err
 			}
 			if info, err := os.Stat(p.path); err == nil {
-				ctx.noteRead(p.path, info.ModTime().UnixNano())
+				ctx.noteReadKey(canonFor(p.path), info.ModTime().UnixNano())
 			}
 			if p.moveSrc != "" {
 				if err := os.Remove(p.moveSrc); err != nil {
@@ -492,6 +502,14 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 		return 0, 0, 0
 	}
 	matchWith := func(norm func(string) string) (int, int, int) {
+		normDoc := make([]string, len(docLines))
+		for i := range docLines {
+			normDoc[i] = norm(docLines[i].raw)
+		}
+		normOld := make([]string, len(oldLines))
+		for k := range oldLines {
+			normOld[k] = norm(oldLines[k])
+		}
 		firstStart, firstEnd, count := 0, 0, 0
 		for i := 0; i <= len(docLines)-len(oldLines); i++ {
 			if !patchAtEnd(doc[docLines[i+len(oldLines)-1].end:], atEnd) {
@@ -499,7 +517,7 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 			}
 			ok := true
 			for k := 0; k < len(oldLines); k++ {
-				if norm(docLines[i+k].raw) != norm(oldLines[k]) {
+				if normDoc[i+k] != normOld[k] {
 					ok = false
 					break
 				}

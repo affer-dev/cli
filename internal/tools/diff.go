@@ -163,21 +163,22 @@ func lcsTable(a, b []string) []string {
 		out = append(out, lcsTable(a[prefix:na-suffix], b[prefix:nb-suffix])...)
 		return append(out, a[na-suffix:]...)
 	}
-	if na > 4_000_000/nb {
+	const maxDPCells = 250_000
+	if na > maxDPCells/nb {
 		return patienceCommon(a, b)
 	}
-	dp := make([][]int, na+1)
-	for i := range dp {
-		dp[i] = make([]int, nb+1)
-	}
+	stride := nb + 1
+	dp := make([]int32, (na+1)*stride)
 	for i := na - 1; i >= 0; i-- {
+		row := i * stride
+		nextRow := (i + 1) * stride
 		for j := nb - 1; j >= 0; j-- {
 			if a[i] == b[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else if dp[nextRow+j] >= dp[row+j+1] {
+				dp[row+j] = dp[nextRow+j]
 			} else {
-				dp[i][j] = dp[i][j+1]
+				dp[row+j] = dp[row+j+1]
 			}
 		}
 	}
@@ -189,7 +190,7 @@ func lcsTable(a, b []string) []string {
 			out = append(out, a[i])
 			i++
 			j++
-		case dp[i+1][j] >= dp[i][j+1]:
+		case dp[(i+1)*stride+j] >= dp[i*stride+j+1]:
 			i++
 		default:
 			j++
