@@ -26,6 +26,9 @@ func (s *Store) SnapshotInsert(snap *schema.Snapshot) error {
 // (inclusive by insertion rowid). When fromSnapshotID is empty, all snapshots
 // for sessionID are deleted.
 func (s *Store) DeleteSnapshotsFrom(sessionID, fromSnapshotID string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
 	mu := s.sessionMu(sessionID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -33,15 +36,10 @@ func (s *Store) DeleteSnapshotsFrom(sessionID, fromSnapshotID string) error {
 		_, err := s.db.Exec(`DELETE FROM files WHERE session_id = ?`, sessionID)
 		return err
 	}
-	var cutoff int64
-	err := s.db.QueryRow(`SELECT rowid FROM files WHERE id = ? AND session_id = ?`, fromSnapshotID, sessionID).Scan(&cutoff)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`DELETE FROM files WHERE session_id = ? AND rowid >= ?`, sessionID, cutoff)
+	_, err := s.db.Exec(`DELETE FROM files
+		WHERE session_id = ?
+		  AND rowid >= (SELECT rowid FROM files WHERE id = ? AND session_id = ?)`,
+		sessionID, fromSnapshotID, sessionID)
 	return err
 }
 

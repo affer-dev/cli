@@ -29,9 +29,12 @@ func (s *Store) AddUsage(sessionID string, prompt, completion, cacheRead int64, 
 // uncertain even when later rounds have known rates. When updateLastInput is
 // true, last_input_tokens is replaced with the record's full context size.
 func (s *Store) AddUsageRecord(sessionID string, usage schema.Usage, updateLastInput bool) error {
-	if s == nil || sessionID == "" {
+	if s == nil || s.db == nil || sessionID == "" {
 		return nil
 	}
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("store: add usage: %w", err)
@@ -73,6 +76,9 @@ func (s *Store) AddUsageRecord(sessionID string, usage schema.Usage, updateLastI
 
 // SetLastInputTokens overwrites the session's last_input_tokens value.
 func (s *Store) SetLastInputTokens(sessionID string, n int64) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
 	_, err := s.db.Exec(`UPDATE sessions SET last_input_tokens = ? WHERE id = ?`, n, sessionID)
 	return err
 }
@@ -83,6 +89,13 @@ func (s *Store) SetLastInputTokens(sessionID string, n int64) error {
 // tool_call, each unmatched call gets an isError tool_result. Idempotent:
 // the last message being user (or having no tool_calls) is a no-op.
 func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
+	if s == nil || s.db == nil || sessionID == "" {
+		return nil
+	}
+	mu := s.sessionMu(sessionID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -160,5 +173,5 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 		})
 	}
 	_ = tx.Rollback()
-	return s.AppendMessage(msg)
+	return s.appendMessageLedgerLocked(msg, true)
 }

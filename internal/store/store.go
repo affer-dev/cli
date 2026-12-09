@@ -57,7 +57,12 @@ func Open(dbPath string) (*Store, error) {
 }
 
 // Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
 
 // DB exposes the underlying handle (read-only use).
 func (s *Store) DB() *sql.DB { return s.db }
@@ -119,18 +124,29 @@ func execMigration(tx *sql.Tx, script string) error {
 	return nil
 }
 
-// splitStatements splits a SQL script on semicolons outside quotes and -- comments.
+// splitStatements splits a SQL script on semicolons outside single-quoted
+// strings, double-quoted identifiers, -- line comments, and /* ... */ block comments.
 func splitStatements(script string) []string {
 	var out []string
 	var cur strings.Builder
 	inString := false
-	inComment := false
+	inIdent := false
+	inLineComment := false
+	inBlockComment := false
 	for i := 0; i < len(script); i++ {
 		c := script[i]
-		if inComment {
+		if inLineComment {
 			if c == '\n' {
-				inComment = false
+				inLineComment = false
 				cur.WriteByte(c)
+			}
+			continue
+		}
+		if inBlockComment {
+			if c == '*' && i+1 < len(script) && script[i+1] == '/' {
+				inBlockComment = false
+				cur.WriteByte(' ')
+				i++
 			}
 			continue
 		}
@@ -146,14 +162,34 @@ func splitStatements(script string) []string {
 			}
 			continue
 		}
+		if inIdent {
+			cur.WriteByte(c)
+			if c == '"' {
+				if i+1 < len(script) && script[i+1] == '"' {
+					cur.WriteByte('"')
+					i++
+				} else {
+					inIdent = false
+				}
+			}
+			continue
+		}
 		if c == '-' && i+1 < len(script) && script[i+1] == '-' {
-			inComment = true
+			inLineComment = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(script) && script[i+1] == '*' {
+			inBlockComment = true
 			i++
 			continue
 		}
 		switch c {
 		case '\'':
 			inString = true
+			cur.WriteByte(c)
+		case '"':
+			inIdent = true
 			cur.WriteByte(c)
 		case ';':
 			if s := strings.TrimSpace(cur.String()); s != "" {
