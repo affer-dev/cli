@@ -3,8 +3,10 @@ package subagents
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +15,8 @@ import (
 // DefaultMaxRounds leaves enough room for substantial research while keeping
 // an explicit bound. Named profiles may choose their own positive limit.
 const DefaultMaxRounds = 50
+
+const maxAgentFileBytes = 256 << 10
 
 // Definition is one agent profile parsed from frontmatter + body.
 type Definition struct {
@@ -37,9 +41,49 @@ func Builtin() Definition {
 	}
 }
 
+func normalizeLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func stripBalancedQuotes(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
 // parseFrontmatter splits a minimal `key: value` YAML-ish header from the body.
+// Keys are normalized to lower case and at most one balanced pair of outer
+// quotes is stripped from values.
 func parseFrontmatter(text string) (map[string]string, string) {
-	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	norm := normalizeLineEndings(text)
 	lines := strings.Split(norm, "\n")
 	meta := map[string]string{}
 	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
@@ -49,7 +93,9 @@ func parseFrontmatter(text string) (map[string]string, string) {
 				for _, fl := range lines[1:i] {
 					fl = strings.TrimSpace(fl)
 					if j := strings.Index(fl, ":"); j > 0 {
-						meta[strings.TrimSpace(fl[:j])] = strings.TrimSpace(fl[j+1:])
+						k := strings.ToLower(strings.TrimSpace(fl[:j]))
+						v := stripBalancedQuotes(strings.TrimSpace(fl[j+1:]))
+						meta[k] = v
 					}
 				}
 				return meta, strings.Join(lines[i+1:], "\n")
@@ -66,7 +112,7 @@ func parseList(v string) []string {
 	v = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(v), "]"), "[")
 	var out []string
 	for _, part := range strings.Split(v, ",") {
-		p := strings.TrimSpace(strings.Trim(part, `"'`))
+		p := stripBalancedQuotes(strings.TrimSpace(part))
 		if p != "" {
 			out = append(out, p)
 		}
@@ -74,8 +120,29 @@ func parseList(v string) []string {
 	return out
 }
 
+// sanitizeTools enforces the no-nested-task invariant by stripping "task"
+// (case-insensitively) and empty entries from a subagent's tool allowlist.
+func sanitizeTools(tools []string) []string {
+	if len(tools) == 0 {
+		return nil
+	}
+	builtinName := Builtin().Name
+	out := make([]string, 0, len(tools))
+	for _, t := range tools {
+		t = strings.TrimSpace(t)
+		if t == "" || strings.EqualFold(t, builtinName) {
+			continue
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func parseFile(path, source string) (*Definition, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path, maxAgentFileBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -94,19 +161,19 @@ func parseContent(text, source string) *Definition {
 	d := &Definition{
 		Name:        name,
 		Description: meta["description"],
-		Tools:       parseList(meta["tools"]),
+		Tools:       sanitizeTools(parseList(meta["tools"])),
 		Model:       meta["model"],
 		System:      strings.TrimSpace(body),
 		Source:      source,
 		MaxRounds:   DefaultMaxRounds,
 	}
-	if v, ok := meta["maxRounds"]; ok {
-		var n int
-		if parsed, err := strconv.Atoi(v); err == nil {
-			n = parsed
-		}
-		if n > 0 {
-			d.MaxRounds = n
+	rawRounds := meta["maxrounds"]
+	if rawRounds == "" {
+		rawRounds = meta["max_rounds"]
+	}
+	if rawRounds != "" {
+		if parsed, err := strconv.Atoi(rawRounds); err == nil && parsed > 0 {
+			d.MaxRounds = parsed
 		}
 	}
 	return d
@@ -122,9 +189,11 @@ func validateAgentName(name string) error {
 	return nil
 }
 
-// LoadAll returns builtin + user + project agents (later sources win on name).
+// LoadAll returns builtin + user + project agents (later sources win on name,
+// except the builtin "task" agent which cannot be overwritten).
 func LoadAll(userDir, projectDir string) []Definition {
-	all := map[string]Definition{Builtin().Name: Builtin()}
+	builtin := Builtin()
+	all := map[string]Definition{builtin.Name: builtin}
 	readDir := func(dir, source string) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -134,9 +203,14 @@ func LoadAll(userDir, projectDir string) []Definition {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
 				continue
 			}
-			if d, err := parseFile(filepath.Join(dir, e.Name()), source); err == nil && validateAgentName(d.Name) == nil {
-				all[d.Name] = *d
+			d, err := parseFile(filepath.Join(dir, e.Name()), source)
+			if err != nil || validateAgentName(d.Name) != nil {
+				continue
 			}
+			if strings.EqualFold(d.Name, builtin.Name) {
+				continue
+			}
+			all[d.Name] = *d
 		}
 	}
 	readDir(userDir, "user")
@@ -163,10 +237,14 @@ func Get(userDir, projectDir, name string) (*Definition, bool) {
 	return nil, false
 }
 
-// Save writes a definition with name validation.
+// Save writes a definition with name validation, builtin protection, and
+// no-nested-task enforcement.
 func Save(dir string, d Definition) error {
 	if err := validateAgentName(d.Name); err != nil {
 		return err
+	}
+	if strings.EqualFold(d.Name, Builtin().Name) {
+		return fmt.Errorf("cannot overwrite builtin agent %q", Builtin().Name)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -182,7 +260,7 @@ func Save(dir string, d Definition) error {
 	}
 	if len(d.Tools) > 0 {
 		var cleanTools []string
-		for _, t := range d.Tools {
+		for _, t := range sanitizeTools(d.Tools) {
 			if ct := cleanOneLine(t); ct != "" {
 				cleanTools = append(cleanTools, ct)
 			}
@@ -207,19 +285,32 @@ func Save(dir string, d Definition) error {
 	tmp := tmpFile.Name()
 	defer os.Remove(tmp)
 	if _, err := tmpFile.WriteString(b.String()); err != nil {
-		tmpFile.Close()
+		_ = tmpFile.Close()
 		return err
 	}
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(path, 0o600)
+			_ = os.Remove(path)
+			if err2 := os.Rename(tmp, path); err2 == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // Delete removes an agent definition file (builtin cannot be deleted).
 func Delete(dir, name string) error {
 	if err := validateAgentName(name); err != nil {
 		return err
+	}
+	if strings.EqualFold(name, Builtin().Name) {
+		return fmt.Errorf("cannot delete builtin agent %q", Builtin().Name)
 	}
 	return os.Remove(filepath.Join(dir, name+".md"))
 }
