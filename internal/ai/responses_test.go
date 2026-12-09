@@ -789,3 +789,89 @@ func TestResponsesFinishFunctionCallFallbackPreservesUnknownFields(t *testing.T)
 		t.Errorf("replayed arguments = %#v, want %q", replayed["arguments"], `{"path":"main.go"}`)
 	}
 }
+
+func TestResponsesReasoningTextAndSummaryNoKeyCollision(t *testing.T) {
+	ch := make(chan schema.AiEvent, 32)
+	st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch)
+
+	payloads := []string{
+		`{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"step 1 "}`,
+		`{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"sum A "}`,
+		`{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"step 1 complete"}`,
+		`{"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":0,"text":"sum A final"}`,
+		`{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"r1","summary":[{"text":"sum A final"}]}]}}`,
+	}
+	for _, p := range payloads {
+		st.HandlePayload(p)
+	}
+	close(ch)
+
+	var reasoning []string
+	for ev := range ch {
+		if ev.Type == "reasoning_delta" && ev.Text != "" {
+			reasoning = append(reasoning, ev.Text)
+		}
+	}
+	want := []string{"step 1 ", "sum A ", "complete", "final"}
+	if !reflect.DeepEqual(reasoning, want) {
+		t.Fatalf("reasoning deltas = %#v, want %#v", reasoning, want)
+	}
+}
+
+func TestResponsesPreservesStreamedArgsOnEmptyOutputItemDone(t *testing.T) {
+	ch := make(chan schema.AiEvent, 16)
+	st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch)
+
+	payloads := []string{
+		`{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":""}}`,
+		`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"path\":"}`,
+		`{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"\"a.txt\",\"content\":\"hello\"}"}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","status":"completed","arguments":""}}`,
+		`{"type":"response.completed","response":{"status":"completed","output":null}}`,
+	}
+	for _, p := range payloads {
+		st.HandlePayload(p)
+	}
+	close(ch)
+
+	var events []schema.AiEvent
+	for ev := range ch {
+		events = append(events, ev)
+	}
+	tc := firstToolCall(events)
+	if tc == nil {
+		t.Fatalf("expected tool_call event, got %+v", events)
+	}
+	if tc.CallID != "call_1" || tc.Tool != "write" {
+		t.Fatalf("unexpected tool_call header: %+v", tc)
+	}
+	args, ok := tc.Args.(map[string]any)
+	if !ok || args["path"] != "a.txt" || args["content"] != "hello" {
+		t.Fatalf("expected preserved tool arguments, got args=%#v invalid=%q", tc.Args, tc.InvalidArgs)
+	}
+}
+
+func BenchmarkResponsesStreamDeltas(b *testing.B) {
+	const numDeltas = 1000
+	textPayloads := make([]string, numDeltas)
+	argPayloads := make([]string, numDeltas)
+	for i := 0; i < numDeltas; i++ {
+		textPayloads[i] = `{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"token chunk "}`
+		argPayloads[i] = `{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"abcdefghij"}`
+	}
+	addItem := `{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":""}}`
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch := make(chan schema.AiEvent, numDeltas+16)
+		st := newResponsesStream(context.Background(), schema.ModelPrice{}, ch)
+		st.HandlePayload(addItem)
+		for _, p := range textPayloads {
+			st.HandlePayload(p)
+		}
+		for _, p := range argPayloads {
+			st.HandlePayload(p)
+		}
+	}
+}

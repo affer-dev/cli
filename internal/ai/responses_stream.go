@@ -3,7 +3,6 @@ package ai
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -49,6 +48,12 @@ type responsesError struct {
 	Message string `json:"message"`
 }
 
+type responsesDeltaKey struct {
+	stream string
+	index  int
+	part   int
+}
+
 type responsesStream struct {
 	ctx   context.Context
 	ch    chan schema.AiEvent
@@ -57,20 +62,22 @@ type responsesStream struct {
 	// separate identifier used for function_call_output and tool execution.
 	items    map[int]json.RawMessage
 	calls    map[int]*responsesItem
+	callArgs map[int]*strings.Builder
 	byID     map[string]int
-	text     map[string]string
+	text     map[responsesDeltaKey]*strings.Builder
 	terminal bool
 }
 
 func newResponsesStream(ctx context.Context, price schema.ModelPrice, ch chan schema.AiEvent) streamDecoder {
 	return &responsesStream{
-		ctx:   ctx,
-		ch:    ch,
-		price: price,
-		items: map[int]json.RawMessage{},
-		calls: map[int]*responsesItem{},
-		byID:  map[string]int{},
-		text:  map[string]string{},
+		ctx:      ctx,
+		ch:       ch,
+		price:    price,
+		items:    map[int]json.RawMessage{},
+		calls:    map[int]*responsesItem{},
+		callArgs: map[int]*strings.Builder{},
+		byID:     map[string]int{},
+		text:     map[responsesDeltaKey]*strings.Builder{},
 	}
 }
 
@@ -105,20 +112,28 @@ func (st *responsesStream) fail(code, message string) bool {
 	return false
 }
 
-func (st *responsesStream) delta(kind string, index, part int, text string, final bool) bool {
-	key := fmt.Sprintf("%s:%d:%d", kind, index, part)
+func (st *responsesStream) delta(stream, eventType string, index, part int, text string, final bool) bool {
+	key := responsesDeltaKey{stream: stream, index: index, part: part}
+	b := st.text[key]
 	if final {
-		prior := st.text[key]
+		var prior string
+		if b != nil {
+			prior = b.String()
+		}
 		if !strings.HasPrefix(text, prior) {
 			return true
 		}
 		text = strings.TrimPrefix(text, prior)
 	}
-	st.text[key] += text
 	if text == "" {
 		return true
 	}
-	return sendEvent(st.ctx, st.ch, schema.AiEvent{Type: kind, Text: text})
+	if b == nil {
+		b = &strings.Builder{}
+		st.text[key] = b
+	}
+	b.WriteString(text)
+	return sendEvent(st.ctx, st.ch, schema.AiEvent{Type: eventType, Text: text})
 }
 
 func (st *responsesStream) handle(payload string) bool {
@@ -149,20 +164,22 @@ func (st *responsesStream) handle(payload string) bool {
 		index = known
 	}
 	switch ev.Type {
-	case "response.output_text.delta", "response.refusal.delta":
-		return st.delta("text_delta", index, ev.ContentIndex, ev.Delta, false)
+	case "response.output_text.delta":
+		return st.delta("text", "text_delta", index, ev.ContentIndex, ev.Delta, false)
+	case "response.refusal.delta":
+		return st.delta("refusal", "text_delta", index, ev.ContentIndex, ev.Delta, false)
 	case "response.output_text.done":
-		return st.delta("text_delta", index, ev.ContentIndex, ev.Text, true)
+		return st.delta("text", "text_delta", index, ev.ContentIndex, ev.Text, true)
 	case "response.refusal.done":
-		return st.delta("text_delta", index, ev.ContentIndex, ev.Refusal, true)
+		return st.delta("refusal", "text_delta", index, ev.ContentIndex, ev.Refusal, true)
 	case "response.reasoning_summary_text.delta":
-		return st.delta("reasoning_delta", index, ev.SummaryIndex, ev.Delta, false)
+		return st.delta("reasoning_summary", "reasoning_delta", index, ev.SummaryIndex, ev.Delta, false)
 	case "response.reasoning_text.delta":
-		return st.delta("reasoning_delta", index, ev.ContentIndex, ev.Delta, false)
+		return st.delta("reasoning_text", "reasoning_delta", index, ev.ContentIndex, ev.Delta, false)
 	case "response.reasoning_summary_text.done":
-		return st.delta("reasoning_delta", index, ev.SummaryIndex, ev.Text, true)
+		return st.delta("reasoning_summary", "reasoning_delta", index, ev.SummaryIndex, ev.Text, true)
 	case "response.reasoning_text.done":
-		return st.delta("reasoning_delta", index, ev.ContentIndex, ev.Text, true)
+		return st.delta("reasoning_text", "reasoning_delta", index, ev.ContentIndex, ev.Text, true)
 	case "response.output_item.added", "response.output_item.done":
 		var item responsesItem
 		if err := json.Unmarshal(ev.Item, &item); err != nil {
@@ -173,6 +190,17 @@ func (st *responsesStream) handle(payload string) bool {
 		}
 		st.items[index] = ev.Item
 		if item.Type == "function_call" {
+			b := st.callArgs[index]
+			if b == nil {
+				b = &strings.Builder{}
+				st.callArgs[index] = b
+			}
+			if item.Arguments != "" {
+				b.Reset()
+				b.WriteString(item.Arguments)
+			} else if b.Len() > 0 {
+				item.Arguments = b.String()
+			}
 			st.calls[index] = &item
 		}
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
@@ -180,10 +208,16 @@ func (st *responsesStream) handle(payload string) bool {
 		if call == nil {
 			return st.fail("invalid_response", "function arguments without a function call item")
 		}
+		b := st.callArgs[index]
+		if b == nil {
+			b = &strings.Builder{}
+			st.callArgs[index] = b
+		}
 		if ev.Type == "response.function_call_arguments.done" {
-			call.Arguments = ev.Arguments
+			b.Reset()
+			b.WriteString(ev.Arguments)
 		} else {
-			call.Arguments += ev.Delta
+			b.WriteString(ev.Delta)
 		}
 	case "error":
 		if ev.Error != nil {
@@ -235,7 +269,11 @@ func (st *responsesStream) finish(eventType string, result *responsesResult) boo
 				if fields == nil {
 					return st.fail("invalid_response", "invalid function call item: expected JSON object")
 				}
-				fields["arguments"] = call.Arguments
+				args := call.Arguments
+				if b := st.callArgs[index]; b != nil {
+					args = b.String()
+				}
+				fields["arguments"] = args
 				encoded, err := json.Marshal(fields)
 				if err != nil {
 					return st.fail("invalid_response", "marshal function call item: "+err.Error())
@@ -255,15 +293,17 @@ func (st *responsesStream) finish(eventType string, result *responsesResult) boo
 		switch item.Type {
 		case "message":
 			for part, content := range item.Content {
+				stream := "text"
 				text := content.Text
 				if content.Type == "refusal" {
+					stream = "refusal"
 					text = content.Refusal
 				}
-				st.delta("text_delta", index, part, text, true)
+				st.delta(stream, "text_delta", index, part, text, true)
 			}
 		case "reasoning":
 			for part, summary := range item.Summary {
-				st.delta("reasoning_delta", index, part, summary.Text, true)
+				st.delta("reasoning_summary", "reasoning_delta", index, part, summary.Text, true)
 			}
 		case "function_call":
 			// Incomplete responses may end inside a tool argument. Even valid
