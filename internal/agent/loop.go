@@ -234,31 +234,22 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 	ev(schema.AgentEvent{Type: "user_message", MessageID: userMsg.ID, Text: prompt})
 
-	// Title generation (separate resolution; never reuses the primary
-	// provider unless the refs are identical).
-	var titleDone chan struct{}
+	// Title generation runs asynchronously (separate resolution; never reuses
+	// the primary provider unless the refs are identical) and never blocks
+	// turn completion. Agent.Close cancels and drains any in-flight task.
 	if opts.TitleModel != "" && opts.Hooks.ResolveProvider != nil {
 		if sess, err := store.GetSession(sessionID); err == nil && sess.Title == "" {
-			titleDone = make(chan struct{})
-			go func() {
-				defer close(titleDone)
-				title := GenerateTitle(context.Background(), opts.Hooks.ResolveProvider, opts.TitleModel, prompt)
-				if title != "" {
+			resolveProvider := opts.Hooks.ResolveProvider
+			titleModel := opts.TitleModel
+			a.startBackground(func(bgCtx context.Context) {
+				titleCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+				defer cancel()
+				title := GenerateTitle(titleCtx, resolveProvider, titleModel, prompt)
+				if title != "" && bgCtx.Err() == nil {
 					_ = store.SetTitle(sessionID, title, time.Now().UnixMilli())
 				}
-			}()
+			})
 		}
-	}
-	if titleDone != nil {
-		defer func() {
-			t := time.NewTimer(3 * time.Second)
-			defer t.Stop()
-			select {
-			case <-titleDone:
-			case <-t.C:
-			case <-ctx.Done():
-			}
-		}()
 	}
 
 	st.maxTokens = opts.MaxTokens

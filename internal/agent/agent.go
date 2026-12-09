@@ -146,6 +146,11 @@ type Agent struct {
 	// sessions holds per-session state. One Agent serves many sessions (TUI,
 	// server), so nothing discovered in one session may leak into another.
 	sessions map[string]*sessionState
+
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	closed   bool
 }
 
 // sessionState is guarded by Agent.mu.
@@ -169,10 +174,13 @@ func New(opts Options) *Agent {
 	if opts.Registry == nil {
 		opts.Registry = tools.NewRegistry()
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	a := &Agent{
 		opts:     opts,
 		active:   map[string]bool{},
 		sessions: map[string]*sessionState{},
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 	// Shells is auto-initialized if nil so background shells persist across calls.
 	if opts.Shells != nil {
@@ -279,4 +287,54 @@ func newUUIDv7() string {
 		return u.String()
 	}
 	return uuid.NewString()
+}
+
+// startBackground launches an asynchronous helper task (such as session title
+// generation) tracked by the Agent's lifecycle WaitGroup. Returns false if the
+// Agent has already been closed.
+func (a *Agent) startBackground(fn func(ctx context.Context)) bool {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return false
+	}
+	a.bgWG.Add(1)
+	bgCtx := a.bgCtx
+	a.mu.Unlock()
+
+	go func() {
+		defer a.bgWG.Done()
+		fn(bgCtx)
+	}()
+	return true
+}
+
+// WaitBackground waits until all asynchronous background tasks (such as title
+// generation) finish or ctx expires.
+func (a *Agent) WaitBackground(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		a.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close cancels any in-flight background tasks (such as async title
+// generation) and waits for them to exit cleanly.
+func (a *Agent) Close() {
+	a.mu.Lock()
+	if !a.closed {
+		a.closed = true
+		if a.bgCancel != nil {
+			a.bgCancel()
+		}
+	}
+	a.mu.Unlock()
+	a.bgWG.Wait()
 }

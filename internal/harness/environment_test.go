@@ -55,3 +55,74 @@ func TestRuntimeSnapshotBoundsOutput(t *testing.T) {
 		t.Fatal("repeated writes exceeded the capture limit")
 	}
 }
+
+func TestRuntimeContextGitCacheHitAndInvalidation(t *testing.T) {
+	dir := t.TempDir()
+	gitDir := filepath.Join(dir, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	headPath := filepath.Join(gitDir, "HEAD")
+	indexPath := filepath.Join(gitDir, "index")
+	if err := os.WriteFile(headPath, []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(indexPath, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origNow := envNowFn
+	origRunner := gitStatusRunner
+	InvalidateGitStatusCache("")
+	t.Cleanup(func() {
+		envNowFn = origNow
+		gitStatusRunner = origRunner
+		InvalidateGitStatusCache("")
+	})
+
+	curTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	envNowFn = func() time.Time { return curTime }
+
+	runs := 0
+	gitStatusRunner = func(ctx context.Context, root string) string {
+		runs++
+		return "Git status (snapshot; recheck before committing):\n## main"
+	}
+
+	// First call populates cache.
+	got1 := RuntimeContext(context.Background(), dir, dir)
+	if !strings.Contains(got1, "## main") || runs != 1 {
+		t.Fatalf("first call: runs=%d got=%s", runs, got1)
+	}
+
+	// Second call within TTL hits cache.
+	curTime = curTime.Add(2 * time.Second)
+	got2 := RuntimeContext(context.Background(), dir, dir)
+	if !strings.Contains(got2, "## main") || runs != 1 {
+		t.Fatalf("expected cache hit within TTL, runs=%d", runs)
+	}
+
+	// Mutating .git/index invalidates cache immediately.
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(indexPath, []byte("v2-modified"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = RuntimeContext(context.Background(), dir, dir)
+	if runs != 2 {
+		t.Fatalf("expected cache invalidation on .git/index change, runs=%d", runs)
+	}
+
+	// Explicit invalidation clears cache.
+	InvalidateGitStatusCache(dir)
+	_ = RuntimeContext(context.Background(), dir, dir)
+	if runs != 3 {
+		t.Fatalf("expected cache invalidation on InvalidateGitStatusCache, runs=%d", runs)
+	}
+
+	// Advancing past TTL invalidates cache.
+	curTime = curTime.Add(gitStatusCacheTTL + time.Second)
+	_ = RuntimeContext(context.Background(), dir, dir)
+	if runs != 4 {
+		t.Fatalf("expected cache invalidation after TTL expiry, runs=%d", runs)
+	}
+}

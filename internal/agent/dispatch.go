@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
@@ -181,13 +182,48 @@ func hookNote(ev hooks.Event, tool, kind, text string) string {
 	return "[Hook " + kind + ": " + label + "]\n" + text
 }
 
+func skillSourceRank(source string) int {
+	switch source {
+	case "project":
+		return 3
+	case "user":
+		return 2
+	case "builtin":
+		return 1
+	}
+	return 0
+}
+
 // skillIndex describes loadable skills so the model can select guidance for
 // the current task without loading unrelated modules.
 func skillIndex(list []skills.Skill) string {
+	if len(list) == 0 {
+		return ""
+	}
+	// Build an O(1) lookup table matching skills.Find precedence (project >
+	// user > builtin, first-seen on ties) across both Name and ID.
+	byKey := make(map[string]skills.Skill, len(list))
+	record := func(k string, sk skills.Skill) {
+		if k == "" {
+			return
+		}
+		if cur, ok := byKey[k]; !ok || skillSourceRank(sk.Source) > skillSourceRank(cur.Source) {
+			byKey[k] = sk
+		}
+	}
+	for _, sk := range list {
+		nameKey := strings.ToLower(sk.Name)
+		record(nameKey, sk)
+		if idKey := strings.ToLower(sk.ID); idKey != "" && idKey != nameKey {
+			record(idKey, sk)
+		}
+	}
+
 	var entries []string
 	seen := make(map[string]bool, len(list))
 	for _, sk := range list {
-		effective, ok := skills.Find(list, sk.Name)
+		q := strings.TrimSpace(strings.ToLower(sk.Name))
+		effective, ok := byKey[q]
 		key := strings.ToLower(effective.Name)
 		if !ok || effective.DisableModelInvocation || seen[key] {
 			continue
@@ -382,6 +418,9 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 	}
 
 	res := a.runTool(ctx, tctx, call, allowedPaths)
+	if !permissions.IsReadOnly(call.Tool) {
+		harness.InvalidateGitStatusCache(a.opts.ProjectDir)
+	}
 
 	// PostToolUse hook cannot undo the call. Its output, or a blocking hook's
 	// reason (exit 2 / "decision":"block"), is passed to the model with the
