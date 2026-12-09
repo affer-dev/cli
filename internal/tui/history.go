@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/eventbus"
@@ -15,14 +16,23 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+const (
+	maxPromptHistoryBytes   = 2 * 1024 * 1024
+	maxPromptHistoryEntries = 500
+)
+
 func promptHistory(app *App) []string {
 	if app == nil {
 		return nil
 	}
 	var history []string
 	if !app.ephemeral && app.dataDir != "" {
-		if data, err := os.ReadFile(filepath.Join(app.dataDir, "prompt-history.json")); err == nil && len(data) <= 2*1024*1024 {
-			_ = json.Unmarshal(data, &history)
+		if f, err := os.Open(filepath.Join(app.dataDir, "prompt-history.json")); err == nil {
+			data, readErr := io.ReadAll(io.LimitReader(f, maxPromptHistoryBytes+1))
+			_ = f.Close()
+			if readErr == nil && len(data) <= maxPromptHistoryBytes {
+				_ = json.Unmarshal(data, &history)
+			}
 		}
 	}
 	if app.VM != nil {
@@ -32,8 +42,8 @@ func promptHistory(app *App) []string {
 			}
 		}
 	}
-	if len(history) > 500 {
-		history = history[len(history)-500:]
+	if len(history) > maxPromptHistoryEntries {
+		history = history[len(history)-maxPromptHistoryEntries:]
 	}
 	return history
 }
@@ -42,30 +52,91 @@ func (m *model) addHistory(text string) {
 	if text == "" {
 		return
 	}
+	if len(text) > maxPromptHistoryBytes {
+		return
+	}
+	prev := m.history
 	if len(m.history) == 0 || m.history[len(m.history)-1] != text {
 		m.history = append(m.history, text)
 	}
-	if len(m.history) > 500 {
-		m.history = m.history[len(m.history)-500:]
+	if len(m.history) > maxPromptHistoryEntries {
+		m.history = m.history[len(m.history)-maxPromptHistoryEntries:]
 	}
-	if m.app.ephemeral || m.app.dataDir == "" {
+	if m.app == nil || m.app.ephemeral || m.app.dataDir == "" {
 		return
 	}
-	if data, err := json.Marshal(m.history); err == nil && len(data) <= 2*1024*1024 {
-		_ = os.MkdirAll(m.app.dataDir, 0o700)
-		if f, err := os.CreateTemp(m.app.dataDir, ".prompt-history-*"); err == nil {
-			name := f.Name()
-			defer os.Remove(name)
-			_, writeErr := f.Write(data)
-			closeErr := f.Close()
-			if writeErr == nil && closeErr == nil {
-				_ = os.Rename(name, filepath.Join(m.app.dataDir, "prompt-history.json"))
-			}
+	data, err := json.Marshal(m.history)
+	if err != nil {
+		return
+	}
+	for len(m.history) > 1 && len(data) > maxPromptHistoryBytes {
+		m.history = m.history[1:]
+		data, err = json.Marshal(m.history)
+		if err != nil {
+			return
 		}
 	}
+	if len(data) > maxPromptHistoryBytes {
+		m.history = prev
+		return
+	}
+	_ = writeHistoryFileAtomic(m.app.dataDir, data)
+}
+
+func writeHistoryFileAtomic(dir string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".prompt-history-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(name)
+		}
+	}()
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	dst := filepath.Join(dir, "prompt-history.json")
+	if err := os.Rename(name, dst); err != nil {
+		if runtime.GOOS == "windows" {
+			bak := dst + ".bak"
+			_ = os.Remove(bak)
+			if rerr := os.Rename(dst, bak); rerr == nil {
+				if rerr2 := os.Rename(name, dst); rerr2 == nil {
+					keepTmp = true
+					_ = os.Remove(bak)
+					return nil
+				}
+				_ = os.Rename(bak, dst)
+			}
+		}
+		return err
+	}
+	keepTmp = true
+	return nil
 }
 
 func (m model) handleHistorySearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	isCycle := false
 	switch msg.String() {
 	case "esc", "ctrl+c":
 		m.historySearch = false
@@ -78,7 +149,14 @@ func (m model) handleHistorySearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.historySearch = false
 		return m, nil
 	case "ctrl+r":
-		m.historyMatch--
+		isCycle = true
+		if len(m.history) == 0 {
+			m.historyMatch = -1
+		} else if m.historyMatch <= 0 {
+			m.historyMatch = len(m.history) - 1
+		} else {
+			m.historyMatch--
+		}
 	case "backspace":
 		runes := []rune(m.historyQuery)
 		if len(runes) > 0 {
@@ -91,8 +169,22 @@ func (m model) handleHistorySearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.historyMatch = len(m.history) - 1
 		}
 	}
-	for m.historyMatch >= 0 && !strings.Contains(strings.ToLower(m.history[m.historyMatch]), strings.ToLower(m.historyQuery)) {
+	if len(m.history) == 0 {
+		m.historyMatch = -1
+		return m, nil
+	}
+	if m.historyMatch >= len(m.history) {
+		m.historyMatch = len(m.history) - 1
+	}
+	query := strings.ToLower(m.historyQuery)
+	for m.historyMatch >= 0 && !strings.Contains(strings.ToLower(m.history[m.historyMatch]), query) {
 		m.historyMatch--
+	}
+	if isCycle && m.historyMatch < 0 {
+		m.historyMatch = len(m.history) - 1
+		for m.historyMatch >= 0 && !strings.Contains(strings.ToLower(m.history[m.historyMatch]), query) {
+			m.historyMatch--
+		}
 	}
 	return m, nil
 }
