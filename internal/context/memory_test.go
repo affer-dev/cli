@@ -1,6 +1,7 @@
 package context
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,5 +88,75 @@ func TestSubtreeLazyLoad(t *testing.T) {
 	files := LoadSubtree(root, filepath.Join(sub, "x.go"))
 	if len(files) != 1 || !strings.Contains(files[0].Content, "pkg rules") {
 		t.Errorf("subtree load failed: %+v", files)
+	}
+}
+
+func TestBoundedMemoryFileAndImportRefusal(t *testing.T) {
+	dir := t.TempDir()
+	oversized := bytes.Repeat([]byte("a"), maxMemoryFileBytes+1)
+	if err := os.WriteFile(filepath.Join(dir, "huge.md"), oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := ExpandImports("@huge.md", dir, 5)
+	if err != nil {
+		t.Fatalf("ExpandImports error: %v", err)
+	}
+	if !strings.Contains(out, "[import refused: huge.md") {
+		t.Fatalf("expected oversized import refusal, got: %q", out)
+	}
+
+	// Oversized AFFER.md should be skipped safely by Load.
+	if err := os.WriteFile(filepath.Join(dir, "AFFER.md"), oversized, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("normal agents"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, err := Load(Options{Root: dir})
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+	if len(files) != 1 || files[0].Content != "normal agents" {
+		t.Fatalf("expected only normal AGENTS.md loaded, got: %+v", files)
+	}
+}
+
+func TestLoadDeduplicatesSymlinkedAdditionalDir(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "repo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AFFER.md"), []byte("unique project rule"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "repo-link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	files, err := Load(Options{
+		Root:           root,
+		AdditionalDirs: []string{link},
+		ContextPaths:   []string{"AFFER.md"},
+	})
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("expected AFFER.md loaded once across symlink alias, got %d: %+v", len(files), files)
+	}
+}
+
+func TestExpandImportsPreservesBareAtAndTabs(t *testing.T) {
+	dir := t.TempDir()
+	input := "@\n@foo\tbar\nnormal line"
+	out, err := ExpandImports(input, dir, 5)
+	if err != nil {
+		t.Fatalf("ExpandImports error: %v", err)
+	}
+	if out != input {
+		t.Fatalf("expected bare @ and tabbed directive preserved verbatim:\ngot:  %q\nwant: %q", out, input)
 	}
 }

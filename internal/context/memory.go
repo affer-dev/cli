@@ -2,12 +2,53 @@
 package context
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
 )
+
+const maxMemoryFileBytes = 512 << 10 // 512 KiB
+
+var (
+	errMemoryNotRegular = errors.New("not a regular file")
+	errMemoryTooLarge   = errors.New("exceeds 512 KiB size limit")
+)
+
+// readBoundedMemoryFile opens path, verifies it is a regular file within
+// maxBytes, and reads its contents without loading unbounded data into memory.
+func readBoundedMemoryFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errMemoryNotRegular
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		return nil, errMemoryTooLarge
+	}
+	if maxBytes <= 0 {
+		return io.ReadAll(f)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errMemoryTooLarge
+	}
+	return data, nil
+}
 
 // DefaultContextPaths are checked at the project root.
 var DefaultContextPaths = []string{
@@ -48,11 +89,15 @@ func Load(opts Options) ([]MemoryFile, error) {
 		if err != nil {
 			return
 		}
-		if seen[resolved] {
+		dedupeKey := resolveThroughExistingSymlinks(resolved)
+		if runtime.GOOS == "windows" {
+			dedupeKey = strings.ToLower(dedupeKey)
+		}
+		if seen[dedupeKey] {
 			return
 		}
-		seen[resolved] = true
-		content, err := os.ReadFile(resolved)
+		seen[dedupeKey] = true
+		content, err := readBoundedMemoryFile(resolved, maxMemoryFileBytes)
 		if err != nil {
 			return
 		}
@@ -137,7 +182,7 @@ func LoadSubtree(root, touchedPath string) []MemoryFile {
 		}
 		for _, name := range []string{"AFFER.md", "CLAUDE.md"} {
 			p := filepath.Join(dir, name)
-			if data, err := os.ReadFile(p); err == nil {
+			if data, err := readBoundedMemoryFile(p, maxMemoryFileBytes); err == nil {
 				expanded, _ := ExpandImports(string(data), dir, 5)
 				out = append(out, MemoryFile{Path: p, Content: expanded, Source: "subtree"})
 			}
@@ -153,6 +198,13 @@ func LoadSubtree(root, touchedPath string) []MemoryFile {
 	return out
 }
 
+func normalizeWindowsDrive(p string) string {
+	if runtime.GOOS == "windows" && len(p) >= 2 && p[1] == ':' && p[0] >= 'a' && p[0] <= 'z' {
+		return string(p[0]-('a'-'A')) + p[1:]
+	}
+	return p
+}
+
 func sameResolvedPath(a, b string) bool {
 	ca := filepath.Clean(a)
 	cb := filepath.Clean(b)
@@ -161,6 +213,11 @@ func sameResolvedPath(a, b string) bool {
 	}
 	if rb, err := filepath.EvalSymlinks(cb); err == nil {
 		cb = rb
+	}
+	ca = normalizeWindowsDrive(ca)
+	cb = normalizeWindowsDrive(cb)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
 }
@@ -192,8 +249,8 @@ func resolveThroughExistingSymlinks(p string) string {
 
 // isWithinBoundary guards @import against path escapes (including symlinks and Unix root paths).
 func isWithinBoundary(baseDir, target string) bool {
-	baseAbs := resolveThroughExistingSymlinks(baseDir)
-	targetAbs := resolveThroughExistingSymlinks(target)
+	baseAbs := normalizeWindowsDrive(resolveThroughExistingSymlinks(baseDir))
+	targetAbs := normalizeWindowsDrive(resolveThroughExistingSymlinks(target))
 	rel, err := filepath.Rel(baseAbs, targetAbs)
 	if err != nil {
 		return false
@@ -217,7 +274,7 @@ func expandImports(content, baseDir string, maxDepth int, chain map[string]bool)
 	var b strings.Builder
 	for _, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "@") && !strings.Contains(trimmed, " ") {
+		if len(trimmed) > 1 && strings.HasPrefix(trimmed, "@") && !strings.ContainsAny(trimmed, " \t") {
 			target := strings.TrimPrefix(trimmed, "@")
 			full := target
 			if strings.HasPrefix(target, "/") || strings.HasPrefix(target, `\`) {
@@ -229,12 +286,19 @@ func expandImports(content, baseDir string, maxDepth int, chain map[string]bool)
 				b.WriteString("[import refused: " + target + " escapes " + baseDir + "]\n")
 				continue
 			}
-			data, err := os.ReadFile(full)
+			data, err := readBoundedMemoryFile(full, maxMemoryFileBytes)
 			if err != nil {
-				b.WriteString(line + "\n")
+				if errors.Is(err, errMemoryTooLarge) || errors.Is(err, errMemoryNotRegular) {
+					b.WriteString("[import refused: " + target + " (" + err.Error() + ")]\n")
+				} else {
+					b.WriteString(line + "\n")
+				}
 				continue
 			}
 			key := resolveThroughExistingSymlinks(full)
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(key)
+			}
 			if chain[key] {
 				b.WriteString("[import skipped: " + target + " (circular import)]\n")
 				continue
