@@ -13,13 +13,25 @@ import (
 const (
 	maxGitIgnoreBytes        = 256 << 10
 	maxGitIgnoreCacheEntries = 512
+	maxGitPointerBytes       = 4 << 10
+)
+
+type gitIgnoreMatchKind uint8
+
+const (
+	gitIgnoreMatchGlob gitIgnoreMatchKind = iota
+	gitIgnoreMatchLiteral
+	gitIgnoreMatchSuffix
 )
 
 type gitIgnoreRule struct {
-	pattern  string
-	negated  bool
-	dirOnly  bool
-	anchored bool
+	pattern       string
+	suffix        string
+	kind          gitIgnoreMatchKind
+	negated       bool
+	dirOnly       bool
+	anchored      bool
+	hasDoublestar bool
 }
 
 type gitIgnoreFile struct {
@@ -189,12 +201,21 @@ func (s *gitIgnoreStack) isRepoRelIgnored(repoRel string, isDir bool) bool {
 }
 
 func matchGitIgnoreRule(r gitIgnoreRule, subRel, baseName string) bool {
+	switch r.kind {
+	case gitIgnoreMatchLiteral:
+		if r.anchored {
+			return subRel == r.pattern
+		}
+		return baseName == r.pattern
+	case gitIgnoreMatchSuffix:
+		return strings.HasSuffix(baseName, r.suffix)
+	}
 	if !r.anchored {
 		ok, _ := doublestar.Match(r.pattern, baseName)
 		if ok {
 			return true
 		}
-		if strings.Contains(r.pattern, "**") {
+		if r.hasDoublestar {
 			ok, _ = doublestar.Match(r.pattern, subRel)
 			return ok
 		}
@@ -245,6 +266,7 @@ func loadGitIgnoreFile(path string) []gitIgnoreRule {
 }
 
 func parseGitIgnore(content string) []gitIgnoreRule {
+	content = strings.TrimPrefix(content, "\xef\xbb\xbf")
 	var rules []gitIgnoreRule
 	for _, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		// Trim unescaped trailing spaces.
@@ -278,15 +300,25 @@ func parseGitIgnore(content string) []gitIgnoreRule {
 		} else if strings.Contains(line, "/") {
 			anchored = true
 		}
-		if line == "" {
+		if line == "" || !doublestar.ValidatePattern(line) {
 			continue
 		}
-		rules = append(rules, gitIgnoreRule{
+		rule := gitIgnoreRule{
 			pattern:  line,
 			negated:  negated,
 			dirOnly:  dirOnly,
 			anchored: anchored,
-		})
+		}
+		if !strings.ContainsAny(line, "*?[\\{") {
+			rule.kind = gitIgnoreMatchLiteral
+		} else if !anchored && strings.HasPrefix(line, "*") && !strings.ContainsAny(line[1:], "*?[\\{/") {
+			rule.kind = gitIgnoreMatchSuffix
+			rule.suffix = line[1:]
+		} else {
+			rule.kind = gitIgnoreMatchGlob
+			rule.hasDoublestar = strings.Contains(line, "**")
+		}
+		rules = append(rules, rule)
 	}
 	return rules
 }
@@ -319,7 +351,7 @@ func findGitWorktreeRoot(absDir string) (repoRoot, gitDir, commonDir string) {
 			if info.IsDir() {
 				return dir, dotGit, ""
 			}
-			if data, rerr := os.ReadFile(dotGit); rerr == nil {
+			if data, rerr := readBoundedSmallFile(dotGit, maxGitPointerBytes); rerr == nil {
 				line := strings.TrimSpace(string(data))
 				if strings.HasPrefix(line, "gitdir:") {
 					target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
@@ -328,7 +360,7 @@ func findGitWorktreeRoot(absDir string) (repoRoot, gitDir, commonDir string) {
 					}
 					resolvedGitDir := filepath.Clean(target)
 					var resolvedCommon string
-					if cdRaw, cerr := os.ReadFile(filepath.Join(resolvedGitDir, "commondir")); cerr == nil {
+					if cdRaw, cerr := readBoundedSmallFile(filepath.Join(resolvedGitDir, "commondir"), maxGitPointerBytes); cerr == nil {
 						cd := strings.TrimSpace(string(cdRaw))
 						if cd != "" {
 							if !filepath.IsAbs(cd) {
@@ -348,4 +380,23 @@ func findGitWorktreeRoot(absDir string) (repoRoot, gitDir, commonDir string) {
 		}
 		dir = parent
 	}
+}
+
+func readBoundedSmallFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+		return nil, os.ErrInvalid
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, os.ErrInvalid
+	}
+	return data, nil
 }

@@ -125,3 +125,128 @@ func TestGitIgnoreCacheBoundedAndOversizedSkipped(t *testing.T) {
 		t.Fatalf("gitIgnoreCache len = %d, exceeds max %d", cacheLen, maxGitIgnoreCacheEntries)
 	}
 }
+
+func TestParseAndMatchGitIgnoreFastPathsBOMAndInvalid(t *testing.T) {
+	content := "\xef\xbb\xbf# BOM comment on line 1\n" +
+		"node_modules/\n" +
+		"dist\n" +
+		"*.log\n" +
+		"!keep.log\n" +
+		"/root-only.txt\n" +
+		"a/**/b.txt\n" +
+		"[unclosed\n"
+
+	rules := parseGitIgnore(content)
+	for _, r := range rules {
+		if r.pattern == "[unclosed" {
+			t.Fatal("malformed [unclosed pattern should have been skipped at parse time")
+		}
+		if strings.HasPrefix(r.pattern, "\xef\xbb\xbf") {
+			t.Fatalf("BOM leaked into rule pattern: %q", r.pattern)
+		}
+	}
+
+	// Verify fast-path classification.
+	kinds := map[string]gitIgnoreMatchKind{}
+	for _, r := range rules {
+		kinds[r.pattern] = r.kind
+	}
+	if kinds["node_modules"] != gitIgnoreMatchLiteral || kinds["dist"] != gitIgnoreMatchLiteral || kinds["root-only.txt"] != gitIgnoreMatchLiteral {
+		t.Fatalf("expected literal classification, got %+v", kinds)
+	}
+	if kinds["*.log"] != gitIgnoreMatchSuffix || kinds["keep.log"] != gitIgnoreMatchLiteral {
+		t.Fatalf("expected suffix/literal classification, got %+v", kinds)
+	}
+	if kinds["a/**/b.txt"] != gitIgnoreMatchGlob {
+		t.Fatalf("expected glob classification for doublestar, got %+v", kinds)
+	}
+
+	st := &gitIgnoreStack{
+		layers: []gitIgnoreFile{{baseRel: "", rules: rules}},
+	}
+	cases := []struct {
+		rel   string
+		isDir bool
+		want  bool
+	}{
+		{"node_modules", true, true},
+		{"node_modules", false, false}, // dirOnly
+		{"pkg/node_modules", true, true},
+		{"dist", false, true},
+		{"sub/dist", true, true},
+		{"app.log", false, true},
+		{"sub/debug.log", false, true},
+		{"keep.log", false, false}, // negated
+		{"sub/keep.log", false, false},
+		{"root-only.txt", false, true},
+		{"sub/root-only.txt", false, false}, // anchored
+		{"a/x/y/b.txt", false, true},
+		{"a/b.txt", false, true},
+		{"c/b.txt", false, false},
+		{"src/main.go", false, false},
+	}
+	for _, tc := range cases {
+		if got := st.isIgnored(tc.rel, tc.isDir); got != tc.want {
+			t.Errorf("isIgnored(%q, isDir=%v) = %v, want %v", tc.rel, tc.isDir, got, tc.want)
+		}
+	}
+
+	// BOM directly before a real rule on line 1 (not a comment).
+	bomRules := parseGitIgnore("\xef\xbb\xbf*.tmp\n")
+	if len(bomRules) != 1 || bomRules[0].pattern != "*.tmp" || bomRules[0].kind != gitIgnoreMatchSuffix {
+		t.Fatalf("BOM-prefixed rule failed: %+v", bomRules)
+	}
+}
+
+func TestFindGitWorktreeRootOversizedPointerFile(t *testing.T) {
+	dir := t.TempDir()
+	dotGit := filepath.Join(dir, ".git")
+	oversized := "gitdir: " + strings.Repeat("a", maxGitPointerBytes+100)
+	if err := os.WriteFile(dotGit, []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoRoot, gitDir, commonDir := findGitWorktreeRoot(dir)
+	if repoRoot != filepath.Clean(dir) || gitDir != "" || commonDir != "" {
+		t.Fatalf("findGitWorktreeRoot(oversized .git) = (%q, %q, %q), want (%q, \"\", \"\")", repoRoot, gitDir, commonDir, filepath.Clean(dir))
+	}
+}
+
+func BenchmarkGitIgnoreMatch(b *testing.B) {
+	rules := parseGitIgnore(strings.Join([]string{
+		"node_modules/",
+		"dist/",
+		"build/",
+		"vendor/",
+		"*.log",
+		"*.pyc",
+		"*.o",
+		"*.tmp",
+		"package-lock.json",
+		"/coverage/",
+		"**/__pycache__/**",
+		"!important.log",
+	}, "\n"))
+	st := &gitIgnoreStack{
+		layers: []gitIgnoreFile{{baseRel: "", rules: rules}},
+	}
+	samples := []struct {
+		rel   string
+		isDir bool
+	}{
+		{"src/app/main.go", false},
+		{"src/app/handler_test.go", false},
+		{"pkg/ui/components/button.tsx", false},
+		{"logs/server.log", false},
+		{"important.log", false},
+		{"web/node_modules", true},
+		{"internal/cache/data.tmp", false},
+		{"docs/architecture/overview.md", false},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for _, s := range samples {
+			_ = st.isIgnored(s.rel, s.isDir)
+		}
+	}
+}
