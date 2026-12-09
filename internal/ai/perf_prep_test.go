@@ -157,3 +157,78 @@ func BenchmarkEstimateInputTokens(b *testing.B) {
 		}
 	}
 }
+
+func TestNormalizeMessagesDeterministicIDsAndDedup(t *testing.T) {
+	// Case 1: missing following user message + duplicate CallID + empty assistant ID fallback.
+	msgs := []schema.Message{
+		{ID: "u1", Role: schema.RoleUser, Parts: []schema.Part{{ID: "p1", Type: schema.PartText, Text: "hi"}}},
+		{ID: "a1", Role: schema.RoleAssistant, Parts: []schema.Part{
+			{ID: "tc1", Type: schema.PartToolCall, CallID: "c1", Tool: "read"},
+			{ID: "tc2", Type: schema.PartToolCall, CallID: "c1", Tool: "read"},
+			{ID: "tc3", Type: schema.PartToolCall, CallID: "c2", Tool: "grep"},
+		}},
+	}
+	first := normalizeMessages(msgs)
+	second := normalizeMessages(msgs)
+
+	if len(first) != 3 || len(second) != 3 {
+		t.Fatalf("expected 3 messages, got %d and %d", len(first), len(second))
+	}
+	if first[2].ID != "syn-msg-a1" || second[2].ID != first[2].ID {
+		t.Fatalf("expected deterministic synthetic user ID syn-msg-a1, got %q vs %q", first[2].ID, second[2].ID)
+	}
+	if len(first[2].Parts) != 2 {
+		t.Fatalf("expected 2 deduplicated synthetic tool_results, got %d: %+v", len(first[2].Parts), first[2].Parts)
+	}
+	if first[2].Parts[0].ID != "syn-tr-a1-c1" || first[2].Parts[1].ID != "syn-tr-a1-c2" {
+		t.Fatalf("unexpected synthetic part IDs: %+v", first[2].Parts)
+	}
+	if first[2].Parts[0].ID != second[2].Parts[0].ID || first[2].Parts[1].ID != second[2].Parts[1].ID {
+		t.Fatalf("synthetic part IDs not deterministic across calls")
+	}
+
+	// Case 2: existing following user message missing a tool_result also gets deterministic IDs.
+	msgs2 := []schema.Message{
+		{ID: "", Role: schema.RoleAssistant, Parts: []schema.Part{
+			{ID: "tc1", Type: schema.PartToolCall, CallID: "c9", Tool: "bash"},
+		}},
+		{ID: "u2", Role: schema.RoleUser, Parts: []schema.Part{{ID: "p2", Type: schema.PartText, Text: "next"}}},
+	}
+	outA := normalizeMessages(msgs2)
+	outB := normalizeMessages(msgs2)
+	if outA[1].Parts[0].ID != "syn-tr-0-c9" || outA[1].Parts[0].ID != outB[1].Parts[0].ID {
+		t.Fatalf("expected deterministic fallback ID syn-tr-0-c9, got %q vs %q", outA[1].Parts[0].ID, outB[1].Parts[0].ID)
+	}
+}
+
+func BenchmarkNormalizeMessagesClean(b *testing.B) {
+	msgs := make([]schema.Message, 0, 60)
+	for i := 0; i < 30; i++ {
+		callID := fmt.Sprintf("call-%02d", i)
+		msgs = append(msgs,
+			schema.Message{
+				ID:   fmt.Sprintf("a-%02d", i),
+				Role: schema.RoleAssistant,
+				Parts: []schema.Part{
+					{ID: "t", Type: schema.PartText, Text: "Running tool."},
+					{ID: "tc", Type: schema.PartToolCall, CallID: callID, Tool: "read"},
+				},
+			},
+			schema.Message{
+				ID:   fmt.Sprintf("u-%02d", i),
+				Role: schema.RoleUser,
+				Parts: []schema.Part{
+					{ID: "tr", Type: schema.PartToolResult, CallID: callID, Tool: "read", Output: "ok"},
+				},
+			},
+		)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got := normalizeMessages(msgs)
+		if len(got) != len(msgs) {
+			b.Fatalf("unexpected len %d", len(got))
+		}
+	}
+}
