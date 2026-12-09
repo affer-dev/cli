@@ -19,7 +19,8 @@ const sseMaxEvent = 4 << 20 // 4MB
 // It is CRLF tolerant, ignores colon comment lines and joins multiple
 // data: lines of one event with "\n".
 type sseReader struct {
-	br *bufio.Reader
+	br            *bufio.Reader
+	seenFirstLine bool
 }
 
 func newSSEReader(r io.Reader) *sseReader {
@@ -58,6 +59,10 @@ func (r *sseReader) nextEvent() (payload string, comment string, err error) {
 		line, atEOF, err := r.readLine()
 		if err != nil {
 			return "", "", err
+		}
+		if !r.seenFirstLine {
+			r.seenFirstLine = true
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
 		}
 		trimmed := trimCRLF(line)
 		if atEOF && trimmed == "" && buf.Len() == 0 {
@@ -144,13 +149,25 @@ func readSSEStream(
 
 	var (
 		mu          sync.Mutex
+		statusMu    sync.Mutex
 		gotData     bool
 		timedOut    bool
 		lastComment string
 		lastNotice  time.Time
 		startWait   = time.Now()
-		deadline    = startWait.Add(firstTimeout)
+		deadline    time.Time
 	)
+	if firstTimeout > 0 {
+		deadline = startWait.Add(firstTimeout)
+	}
+	emitStatus := func(msg string) {
+		if onStatus == nil || msg == "" {
+			return
+		}
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		onStatus(msg)
+	}
 
 	pollInterval := 200 * time.Millisecond
 	if firstTimeout > 0 && firstTimeout/4 < pollInterval {
@@ -186,7 +203,7 @@ func readSSEStream(
 				if shouldNotice {
 					lastNotice = now
 				}
-				expired := !now.Before(d)
+				expired := !d.IsZero() && !now.Before(d)
 				if expired {
 					timedOut = true
 				}
@@ -197,7 +214,7 @@ func readSSEStream(
 					if cmt != "" {
 						msg = "waiting on provider (" + cmt + ")…"
 					}
-					onStatus(msg)
+					emitStatus(msg)
 				}
 				if expired {
 					_ = body.Close()
@@ -266,14 +283,18 @@ func readSSEStream(
 			}
 			mu.Unlock()
 			if noticeMsg != "" {
-				onStatus(noticeMsg)
+				emitStatus(noticeMsg)
 			}
 			continue
 		}
 
 		mu.Lock()
 		gotData = true
-		deadline = now.Add(idleTimeout)
+		if idleTimeout > 0 {
+			deadline = now.Add(idleTimeout)
+		} else {
+			deadline = time.Time{}
+		}
 		mu.Unlock()
 
 		emittedAny = true

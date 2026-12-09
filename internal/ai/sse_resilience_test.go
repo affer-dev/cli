@@ -3,6 +3,7 @@ package ai
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -230,4 +231,104 @@ func TestParseRetryAfterAndBackoffClamp(t *testing.T) {
 	if clamped := backoffDelay(1, huge); clamped != retryCapDelay {
 		t.Errorf("backoffDelay(1, huge) = %v, want %v", clamped, retryCapDelay)
 	}
+}
+
+func TestReadSSEStreamOnStatusSerialized(t *testing.T) {
+	withShortStreamTimeouts(t, 2*time.Second, 2*time.Second, 10*time.Millisecond)
+
+	pr, pw := io.Pipe()
+	go func() {
+		defer pw.Close()
+		for i := 0; i < 15; i++ {
+			_, _ = pw.Write([]byte(": keepalive\n\n"))
+			time.Sleep(2 * time.Millisecond)
+		}
+		_, _ = pw.Write([]byte("data: ok\n\n"))
+	}()
+
+	// Intentionally unsynchronized callback to catch concurrent onStatus calls under -race.
+	var statuses []string
+	count := 0
+	var gotPayload string
+	emitted, err := readSSEStream(context.Background(), pr, func(msg string) {
+		count++
+		statuses = append(statuses, msg)
+	}, func(payload string) bool {
+		gotPayload = payload
+		return true
+	})
+	if err != nil {
+		t.Fatalf("readSSEStream: %v", err)
+	}
+	if !emitted || gotPayload != "ok" {
+		t.Fatalf("emitted=%v payload=%q, want true/'ok'", emitted, gotPayload)
+	}
+	if count == 0 || len(statuses) != count {
+		t.Fatalf("expected status callbacks, got count=%d len=%d", count, len(statuses))
+	}
+}
+
+func TestSSEReaderStripsLeadingUTF8BOM(t *testing.T) {
+	sr := newSSEReader(strings.NewReader("\xef\xbb\xbfdata: hello\n\ndata: second\n\n"))
+	first, err := sr.Next()
+	if err != nil {
+		t.Fatalf("first Next(): %v", err)
+	}
+	if first != "hello" {
+		t.Fatalf("first payload = %q, want %q", first, "hello")
+	}
+	second, err := sr.Next()
+	if err != nil {
+		t.Fatalf("second Next(): %v", err)
+	}
+	if second != "second" {
+		t.Fatalf("second payload = %q, want %q", second, "second")
+	}
+}
+
+func TestReadSSEStreamZeroTimeoutsDisableExpiration(t *testing.T) {
+	t.Run("zero_first_event_timeout", func(t *testing.T) {
+		withShortStreamTimeouts(t, 0, 200*time.Millisecond, 0)
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			time.Sleep(30 * time.Millisecond)
+			_, _ = pw.Write([]byte("data: delayed-first\n\n"))
+		}()
+
+		var payloads []string
+		emitted, err := readSSEStream(context.Background(), pr, nil, func(p string) bool {
+			payloads = append(payloads, p)
+			return true
+		})
+		if err != nil {
+			t.Fatalf("unexpected error with firstTimeout=0: %v", err)
+		}
+		if !emitted || len(payloads) != 1 || payloads[0] != "delayed-first" {
+			t.Fatalf("emitted=%v payloads=%q, want ['delayed-first']", emitted, payloads)
+		}
+	})
+
+	t.Run("zero_idle_timeout", func(t *testing.T) {
+		withShortStreamTimeouts(t, 200*time.Millisecond, 0, 0)
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			_, _ = pw.Write([]byte("data: first\n\n"))
+			time.Sleep(30 * time.Millisecond)
+			_, _ = pw.Write([]byte("data: delayed-second\n\n"))
+		}()
+
+		var payloads []string
+		emitted, err := readSSEStream(context.Background(), pr, nil, func(p string) bool {
+			payloads = append(payloads, p)
+			return true
+		})
+		if err != nil {
+			t.Fatalf("unexpected error with idleTimeout=0: %v", err)
+		}
+		if !emitted || len(payloads) != 2 || payloads[1] != "delayed-second" {
+			t.Fatalf("emitted=%v payloads=%q, want ['first', 'delayed-second']", emitted, payloads)
+		}
+	})
 }
