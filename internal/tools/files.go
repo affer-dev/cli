@@ -231,6 +231,12 @@ func similarFiles(p string) string {
 	if len(names) == 0 {
 		return ""
 	}
+	sort.Strings(names)
+	const maxSimilarFiles = 8
+	if len(names) > maxSimilarFiles {
+		extra := len(names) - maxSimilarFiles
+		names = append(names[:maxSimilarFiles:maxSimilarFiles], fmt.Sprintf("... (+%d more)", extra))
+	}
 	return "\nDid you mean: " + strings.Join(names, ", ") + "?"
 }
 
@@ -257,6 +263,8 @@ func staleReadErrorKey(c *Context, path, canonKey string) string {
 
 const maxToolFileBytes = 64 * 1024 * 1024
 
+var maxEditFileBytes int64 = maxToolFileBytes
+
 func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -265,7 +273,19 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 	if info.Size() > maxBytes {
 		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxBytes)
 	}
-	return os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds the %d-byte safety limit; use shell commands to inspect a bounded portion", maxBytes)
+	}
+	return data, nil
 }
 
 // writeFileAtomic replaces regular files through a same-directory temporary
@@ -315,10 +335,30 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		if !existed {
+			return err
+		}
+		// Windows refuses os.Rename over an existing destination; swap via a
+		// same-directory backup and roll back if the replacement rename fails.
+		bakName := tmpName + ".bak"
+		if bakErr := os.Rename(path, bakName); bakErr != nil {
+			return err
+		}
+		if renErr := os.Rename(tmpName, path); renErr != nil {
+			_ = os.Rename(bakName, path)
+			return renErr
+		}
+		_ = os.Remove(bakName)
+	}
+	return nil
 }
 
 func registerWrite(r *Registry) {
@@ -339,7 +379,11 @@ func registerWrite(r *Registry) {
 		}
 		content := argStr(args, "content")
 		encoded := []byte(content)
-		if old, err := os.ReadFile(p); err == nil {
+		old, readErr := readFileBounded(p, maxEditFileBytes)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return Result{IsErr: true, Output: readErr.Error()}
+		}
+		if readErr == nil {
 			_, format, err := decodeFileText(old, ctx.fileEncoding(p))
 			if err != nil {
 				return Result{IsErr: true, Output: err.Error()}
@@ -395,8 +439,11 @@ func registerEdit(r *Registry) {
 		newText := argStr(args, "newText", "new_string")
 		replaceAll := argBool(args, "replaceAll", "replace_all")
 
-		disk, statErr := os.ReadFile(p)
+		disk, statErr := readFileBounded(p, maxEditFileBytes)
 		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				return Result{IsErr: true, Output: statErr.Error()}
+			}
 			if oldText != "" {
 				return Result{IsErr: true, Output: statErr.Error() + " (empty oldText creates a file)"}
 			}
@@ -672,6 +719,9 @@ func readStreaming(ctx *Context, p, canon string, info os.FileInfo, offset, limi
 			return Result{IsErr: true, Output: lerr.Error()}, true
 		}
 
+		if truncated {
+			lineBytes = trimIncompleteUTF8Tail(lineBytes)
+		}
 		if !utf8.Valid(lineBytes) {
 			return Result{}, false
 		}
@@ -852,4 +902,22 @@ func countRemainingNewlines(r io.Reader) int {
 		}
 	}
 	return total
+}
+
+// trimIncompleteUTF8Tail strips up to 3 trailing bytes that form an incomplete
+// multi-byte UTF-8 sequence split at a byte-truncation boundary, while leaving
+// genuine invalid UTF-8 bytes untouched so non-UTF-8 files still fall back.
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	n := len(b)
+	start := n - 1
+	for start > 0 && n-start < 4 && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
 }
