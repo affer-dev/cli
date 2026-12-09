@@ -6,11 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestBlockedFetchHost(t *testing.T) {
@@ -522,4 +524,104 @@ func TestFetchCacheByteCapAndConcurrentRace(t *testing.T) {
 	if c.totalBytes > c.maxBytes {
 		t.Fatalf("totalBytes=%d exceeds maxBytes=%d after concurrent puts", c.totalBytes, c.maxBytes)
 	}
+}
+
+func TestBlockedFetchSSRFZeroNetAndLocalNAT64(t *testing.T) {
+	blocked := []string{
+		"0.0.0.1",
+		"0.127.0.1",
+		"[::ffff:0.0.0.1]",
+		"64:ff9b:1::1",
+	}
+	for _, h := range blocked {
+		if !blockedFetchHost(h) {
+			t.Errorf("blockedFetchHost(%q) = false, want true", h)
+		}
+		addr, ok := parseFetchAddr(h)
+		if !ok {
+			t.Fatalf("parseFetchAddr(%q) failed", h)
+		}
+		if !blockedFetchAddr(addr) {
+			t.Errorf("blockedFetchAddr(%q) = false, want true", h)
+		}
+		dialTarget := h + ":80"
+		if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+			dialTarget = "[" + h + "]:80"
+		}
+		if err := fetchDialControl("tcp", dialTarget, nil); !errors.Is(err, ErrBlockedFetchAddr) {
+			t.Errorf("fetchDialControl(%q) = %v, want ErrBlockedFetchAddr", dialTarget, err)
+		}
+	}
+
+	// Public IPs remain allowed.
+	pub := netip.MustParseAddr("93.184.216.34")
+	if blockedFetchHost("93.184.216.34") || blockedFetchAddr(pub) {
+		t.Fatal("public IP 93.184.216.34 was unexpectedly blocked")
+	}
+	if err := fetchDialControl("tcp", "93.184.216.34:443", nil); err != nil {
+		t.Fatalf("fetchDialControl(93.184.216.34:443) = %v, want nil", err)
+	}
+}
+
+func TestWebSearchUTF8SafeTruncation(t *testing.T) {
+	// Construct an HTML search response whose total length exceeds fetchMaxBytes
+	// and places a 4-byte UTF-8 rune ("🚀") right across the fetchMaxBytes cut.
+	prefix := `<html><body><a class="result__a" href="https://example.com/1">Title</a><a class="result__snippet">`
+	// Pad so a 4-byte rune straddles fetchMaxBytes.
+	padLen := fetchMaxBytes - len(prefix) - 2
+	body := prefix + strings.Repeat("a", padLen) + "🚀tail</a></body></html>"
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer ts.Close()
+	allowTestServer(t, ts)
+	t.Setenv("AFFER_SEARCH_ENDPOINT", ts.URL)
+
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "web_search", `{"query":"utf8"}`)
+	if res.IsErr {
+		t.Fatalf("web_search unexpected error: %s", res.Output)
+	}
+	if !utf8.ValidString(res.Output) {
+		t.Fatalf("web_search output is not valid UTF-8")
+	}
+}
+
+func TestFetchCacheEvictionOverwriteAndExpirationClearsOrderSlots(t *testing.T) {
+	c := &fetchCache{maxEntries: 2, maxBytes: 1024, maxEntryBytes: 512}
+	c.put("k1", "v1", "text/plain")
+	c.put("k2", "v2", "text/plain")
+	// Overwrite k1 and verify order & entry invariants.
+	c.put("k1", "v1-new", "text/plain")
+	if got, _, _, ok := c.get("k1"); !ok || got != "v1-new" {
+		t.Fatalf("get(k1) = (%q, %v), want (v1-new, true)", got, ok)
+	}
+	// Evict oldest (k2) by inserting k3.
+	c.put("k3", "v3", "text/plain")
+	if _, _, _, ok := c.get("k2"); ok {
+		t.Fatal("k2 should have been evicted")
+	}
+	// Expire k1 and trigger sweepExpiredLocked via put.
+	c.mu.Lock()
+	e := c.entries["k1"]
+	e.stamp = time.Now().Add(-fetchCacheTTL - time.Second)
+	c.entries["k1"] = e
+	c.mu.Unlock()
+
+	c.put("k4", "v4", "text/plain")
+	if _, _, _, ok := c.get("k1"); ok {
+		t.Fatal("expired k1 should have been swept")
+	}
+	// Verify backing array slots beyond len(c.order) are zeroed.
+	c.mu.Lock()
+	full := c.order[:cap(c.order)]
+	for i := len(c.order); i < len(full); i++ {
+		if full[i] != "" {
+			c.mu.Unlock()
+			t.Fatalf("backing array slot %d retained evicted key %q", i, full[i])
+		}
+	}
+	c.mu.Unlock()
 }

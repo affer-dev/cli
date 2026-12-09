@@ -106,7 +106,9 @@ func (c *fetchCache) deleteEntryLocked(key string) {
 func (c *fetchCache) removeOrderKeyLocked(key string) {
 	for i, k := range c.order {
 		if k == key {
-			c.order = append(c.order[:i], c.order[i+1:]...)
+			copy(c.order[i:], c.order[i+1:])
+			c.order[len(c.order)-1] = ""
+			c.order = c.order[:len(c.order)-1]
 			return
 		}
 	}
@@ -122,6 +124,7 @@ func (c *fetchCache) sweepExpiredLocked() {
 		}
 		kept = append(kept, k)
 	}
+	clear(c.order[len(kept):])
 	c.order = kept
 }
 
@@ -164,6 +167,7 @@ func (c *fetchCache) put(key, body, mime string, redirects ...string) {
 	c.order = append(c.order, key)
 	for (len(c.entries) > maxEntries || c.totalBytes > maxBytes) && len(c.order) > 0 {
 		oldest := c.order[0]
+		c.order[0] = ""
 		c.order = c.order[1:]
 		c.deleteEntryLocked(oldest)
 	}
@@ -308,10 +312,12 @@ func convertHTML(html string, asMarkdown bool) string {
 
 var (
 	blockedFetchPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT (Tailscale, Alibaba Cloud metadata 100.100.100.200)
-		netip.MustParsePrefix("192.0.0.0/24"),  // IETF protocol assignments
-		netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking
-		netip.MustParsePrefix("240.0.0.0/4"),   // Reserved & limited broadcast (255.255.255.255)
+		netip.MustParsePrefix("0.0.0.0/8"),      // "This network" (RFC 1122; routes to loopback on Linux)
+		netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT (Tailscale, Alibaba Cloud metadata 100.100.100.200)
+		netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+		netip.MustParsePrefix("198.18.0.0/15"),  // Benchmarking
+		netip.MustParsePrefix("240.0.0.0/4"),    // Reserved & limited broadcast (255.255.255.255)
+		netip.MustParsePrefix("64:ff9b:1::/48"), // Local-use NAT64 (RFC 8215)
 	}
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 	blockedInternalHosts = []string{
@@ -366,8 +372,8 @@ func blockedFetchHost(host string) bool {
 			return true
 		}
 	}
-	if ip := net.ParseIP(strings.SplitN(h, "%", 2)[0]); ip != nil {
-		return blockedFetchIP(ip)
+	if addr, ok := parseFetchAddr(h); ok {
+		return blockedFetchAddr(addr)
 	}
 	return false
 }
@@ -391,10 +397,25 @@ func fetchDialControl(network, address string, _ syscall.RawConn) error {
 	if err != nil {
 		host = address
 	}
-	if ip := net.ParseIP(strings.SplitN(host, "%", 2)[0]); ip != nil && blockedFetchIP(ip) {
+	if addr, ok := parseFetchAddr(host); ok && blockedFetchAddr(addr) {
 		return ErrBlockedFetchAddr
 	}
 	return nil
+}
+
+func parseFetchAddr(host string) (netip.Addr, bool) {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if i := strings.IndexByte(h, '%'); i >= 0 {
+		h = h[:i]
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr, true
 }
 
 // newFetchClient builds the fetch HTTP client: a dialer-level SSRF guard plus
@@ -665,11 +686,12 @@ func registerWebSearch(r *Registry) {
 		if err != nil {
 			return Result{IsErr: true, Output: "web_search: read error: " + err.Error()}
 		}
-		if len(data) > fetchMaxBytes {
-			data = data[:fetchMaxBytes]
+		body := string(data)
+		if len(body) > fetchMaxBytes {
+			body = utf8Prefix(body, fetchMaxBytes)
 		}
 
-		results, err := parseSearchResponse(resp.Header.Get("Content-Type"), string(data))
+		results, err := parseSearchResponse(resp.Header.Get("Content-Type"), body)
 		if err != nil {
 			return Result{IsErr: true, Output: "web_search: " + err.Error()}
 		}
