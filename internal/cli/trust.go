@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -31,11 +32,23 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "--dir" && i+1 < len(args):
+		case a == "--dir":
+			if i+1 >= len(args) {
+				fmt.Fprintf(c.err(), "affer %s: --dir requires a value\n", cmd)
+				return ExitUsage
+			}
 			i++
-			dir = args[i]
+			dir = strings.TrimSpace(args[i])
+			if dir == "" {
+				fmt.Fprintf(c.err(), "affer %s: --dir requires a non-empty value\n", cmd)
+				return ExitUsage
+			}
 		case strings.HasPrefix(a, "--dir="):
-			dir = strings.TrimPrefix(a, "--dir=")
+			dir = strings.TrimSpace(strings.TrimPrefix(a, "--dir="))
+			if dir == "" {
+				fmt.Fprintf(c.err(), "affer %s: --dir requires a non-empty value\n", cmd)
+				return ExitUsage
+			}
 		case a == "-h" || a == "--help":
 			fmt.Fprintf(c.out(), "usage: affer %s [--dir <project>]\n", cmd)
 			return ExitOK
@@ -58,6 +71,15 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 		target = abs
 	}
 	if approve {
+		info, err := os.Stat(abs)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer trust: %v\n", err)
+			return ExitError
+		}
+		if !info.IsDir() {
+			fmt.Fprintf(c.err(), "affer trust: %s is not a directory\n", abs)
+			return ExitError
+		}
 		if err := config.TrustProjectDir(abs); err != nil {
 			fmt.Fprintf(c.err(), "affer trust: %v\n", err)
 			return ExitError
