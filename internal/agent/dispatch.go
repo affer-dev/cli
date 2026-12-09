@@ -29,6 +29,7 @@ type execResult struct {
 	hookNotes        []string
 	callID           string
 	tool             string
+	canonicalArgs    string
 	output           string
 	isError          bool
 	denied           bool
@@ -99,7 +100,8 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 			st.lastErrTool = ""
 			st.errToolStreak = 0
 		}
-		rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartToolResult, CallID: r.callID, Tool: r.tool, Output: r.output, IsError: r.isError})
+		modelOutput := annotateToolFailure(st, r)
+		rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartToolResult, CallID: r.callID, Tool: r.tool, Output: modelOutput, IsError: r.isError})
 		for _, image := range r.attachments {
 			attachParts = append(attachParts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: image.Path, Mime: image.Mime, Text: image.Text})
 		}
@@ -357,12 +359,13 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 	tctx := st.tctx
 	ev := st.ev
 	argsMap, _ := call.Args.(map[string]any)
+	canonArgs := canonicalToolArgs(call)
 	ev(schema.AgentEvent{Type: "tool_start", Tool: call.Tool, CallID: call.CallID, Args: call.Args})
 
 	if !a.isToolAllowed(call.Tool) {
 		out := fmt.Sprintf("[permission denied]: tool %q not in session allowed tools", call.Tool)
 		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: "permission_denial", failSig: out}
+		return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, finishPermDenied: true, failClass: "permission_denial", failSig: out}
 	}
 
 	// PreToolUse hook may block.
@@ -370,7 +373,7 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 	if pre != nil && pre.Blocked {
 		out := "[PreToolUse Hook Blocked]: " + pre.Reason
 		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, failClass: "hook_block", failSig: out}
+		return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, failClass: "hook_block", failSig: out}
 	}
 	var notes []string
 	if pre != nil {
@@ -385,7 +388,7 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 		if st.roundDeniedLocked() {
 			out := "[permission denied]: another call in this round was denied"
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
+			return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
 		}
 		var askFn func(permissions.ToolCall, string) (permissions.Tier, error)
 		if askPerm := st.opts.Hooks.AskPermission; askPerm != nil {
@@ -412,7 +415,7 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 			}
 			out := "[permission denied]: " + d.Reason
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out, hookNotes: notes}
+			return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out, hookNotes: notes}
 		}
 		allowedPaths = d.AllowedPaths
 	}
@@ -445,7 +448,7 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 			failSig = res.Output
 		}
 	}
-	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes}
+	return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes}
 }
 
 func appendNote(notes []string, note string) []string {

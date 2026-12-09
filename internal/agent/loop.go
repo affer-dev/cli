@@ -56,6 +56,8 @@ type sessionRunState struct {
 	summaryID       string
 	lastErrTool     string
 	errToolStreak   int
+	lastFailKey     string
+	sameFailStreak  int
 	stopHookActive  bool
 
 	turnInTok      int64
