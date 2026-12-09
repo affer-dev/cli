@@ -351,7 +351,7 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 
 	if len(req.Tools) > 0 {
 		var decls []map[string]any
-		for _, t := range req.Tools {
+		for _, t := range sortToolDefs(req.Tools) {
 			params := stripGeminiSchemaKeys(t.Parameters)
 			if params == nil {
 				params = map[string]any{"type": "object"}

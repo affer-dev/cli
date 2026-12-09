@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -468,4 +469,58 @@ func TestTransportTimeoutParityAllProviders(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSortToolDefsDeterministicAndTransportTuning(t *testing.T) {
+	unsorted := []ToolDef{
+		{Name: "write", Description: "w", Parameters: map[string]any{"type": "object"}},
+		{Name: "bash", Description: "b", Parameters: map[string]any{"type": "object"}},
+		{Name: "read", Description: "r", Parameters: map[string]any{"type": "object"}},
+		{Name: "edit", Description: "e", Parameters: map[string]any{"type": "object"}},
+	}
+	wantOrder := []string{"bash", "edit", "read", "write"}
+
+	// Anthropic
+	ap := newAnthropicProvider(ProviderConfig{Name: "anthropic"})
+	ab, err := ap.buildBody(ChatRequest{Model: "claude-sonnet-5-5", Tools: unsorted}, nil, 4096, false)
+	if err != nil {
+		t.Fatalf("anthropic buildBody: %v", err)
+	}
+	var aObj map[string]any
+	if err := json.Unmarshal(ab, &aObj); err != nil {
+		t.Fatal(err)
+	}
+	aTools := aObj["tools"].([]any)
+	for i, want := range wantOrder {
+		if got := aTools[i].(map[string]any)["name"]; got != want {
+			t.Fatalf("anthropic tool[%d] = %v, want %s", i, got, want)
+		}
+	}
+
+	// OpenAI Chat
+	op := newOpenAIProvider(ProviderConfig{Name: "openai"})
+	ob, err := op.buildBody(ChatRequest{Model: "gpt-5", Tools: unsorted}, nil, 4096)
+	if err != nil {
+		t.Fatalf("openai buildBody: %v", err)
+	}
+	var oObj map[string]any
+	if err := json.Unmarshal(ob, &oObj); err != nil {
+		t.Fatal(err)
+	}
+	oTools := oObj["tools"].([]any)
+	for i, want := range wantOrder {
+		if got := oTools[i].(map[string]any)["function"].(map[string]any)["name"]; got != want {
+			t.Fatalf("openai tool[%d] = %v, want %s", i, got, want)
+		}
+	}
+
+	// Shared HTTP transport tuning
+	tr, ok := sharedHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", sharedHTTPClient.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 || tr.MaxIdleConnsPerHost < 16 || tr.MaxIdleConns < 64 {
+		t.Fatalf("shared transport not tuned: h2=%v maxIdle=%d maxIdlePerHost=%d",
+			tr.ForceAttemptHTTP2, tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
 }

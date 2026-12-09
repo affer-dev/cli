@@ -244,7 +244,7 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 
 	// Tools; the last tool definition carries cache_control.
 	var tools []map[string]any
-	for _, t := range req.Tools {
+	for _, t := range sortToolDefs(req.Tools) {
 		params := t.Parameters
 		if params == nil {
 			params = map[string]any{"type": "object"}

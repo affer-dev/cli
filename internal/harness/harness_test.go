@@ -114,3 +114,21 @@ func TestScaffoldPreservesDefaultVersionUntilEdited(t *testing.T) {
 		t.Fatalf("expected custom tools.md to change harness version")
 	}
 }
+
+func TestDefaultBasePromptCompactTokenBudget(t *testing.T) {
+	// Keep DefaultBasePrompt tight and high-signal (<= 550 est tokens / <= 2200 chars).
+	estTokens := len(DefaultBasePrompt) / 4
+	if len(DefaultBasePrompt) > 2200 || estTokens > 550 {
+		t.Fatalf("DefaultBasePrompt bloated: %d chars (~%d est tokens), want <= 2200 chars (~550 tokens)", len(DefaultBasePrompt), estTokens)
+	}
+	for _, want := range []string{
+		"root cause",
+		"parallel",
+		"surgical edits",
+		"Verify",
+	} {
+		if !strings.Contains(strings.ToLower(DefaultBasePrompt), strings.ToLower(want)) {
+			t.Errorf("DefaultBasePrompt missing core guidance %q", want)
+		}
+	}
+}

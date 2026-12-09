@@ -278,6 +278,7 @@ func (a *Agent) toolDefs() []ai.ToolDef {
 		}
 		out = append(out, ai.ToolDef{Name: d.Name, Description: d.Description, Parameters: d.Params})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

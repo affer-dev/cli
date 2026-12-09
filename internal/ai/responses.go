@@ -165,7 +165,7 @@ func (p *responsesProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 	body["input"] = input
 	if len(req.Tools) > 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
-		for _, tool := range req.Tools {
+		for _, tool := range sortToolDefs(req.Tools) {
 			params := tool.Parameters
 			if params == nil {
 				params = map[string]any{"type": "object", "properties": map[string]any{}}

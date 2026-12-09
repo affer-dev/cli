@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -77,6 +78,7 @@ func (b *baseProvider) runChat(ctx context.Context, req ChatRequest, tr chatTran
 		return ch, nil
 	}
 
+	req.Tools = sortToolDefs(req.Tools)
 	msgs := normalizeMessages(req.Messages)
 
 	go func() {
@@ -156,4 +158,29 @@ func runSSEStream(
 		return
 	}
 	dec.Finish()
+}
+
+// sortToolDefs returns a deterministically name-sorted copy of tools when the
+// input is not already sorted, keeping JSON tool-definition prefixes byte-
+// identical across rounds for provider prompt caching.
+func sortToolDefs(tools []ToolDef) []ToolDef {
+	if len(tools) <= 1 {
+		return tools
+	}
+	sorted := true
+	for i := 1; i < len(tools); i++ {
+		if tools[i-1].Name > tools[i].Name {
+			sorted = false
+			break
+		}
+	}
+	if sorted {
+		return tools
+	}
+	out := make([]ToolDef, len(tools))
+	copy(out, tools)
+	slices.SortFunc(out, func(a, b ToolDef) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
 }
