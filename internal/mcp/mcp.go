@@ -152,6 +152,40 @@ func (c *Conn) withStderr(err error, wait bool) error {
 	return err
 }
 
+// Alive reports whether the connection is open and its transport has not failed.
+func (c *Conn) Alive() bool {
+	if c == nil {
+		return false
+	}
+	c.pendMu.Lock()
+	defer c.pendMu.Unlock()
+	return !c.closed && c.readErr == nil
+}
+
+// transportError wraps a transport/EOF/broken-pipe failure so callers can
+// distinguish server crashes from application RPCError or context cancellation.
+type transportError struct {
+	err error
+}
+
+func (e *transportError) Error() string { return e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
+
+func isTransportCrash(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		return false
+	}
+	var te *transportError
+	return errors.As(err, &te)
+}
+
 type rpcResult struct {
 	result  json.RawMessage
 	err     *RPCError
@@ -166,14 +200,35 @@ type RPCError struct {
 
 func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
 
+const (
+	maxRapidRestarts = 3
+	restartWindow    = 60 * time.Second
+)
+
+type serverRestartState struct {
+	mu             sync.Mutex // serializes reconnects per server
+	recentRestarts []time.Time
+}
+
 // Client manages all MCP servers.
 type Client struct {
-	mu    sync.Mutex
-	conns map[string]*Conn
+	mu          sync.Mutex
+	conns       map[string]*Conn
+	cfgs        map[string]ServerConfig
+	restarts    map[string]*serverRestartState
+	initBudget  time.Duration
+	cachedIndex *toolIndex
+	indexGen    uint64
 }
 
 // NewClient creates an empty client.
-func NewClient() *Client { return &Client{conns: map[string]*Conn{}} }
+func NewClient() *Client {
+	return &Client{
+		conns:    map[string]*Conn{},
+		cfgs:     map[string]ServerConfig{},
+		restarts: map[string]*serverRestartState{},
+	}
+}
 
 // ConnectAll connects every enabled server with a per-server init budget.
 func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget time.Duration) map[string]error {
@@ -185,6 +240,23 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 			initBudget = time.Duration(ms) * time.Millisecond
 		}
 	}
+	c.mu.Lock()
+	c.initBudget = initBudget
+	if c.cfgs == nil {
+		c.cfgs = map[string]ServerConfig{}
+	}
+	if c.restarts == nil {
+		c.restarts = map[string]*serverRestartState{}
+	}
+	for _, cfg := range cfgs {
+		if !cfg.Disabled {
+			c.cfgs[cfg.Name] = cfg
+		}
+	}
+	c.cachedIndex = nil
+	c.indexGen++
+	c.mu.Unlock()
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	errs := map[string]error{}
@@ -204,6 +276,8 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 			} else {
 				c.mu.Lock()
 				c.conns[cfg.Name] = conn
+				c.cachedIndex = nil
+				c.indexGen++
 				c.mu.Unlock()
 			}
 			mu.Unlock()
@@ -224,6 +298,8 @@ func (c *Client) Close() map[string]error {
 		conns[k] = v
 	}
 	c.conns = map[string]*Conn{}
+	c.cachedIndex = nil
+	c.indexGen++
 	c.mu.Unlock()
 	errs := map[string]error{}
 	for name, conn := range conns {
@@ -244,10 +320,14 @@ func (c *Client) Conn(name string) *Conn {
 // Tools returns all discovered MCP tools across all connected servers,
 // ordered by server name. Names are unique across servers.
 func (c *Client) Tools() []Tool {
-	return c.index().tools
+	idx := c.index()
+	out := make([]Tool, len(idx.tools))
+	copy(out, idx.tools)
+	return out
 }
 
 type toolRoute struct {
+	server   string
 	conn     *Conn
 	original string
 }
@@ -257,11 +337,16 @@ type toolIndex struct {
 	route map[string]toolRoute
 }
 
-// index lists tools server by server in name order. A name that another
-// server already uses gets a numbered suffix, so routing is unambiguous and
-// the same configuration always yields the same names.
+// index lists tools server by server in name order and caches the result until
+// connections change (ConnectAll, reconnect, or Close).
 func (c *Client) index() toolIndex {
 	c.mu.Lock()
+	if c.cachedIndex != nil {
+		idx := *c.cachedIndex
+		c.mu.Unlock()
+		return idx
+	}
+	gen := c.indexGen
 	servers := make([]string, 0, len(c.conns))
 	for name := range c.conns {
 		servers = append(servers, name)
@@ -271,6 +356,7 @@ func (c *Client) index() toolIndex {
 		conns[k] = v
 	}
 	c.mu.Unlock()
+
 	sort.Strings(servers)
 	idx := toolIndex{route: map[string]toolRoute{}}
 	for _, server := range servers {
@@ -279,11 +365,107 @@ func (c *Client) index() toolIndex {
 			if _, taken := idx.route[t.Name]; taken {
 				t.Name = uniqueToolName(t.Name, func(n string) bool { _, ok := idx.route[n]; return ok })
 			}
-			idx.route[t.Name] = toolRoute{conn: conn, original: t.OriginalName}
+			idx.route[t.Name] = toolRoute{server: server, conn: conn, original: t.OriginalName}
 			idx.tools = append(idx.tools, t)
 		}
 	}
+
+	c.mu.Lock()
+	if c.indexGen == gen {
+		copyIdx := idx
+		c.cachedIndex = &copyIdx
+	}
+	c.mu.Unlock()
 	return idx
+}
+
+func (c *Client) restartStateFor(server string) *serverRestartState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.restarts == nil {
+		c.restarts = map[string]*serverRestartState{}
+	}
+	rs, ok := c.restarts[server]
+	if !ok {
+		rs = &serverRestartState{}
+		c.restarts[server] = rs
+	}
+	return rs
+}
+
+func (c *Client) resetRestartCounter(server string) {
+	rs := c.restartStateFor(server)
+	rs.mu.Lock()
+	rs.recentRestarts = nil
+	rs.mu.Unlock()
+}
+
+// reconnectServer closes deadConn and establishes a fresh connection for server
+// from retained config. Concurrent callers serialize per server so only one
+// subprocess is spawned.
+func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *Conn) (*Conn, error) {
+	rs := c.restartStateFor(server)
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+
+	// Double-check if another goroutine already replaced deadConn with a live one.
+	c.mu.Lock()
+	if cur := c.conns[server]; cur != nil && cur != deadConn && cur.Alive() {
+		c.mu.Unlock()
+		return cur, nil
+	}
+	cfg, hasCfg := c.cfgs[server]
+	budget := c.initBudget
+	c.mu.Unlock()
+
+	if !hasCfg {
+		return nil, fmt.Errorf("mcp: server %q has no stored configuration for reconnect", server)
+	}
+	if budget <= 0 {
+		budget = defaultInitBudget
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-restartWindow)
+	kept := rs.recentRestarts[:0]
+	for _, ts := range rs.recentRestarts {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	rs.recentRestarts = kept
+	if len(rs.recentRestarts) >= maxRapidRestarts {
+		if deadConn != nil {
+			_ = deadConn.Close()
+		}
+		return nil, fmt.Errorf("mcp: server %q crashed repeatedly; restart throttled (%d restarts in %s)", server, maxRapidRestarts, restartWindow)
+	}
+	rs.recentRestarts = append(rs.recentRestarts, now)
+
+	if deadConn != nil {
+		_ = deadConn.Close()
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	fresh, err := Connect(cctx, cfg)
+	if err != nil {
+		c.mu.Lock()
+		if c.conns[server] == deadConn {
+			delete(c.conns, server)
+		}
+		c.cachedIndex = nil
+		c.indexGen++
+		c.mu.Unlock()
+		return nil, fmt.Errorf("mcp: reconnect server %q failed: %w", server, err)
+	}
+
+	c.mu.Lock()
+	c.conns[server] = fresh
+	c.cachedIndex = nil
+	c.indexGen++
+	c.mu.Unlock()
+	return fresh, nil
 }
 
 // CallTool routes a prefixed `mcp__<server>__<tool>` invocation to the matching server.
@@ -292,25 +474,65 @@ func (c *Client) CallTool(ctx context.Context, fullName string, args map[string]
 	return result.Text(), err
 }
 
-// CallToolResult routes a call without flattening its multimodal content.
+// CallToolResult routes a call without flattening its multimodal content,
+// auto-reconnecting dead servers before send and restarting on mid-call crashes
+// without re-executing potentially non-idempotent calls.
 func (c *Client) CallToolResult(ctx context.Context, fullName string, args map[string]any) (ToolResult, error) {
+	var server, original string
+	var conn *Conn
 	if r, ok := c.index().route[fullName]; ok && r.original != "" {
-		return r.conn.callToolResult(ctx, r.original, args)
+		server, conn, original = r.server, r.conn, r.original
+	} else {
+		if !strings.HasPrefix(fullName, "mcp__") {
+			return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+		}
+		rest := strings.TrimPrefix(fullName, "mcp__")
+		sep := strings.Index(rest, "__")
+		if sep <= 0 {
+			return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+		}
+		server = rest[:sep]
+		conn = c.Conn(server)
+		if conn == nil {
+			var err error
+			conn, err = c.reconnectServer(ctx, server, nil)
+			if err != nil {
+				return ToolResult{}, fmt.Errorf("mcp: server %q not connected: %w", server, err)
+			}
+		}
 	}
-	if !strings.HasPrefix(fullName, "mcp__") {
-		return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+
+	// Dead before send: transparently reconnect once before executing.
+	if !conn.Alive() {
+		fresh, err := c.reconnectServer(ctx, server, conn)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		conn = fresh
 	}
-	rest := strings.TrimPrefix(fullName, "mcp__")
-	sep := strings.Index(rest, "__")
-	if sep <= 0 {
-		return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+
+	var (
+		res ToolResult
+		err error
+	)
+	if original != "" {
+		res, err = conn.callToolResult(ctx, original, args)
+	} else {
+		res, err = conn.CallToolResult(ctx, fullName, args)
 	}
-	server := rest[:sep]
-	conn := c.Conn(server)
-	if conn == nil {
-		return ToolResult{}, fmt.Errorf("mcp: server %q not connected", server)
+	if err == nil {
+		c.resetRestartCounter(server)
+		return res, nil
 	}
-	return conn.CallToolResult(ctx, fullName, args)
+
+	// Crash mid-call: do NOT blindly re-execute; restart for the next call.
+	if isTransportCrash(err) && ctx.Err() == nil {
+		if _, rerr := c.reconnectServer(ctx, server, conn); rerr != nil {
+			return ToolResult{}, fmt.Errorf("mcp: server %q crashed mid-call (reconnect failed: %v): %w", server, rerr, err)
+		}
+		return ToolResult{}, fmt.Errorf("mcp: server %q crashed mid-call and was restarted (call was not retried): %w", server, err)
+	}
+	return ToolResult{}, err
 }
 
 // exposedToolName returns mcp__<server>__<tool> restricted to
@@ -384,9 +606,31 @@ func (c *Client) Prompts() []Prompt {
 func (c *Client) GetPrompt(ctx context.Context, server, name string, args map[string]string) (string, error) {
 	conn := c.Conn(server)
 	if conn == nil {
-		return "", fmt.Errorf("mcp: server %q not connected", server)
+		var err error
+		conn, err = c.reconnectServer(ctx, server, nil)
+		if err != nil {
+			return "", fmt.Errorf("mcp: server %q not connected: %w", server, err)
+		}
 	}
-	return conn.GetPrompt(ctx, name, args)
+	if !conn.Alive() {
+		fresh, err := c.reconnectServer(ctx, server, conn)
+		if err != nil {
+			return "", err
+		}
+		conn = fresh
+	}
+	out, err := conn.GetPrompt(ctx, name, args)
+	if err == nil {
+		c.resetRestartCounter(server)
+		return out, nil
+	}
+	if isTransportCrash(err) && ctx.Err() == nil {
+		if _, rerr := c.reconnectServer(ctx, server, conn); rerr != nil {
+			return "", fmt.Errorf("mcp: server %q crashed mid-call (reconnect failed: %v): %w", server, rerr, err)
+		}
+		return "", fmt.Errorf("mcp: server %q crashed mid-call and was restarted: %w", server, err)
+	}
+	return "", err
 }
 
 // Connect opens one server connection and performs the initialize handshake.
@@ -561,7 +805,7 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 	if c.readErr != nil {
 		err := c.readErr
 		c.pendMu.Unlock()
-		return nil, c.withStderr(err, true)
+		return nil, &transportError{err: c.withStderr(err, true)}
 	}
 	c.pending[id] = ch
 	c.pendMu.Unlock()
@@ -585,7 +829,7 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 		select {
 		case r := <-ch:
 			if r.connErr != nil {
-				return nil, c.withStderr(r.connErr, true)
+				return nil, &transportError{err: c.withStderr(r.connErr, true)}
 			}
 			if r.err != nil {
 				return nil, r.err
@@ -596,7 +840,7 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				return nil, c.withStderr(err, true)
+				return nil, &transportError{err: c.withStderr(err, true)}
 			}
 			written = nil
 		case <-ctx.Done():
