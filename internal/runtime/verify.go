@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,10 +109,27 @@ func (b *boundedBuffer) String() (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	raw := b.buf.Bytes()
-	for len(raw) > 0 && !utf8.Valid(raw) {
-		raw = raw[:len(raw)-1]
+	if b.truncated {
+		raw = trimIncompleteTrailingUTF8(raw)
 	}
 	return string(raw), b.truncated
+}
+
+// trimIncompleteTrailingUTF8 trims only an incomplete trailing UTF-8 rune
+// (at most 3 bytes) split by a hard byte-length cap, leaving earlier bytes intact.
+func trimIncompleteTrailingUTF8(raw []byte) []byte {
+	n := len(raw)
+	if n == 0 || raw[n-1] < 0x80 {
+		return raw
+	}
+	start := n - 1
+	for steps := 0; steps < 3 && start > 0 && (raw[start]&0xc0) == 0x80; steps++ {
+		start--
+	}
+	if !utf8.FullRune(raw[start:]) {
+		return raw[:start]
+	}
+	return raw
 }
 
 // RunVerify executes a verification command in opts.Root with scrubbed env,
@@ -143,38 +161,62 @@ func RunVerify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	shellPath := strings.TrimSpace(opts.ShellPath)
-	shellArgs := opts.ShellArgs
-	if shellPath == "" {
-		shellPath = procenv.FindBash()
-		if shellPath == "" {
-			shellPath = procenv.FindShell()
-		}
-		shellArgs = []string{"-c"}
-	} else if len(shellArgs) == 0 {
-		shellArgs = []string{"-c"}
+	spec := procenv.Spec{
+		ShellPath: strings.TrimSpace(opts.ShellPath),
+		Dir:       strings.TrimSpace(opts.Root),
 	}
-	argv := append(append([]string(nil), shellArgs...), cmdText)
-
-	cmd := exec.Command(shellPath, argv...)
-	if strings.TrimSpace(opts.Root) != "" {
-		cmd.Dir = opts.Root
+	if len(opts.ShellArgs) > 0 {
+		spec.ShellArgs = append(append([]string(nil), opts.ShellArgs...), cmdText)
+	} else {
+		spec.Command = cmdText
 	}
-	cmd.Env = procenv.Filtered(os.Environ())
-	procenv.PrepareTree(cmd)
+	prep, err := procenv.DefaultRunner().Prepare(runCtx, spec)
+	if err != nil {
+		return VerifyResult{
+			Command:      cmdText,
+			AutoDetected: autoDetected,
+		}, fmt.Errorf("prepare verify command: %w", err)
+	}
+	defer prep.Cleanup()
+	cmd := prep.Cmd
 
-	outBuf := &boundedBuffer{max: maxOut}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return VerifyResult{
+			Command:      cmdText,
+			AutoDetected: autoDetected,
+		}, fmt.Errorf("create verify pipe: %w", err)
+	}
+	cmd.Stdout = pw
+	cmd.Stderr = pw
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return VerifyResult{
 			Command:      cmdText,
 			AutoDetected: autoDetected,
 			Duration:     time.Since(start),
 		}, fmt.Errorf("start verify command: %w", err)
 	}
+	_ = pw.Close()
+
+	outBuf := &boundedBuffer{max: maxOut}
+	copyDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(outBuf, pr)
+		close(copyDone)
+	}()
+	finishPipe := func() {
+		select {
+		case <-copyDone:
+		case <-time.After(300 * time.Millisecond):
+		}
+		_ = pr.Close()
+		<-copyDone
+	}
+
 	pg := procenv.AssignProcessGroup(cmd)
 	defer pg.Release()
 
@@ -190,8 +232,13 @@ func RunVerify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 	case <-runCtx.Done():
 		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
 		pg.Kill(cmd)
-		waitErr = <-waitCh
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(2 * time.Second):
+			waitErr = runCtx.Err()
+		}
 	}
+	finishPipe()
 
 	dur := time.Since(start)
 	output, truncated := outBuf.String()
