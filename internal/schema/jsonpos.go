@@ -68,11 +68,14 @@ func ParseJSONC(src string) (*Node, error) {
 	return n, nil
 }
 
+const maxJSONCDepth = 512
+
 type jsoncParser struct {
-	src  []rune
-	pos  int
-	line int
-	col  int
+	src   []rune
+	pos   int
+	line  int
+	col   int
+	depth int
 }
 
 func (p *jsoncParser) errf(format string, args ...any) error {
@@ -208,26 +211,32 @@ func (p *jsoncParser) parseString() (strRes, error) {
 				if err != nil {
 					return strRes{}, err
 				}
-				if v >= 0xD800 && v <= 0xDBFF {
-					if p.pos+6 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
-						p.next()
-						p.next()
-						v2, err := p.readHex4()
-						if err != nil {
-							return strRes{}, err
-						}
-						if v2 >= 0xDC00 && v2 <= 0xDFFF {
-							b.WriteRune(utf16.DecodeRune(v, v2))
-						} else {
+				for {
+					if v >= 0xD800 && v <= 0xDBFF {
+						if p.pos+6 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
+							p.next()
+							p.next()
+							v2, err := p.readHex4()
+							if err != nil {
+								return strRes{}, err
+							}
+							if v2 >= 0xDC00 && v2 <= 0xDFFF {
+								b.WriteRune(utf16.DecodeRune(v, v2))
+								break
+							}
 							b.WriteRune(utf8.RuneError)
+							v = v2
+							continue
 						}
-					} else {
 						b.WriteRune(utf8.RuneError)
+						break
 					}
-				} else if v >= 0xDC00 && v <= 0xDFFF {
-					b.WriteRune(utf8.RuneError)
-				} else {
+					if v >= 0xDC00 && v <= 0xDFFF {
+						b.WriteRune(utf8.RuneError)
+						break
+					}
 					b.WriteRune(v)
+					break
 				}
 			default:
 				return strRes{}, p.errf("bad escape \\%s", string(e))
@@ -265,6 +274,12 @@ func (p *jsoncParser) readHex4() (rune, error) {
 }
 
 func (p *jsoncParser) parseObject() (*Node, error) {
+	p.depth++
+	if p.depth > maxJSONCDepth {
+		p.depth--
+		return nil, p.errf("nesting depth exceeds maximum (%d)", maxJSONCDepth)
+	}
+	defer func() { p.depth-- }()
 	line, col := p.line, p.col
 	p.next() // {
 	n := &Node{Kind: KindObject, Line: line, Col: col,
@@ -327,6 +342,12 @@ func (p *jsoncParser) parseObject() (*Node, error) {
 }
 
 func (p *jsoncParser) parseArray() (*Node, error) {
+	p.depth++
+	if p.depth > maxJSONCDepth {
+		p.depth--
+		return nil, p.errf("nesting depth exceeds maximum (%d)", maxJSONCDepth)
+	}
+	defer func() { p.depth-- }()
 	line, col := p.line, p.col
 	p.next() // [
 	n := &Node{Kind: KindArray, Line: line, Col: col}
@@ -432,17 +453,23 @@ func (p *jsoncParser) parseNull() (*Node, error) {
 }
 
 func (p *jsoncParser) matchWord(w string) bool {
-	end := p.pos + len([]rune(w))
-	if end > len(p.src) || string(p.src[p.pos:end]) != w {
+	n := len(w)
+	end := p.pos + n
+	if end > len(p.src) {
 		return false
 	}
-	if end < len(p.src) {
-		nr := p.src[end]
-		if (nr >= 'a' && nr <= 'z') || (nr >= 'A' && nr <= 'Z') || nr == '_' {
+	for i := 0; i < n; i++ {
+		if p.src[p.pos+i] != rune(w[i]) {
 			return false
 		}
 	}
-	for i := 0; i < len([]rune(w)); i++ {
+	if end < len(p.src) {
+		nr := p.src[end]
+		if (nr >= 'a' && nr <= 'z') || (nr >= 'A' && nr <= 'Z') || (nr >= '0' && nr <= '9') || nr == '_' {
+			return false
+		}
+	}
+	for i := 0; i < n; i++ {
 		p.next()
 	}
 	return true
