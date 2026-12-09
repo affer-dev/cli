@@ -213,12 +213,14 @@ func TestLayerMergePrecedence(t *testing.T) {
   "bash": { "defaultTimeoutMs": 5000 }
 }
 `)
-	write(t, filepath.Join(dir, "affer.json"), `{
+	projectPath := filepath.Join(dir, "affer.json")
+	write(t, projectPath, `{
   "model": "project/two",
   "tui": { "theme": "gruvbox" },
   "providers": { "alpha": { "apiKey": "literal-key" } }
 }
 `)
+	trustProject(t, projectPath)
 	extra := filepath.Join(t.TempDir(), "extra.json")
 	write(t, extra, `{
   "model": "extra/three",

@@ -182,6 +182,10 @@ func stripUntrustedProject(layer map[string]any) []string {
 	drop(layer, "sandbox", "sandbox") // prevent untrusted repo weakening sandbox or widening writable paths
 	drop(layer, "telemetry", "telemetry")
 
+	if data, ok := layer["data"].(map[string]any); ok {
+		drop(data, "directory", "data.directory")
+	}
+
 	if bash, ok := layer["bash"].(map[string]any); ok {
 		drop(bash, "banned", "bash.banned")
 		drop(bash, "safeRead", "bash.safeRead")
@@ -205,6 +209,7 @@ func stripUntrustedProject(layer map[string]any) []string {
 			}
 			drop(pm, "baseURL", "providers."+name+".baseURL")
 			drop(pm, "baseUrl", "providers."+name+".baseUrl")
+			drop(pm, "apiKey", "providers."+name+".apiKey")
 			drop(pm, "headers", "providers."+name+".headers")
 		}
 	}
