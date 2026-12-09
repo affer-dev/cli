@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -391,7 +392,7 @@ func renderFoldedDiff(row *ToolRow, t Theme, width int) string {
 			run := j - i
 			if run > 4 {
 				writeFoldedDiffLine(&b, t, indent, body[i])
-				b.WriteString(indent + t.Dim.Render("⋯ "+itoa(run-2)+" unchanged lines") + "\n")
+				b.WriteString(indent + t.Dim.Render("⋯ "+strconv.Itoa(run-2)+" unchanged lines") + "\n")
 				writeFoldedDiffLine(&b, t, indent, body[j-1])
 				emitted += 3
 			} else {
@@ -442,7 +443,7 @@ func renderFoldedWrite(row *ToolRow, t Theme, width int) string {
 		b.WriteString(indent + t.DiffAdd.Render("+"+row.Preview[i]) + "\n")
 	}
 	if len(row.Preview) > shown {
-		b.WriteString(indent + t.Dim.Render("⋯ "+itoa(len(row.Preview)-shown)+" more lines · ctrl+o for full content") + "\n")
+		b.WriteString(indent + t.Dim.Render("⋯ "+strconv.Itoa(len(row.Preview)-shown)+" more lines · ctrl+o for full content") + "\n")
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
@@ -453,7 +454,7 @@ func renderPatchSummary(row *ToolRow, t Theme) string {
 	lines := strings.Split(strings.TrimSuffix(row.FullResult, "\n"), "\n")
 	const maxLines = 10
 	if len(lines) > maxLines {
-		lines = append(lines[:maxLines], "⋯ "+itoa(len(lines)-maxLines)+" more files")
+		lines = append(lines[:maxLines], "⋯ "+strconv.Itoa(len(lines)-maxLines)+" more files")
 	}
 	indent := "  " + t.Dim.Render("│ ")
 	var b strings.Builder
@@ -557,7 +558,7 @@ func renderThinking(tb *ThinkingBlock, t Theme) string {
 
 func renderThinkingWidth(tb *ThinkingBlock, t Theme, width int) string {
 	if !tb.Expanded {
-		n := itoa(lineCount(tb.Text))
+		n := strconv.Itoa(lineCount(tb.Text))
 		word := "lines"
 		if n == "1" {
 			word = "line"
@@ -712,28 +713,6 @@ func indent(s, pad string) string {
 	return strings.Join(lines, "\n")
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
-
 // RenderStatus renders the pulsing activity line while a run is in
 // flight: `* Thinking… (2s · ↑ 274 tokens · esc / ctrl+c to interrupt)`.
 func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
@@ -768,7 +747,7 @@ func fmtElapsed(d time.Duration) string {
 	secs := int(d.Seconds())
 	switch {
 	case secs < 60:
-		return itoa(secs) + "s"
+		return strconv.Itoa(secs) + "s"
 	case secs < 3600:
 		return fmt.Sprintf("%dm %02ds", secs/60, secs%60)
 	default:

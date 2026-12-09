@@ -771,20 +771,16 @@ func StartLSPServers(ctx context.Context, root string, cfg *config.Config) *lsp.
 	sort.Strings(names)
 	var cfgs []lsp.ServerConfig
 	for _, name := range names {
-		m := cfg.LSP[name]
-		cmdStr, _ := m["command"].(string)
-		if cmdStr == "" {
+		sc := cfg.LSP[name]
+		if sc == nil || sc.Command == "" {
 			continue
 		}
-		var args []string
-		if rawArgs, ok := m["args"].([]any); ok {
-			for _, a := range rawArgs {
-				if s, ok := a.(string); ok {
-					args = append(args, s)
-				}
-			}
-		}
-		cfgs = append(cfgs, lsp.ServerConfig{Name: name, Command: cmdStr, Args: args})
+		cfgs = append(cfgs, lsp.ServerConfig{
+			Name:    name,
+			Command: sc.Command,
+			Args:    sc.Args,
+			Env:     sc.Env,
+		})
 	}
 	if len(cfgs) == 0 {
 		return nil

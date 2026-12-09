@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -151,6 +150,5 @@ func (a *App) BackfillRollouts() (string, error) {
 
 // SessionInfoExtended populates extended fields safely without altering standard titles.
 func (a *App) ListSessionsWithOptions(allProjects, includeArchived bool) []SessionInfo {
-	_ = time.Now()
 	return a.ListSessionsScoped(allProjects)
 }

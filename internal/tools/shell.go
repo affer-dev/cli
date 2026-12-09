@@ -156,7 +156,7 @@ func registerBash(r *Registry) {
 			"Defaults & timeouts: default timeout is 120s (120000 ms); maximum is 600s (600000 ms); timeouts and cancellations kill the entire process group. " +
 			"Output & backpressure: verbose passing test/build output (>20 lines or >2048 bytes) is compacted into a summary with a saved full-log path; " +
 			"failing output (>11,500 bytes) prioritizes failure diagnostics while saving the full log; any result above 11,500 bytes is shortened with a saved-output path for read. " +
-			"Foreground capture keeps at most 6 MiB (4 MiB head + 1 MiB tail), so redirect larger output to a file. " +
+			"Foreground capture keeps at most 5 MiB (4 MiB head + 1 MiB tail), so redirect larger output to a file. " +
 			"Prefer read/grep/glob/ls for file discovery and reading, and edit/patch for file modifications—reserve bash for builds, tests, git, and runtime commands. " +
 			"For long-running commands, set run_in_background=true and poll bash_output with the returned shell_id (stop with kill_shell). " +
 			"Banned network commands are refused. Check exit status before claiming success.",

@@ -97,8 +97,10 @@ func (a *App) RunDoctor() []DoctorCheck {
 	if a.Cfg != nil && len(a.Cfg.LSP) > 0 {
 		names := a.LSPServerNames()
 		for _, name := range names {
-			m := a.Cfg.LSP[name]
-			cmdStr, _ := m["command"].(string)
+			cmdStr := ""
+			if sc := a.Cfg.LSP[name]; sc != nil {
+				cmdStr = sc.Command
+			}
 			if cmdStr == "" {
 				emit("lsp."+name, "WARN", "no command configured")
 				continue
@@ -387,7 +389,7 @@ func (a *App) RewindTo(kind, id string, mode checkpoint.RewindMode) error {
 	var err error
 	if kind == "snapshot" {
 		if mode == checkpoint.RewindBoth {
-			// Check whether the snapshot carries a message ID; if not, rewind code only.
+			// File snapshots have no associated message ID, so RewindBoth rewinds code only.
 			err = checkpoint.Rewind(a.Store, a.Root, checkpoint.RewindCode, id, a.sessionID, "")
 		} else {
 			err = checkpoint.Rewind(a.Store, a.Root, mode, id, a.sessionID, "")
@@ -512,8 +514,8 @@ func (a *App) InspectorItems(kind string) (title string, items []pickerItem) {
 		} else {
 			for _, n := range names {
 				cmdStr := ""
-				if m := a.Cfg.LSP[n]; m != nil {
-					cmdStr, _ = m["command"].(string)
+				if sc := a.Cfg.LSP[n]; sc != nil {
+					cmdStr = sc.Command
 				}
 				ok := cmdStr != ""
 				if ok {

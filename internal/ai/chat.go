@@ -102,8 +102,8 @@ func (b *baseProvider) precheck(req ChatRequest, price schema.ModelPrice) (int, 
 	return maxTok, nil
 }
 
-// fitMaxTokens picks the output budget for a request. Inputs estimated to fill
-// (or exceed) at least 95% of the context window produce a 413 error event:
+// fitMaxTokens picks the output budget for a request. Inputs estimated to leave
+// less than costTailGuard (1000) tokens of headroom produce a 413 error event:
 // the caller must compact instead of asking the provider a doomed question.
 // The clamp leaves headroom for prompt growth between rounds.
 func fitMaxTokens(req ChatRequest, price schema.ModelPrice) (int, *schema.AiEvent) {

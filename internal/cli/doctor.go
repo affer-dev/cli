@@ -104,8 +104,10 @@ func (c *CLI) cmdDoctor(args []string) int {
 	// LSP servers spawnable.
 	if cfg != nil && len(cfg.LSP) > 0 {
 		for _, name := range sortedKeys(cfg.LSP) {
-			m := cfg.LSP[name]
-			cmdStr, _ := m["command"].(string)
+			cmdStr := ""
+			if sc := cfg.LSP[name]; sc != nil {
+				cmdStr = sc.Command
+			}
 			if cmdStr == "" {
 				emit("lsp."+name, "WARN", "no command configured")
 				continue

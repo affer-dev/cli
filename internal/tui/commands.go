@@ -243,7 +243,7 @@ func init() {
 			},
 			Execute: func(p ParsedInput, c Controller) {
 				if p.Args == "" {
-					if mc, ok := c.(ModalController); ok {
+					if mc, ok := asModal(c); ok {
 						mc.OpenModal("info:skills")
 						return
 					}
@@ -829,7 +829,7 @@ func init() {
 		},
 		{
 			Name: "effort", Category: "Model", Source: SourceBuiltin,
-			Desc: "set reasoning effort for this session (minimal|low|medium|high|xhigh|max|ultra|default)",
+			Desc:  "set reasoning effort for this session (minimal|low|medium|high|xhigh|max|ultra|default)",
 			Usage: "/effort [level]", ArgHint: "[level]", Busy: BusyAllow,
 			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
 				return FilterArgCandidates([]ArgCandidate{
@@ -878,7 +878,7 @@ func init() {
 		},
 		{
 			Name: "copy", Category: "Session", Source: SourceBuiltin,
-			Desc: "copy the latest (or Nth) assistant response to the clipboard",
+			Desc:  "copy the latest (or Nth) assistant response to the clipboard",
 			Usage: "/copy [N]", ArgHint: "[N]", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				n := 1
@@ -907,7 +907,7 @@ func init() {
 		},
 		{
 			Name: "goal", Category: "Session", Source: SourceBuiltin,
-			Desc: "set, pause, resume, or clear a persistent session goal",
+			Desc:  "set, pause, resume, or clear a persistent session goal",
 			Usage: "/goal [objective|status|pause|resume|clear]", ArgHint: "[objective|status|pause|resume|clear]",
 			Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
@@ -952,7 +952,7 @@ func init() {
 		},
 		{
 			Name: "loop", Category: "Session", Source: SourceBuiltin,
-			Desc: "run a prompt on a recurring interval (e.g. /loop 30m check deploys)",
+			Desc:  "run a prompt on a recurring interval (e.g. /loop 30m check deploys)",
 			Usage: "/loop [status|stop|<interval> <prompt>]", ArgHint: "[status|stop|<interval> <prompt>]",
 			Busy: BusyAllow,
 			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
@@ -997,7 +997,7 @@ func init() {
 		},
 		{
 			Name: "btw", Aliases: []string{"side"}, Category: "Session", Source: SourceBuiltin,
-			Desc: "ask a side question without adding it to the main transcript",
+			Desc:  "ask a side question without adding it to the main transcript",
 			Usage: "/btw <question>", ArgHint: "<question>", NeedsArg: true, Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				q := strings.TrimSpace(p.Args)
@@ -1031,7 +1031,7 @@ func init() {
 		},
 		{
 			Name: "recap", Category: "Diagnostics", Source: SourceBuiltin,
-			Desc: "one-line recap of this session (turns, tokens, cost, goal, loop)",
+			Desc:  "one-line recap of this session (turns, tokens, cost, goal, loop)",
 			Usage: "/recap", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				if rc, ok := c.(interface{ RecapSummary() string }); ok {
@@ -1043,7 +1043,7 @@ func init() {
 		},
 		{
 			Name: "feedback", Category: "System", Source: SourceBuiltin,
-			Desc: "send feedback (appended to local feedback.jsonl)",
+			Desc:  "send feedback (appended to local feedback.jsonl)",
 			Usage: "/feedback [message]", ArgHint: "[message]", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				fc, ok := c.(interface {
@@ -1238,7 +1238,7 @@ func Dispatch(p ParsedInput, c Controller) {
 		return
 	}
 	if p.Name == "" {
-		if mc, ok := c.(ModalController); ok {
+		if mc, ok := asModal(c); ok {
 			mc.OpenModal("help")
 			return
 		}

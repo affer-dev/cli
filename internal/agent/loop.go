@@ -170,27 +170,23 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		finalReason:    string(schema.CompleteError),
 	}
 
-	if store != nil {
-		var dynTools []string
-		for _, td := range a.toolDefs() {
-			dynTools = append(dynTools, td.Name)
-		}
-		_ = store.BeginTurnWithContext(sessionID, storepkg.TurnOptions{
-			TurnID:         st.turnID,
-			UserInput:      prompt,
-			Model:          opts.Model,
-			Cwd:            opts.ProjectDir,
-			HarnessVersion: harnessVersion,
-			DynamicTools:   dynTools,
-		})
+	var dynTools []string
+	for _, td := range a.toolDefs() {
+		dynTools = append(dynTools, td.Name)
 	}
+	_ = store.BeginTurnWithContext(sessionID, storepkg.TurnOptions{
+		TurnID:         st.turnID,
+		UserInput:      prompt,
+		Model:          opts.Model,
+		Cwd:            opts.ProjectDir,
+		HarnessVersion: harnessVersion,
+		DynamicTools:   dynTools,
+	})
 	defer func() {
-		if store != nil {
-			if ctx.Err() != nil {
-				st.turnStatus = "aborted"
-			}
-			_ = store.CompleteTurn(sessionID, st.turnID, st.turnStatus)
+		if ctx.Err() != nil {
+			st.turnStatus = "aborted"
 		}
+		_ = store.CompleteTurn(sessionID, st.turnID, st.turnStatus)
 		if opts.Telemetry != nil {
 			telStatus := st.finalReason
 			if ctx.Err() != nil {

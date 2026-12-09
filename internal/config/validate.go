@@ -616,10 +616,10 @@ func decodeConfig(root *schema.Node) *Config {
 				cfg.MCPServers[name] = decodeMCPServer(n.Props[name])
 			}
 		case "lsp":
-			cfg.LSP = map[string]map[string]any{}
+			cfg.LSP = map[string]*LSPServerConfig{}
 			for _, name := range n.Keys {
-				if m, ok := n.Props[name].ToValue().(map[string]any); ok {
-					cfg.LSP[name] = m
+				if entry := n.Props[name]; entry != nil && entry.Kind == schema.KindObject {
+					cfg.LSP[name] = decodeLSPServer(entry)
 				}
 			}
 		case "hooks":
@@ -710,6 +710,25 @@ func decodePermissions(n *schema.Node) PermissionsConfig {
 		}
 	}
 	return pc
+}
+
+func decodeLSPServer(n *schema.Node) *LSPServerConfig {
+	s := &LSPServerConfig{}
+	for _, k := range n.Keys {
+		c := n.Props[k]
+		switch k {
+		case "command":
+			s.Command = c.Str
+		case "args":
+			s.Args = nodeStrings(c)
+		case "env":
+			s.Env = map[string]string{}
+			for _, ek := range c.Keys {
+				s.Env[ek] = c.Props[ek].Str
+			}
+		}
+	}
+	return s
 }
 
 func decodeMCPServer(n *schema.Node) *MCPServerConfig {

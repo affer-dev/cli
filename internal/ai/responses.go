@@ -40,25 +40,55 @@ type responsesReplay struct {
 	Output []json.RawMessage `json:"output"`
 }
 
+type responsesReplayEnvelope struct {
+	OpenAIResponses *responsesReplay `json:"openai_responses"`
+}
+
 func responsesOutput(parts []schema.Part) ([]json.RawMessage, bool, error) {
 	for _, part := range parts {
 		if part.ExtraContent == nil {
+			continue
+		}
+		if ec, ok := part.ExtraContent.(map[string]any); ok {
+			raw, exists := ec[responsesReplayKey]
+			if !exists || raw == nil {
+				continue
+			}
+			switch v := raw.(type) {
+			case responsesReplay:
+				if len(v.Output) > 0 {
+					return v.Output, true, nil
+				}
+				continue
+			case *responsesReplay:
+				if v != nil && len(v.Output) > 0 {
+					return v.Output, true, nil
+				}
+				continue
+			}
+			data, err := json.Marshal(raw)
+			if err != nil {
+				return nil, false, err
+			}
+			var replay responsesReplay
+			if err := json.Unmarshal(data, &replay); err != nil {
+				return nil, false, fmt.Errorf("invalid Responses history: %w", err)
+			}
+			if len(replay.Output) > 0 {
+				return replay.Output, true, nil
+			}
 			continue
 		}
 		data, err := json.Marshal(part.ExtraContent)
 		if err != nil {
 			return nil, false, err
 		}
-		var envelope map[string]json.RawMessage
-		if json.Unmarshal(data, &envelope) != nil || envelope[responsesReplayKey] == nil {
-			continue
-		}
-		var replay responsesReplay
-		if err := json.Unmarshal(envelope[responsesReplayKey], &replay); err != nil {
+		var env responsesReplayEnvelope
+		if err := json.Unmarshal(data, &env); err != nil {
 			return nil, false, fmt.Errorf("invalid Responses history: %w", err)
 		}
-		if len(replay.Output) > 0 {
-			return replay.Output, true, nil
+		if env.OpenAIResponses != nil && len(env.OpenAIResponses.Output) > 0 {
+			return env.OpenAIResponses.Output, true, nil
 		}
 	}
 	return nil, false, nil

@@ -163,6 +163,13 @@ type BashConfig struct {
 
 // MCPServerConfig is one MCP server entry. Recognized fields are typed;
 // anything else lands in Extra and survives file round-trips.
+// LSPServerConfig configures a language server process.
+type LSPServerConfig struct {
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
 type MCPServerConfig struct {
 	Command   string            `json:"command,omitempty"`
 	Args      []string          `json:"args,omitempty"`
@@ -287,7 +294,7 @@ type Config struct {
 	Bash         BashConfig                  `json:"bash,omitzero"`
 	Sandbox      SandboxConfig               `json:"sandbox,omitzero"`
 	MCPServers   map[string]*MCPServerConfig `json:"mcpServers,omitempty"`
-	LSP          map[string]map[string]any   `json:"lsp,omitempty"`
+	LSP          map[string]*LSPServerConfig `json:"lsp,omitempty"`
 	Hooks        map[string]any              `json:"hooks,omitempty"`
 	Data         DataConfig                  `json:"data,omitzero"`
 	Telemetry    TelemetryConfig             `json:"telemetry,omitzero"`

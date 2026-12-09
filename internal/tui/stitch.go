@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -582,7 +583,7 @@ func toolSummary(tool string, args map[string]any, raw any, root string) string 
 			end = start - 1 + int(lim)
 		}
 		if hasOff && off > 1 || hasLim && lim < 2000 {
-			return p + " " + itoa(start) + "-" + itoa(end)
+			return p + " " + strconv.Itoa(start) + "-" + strconv.Itoa(end)
 		}
 		return p
 	case "write", "edit":
