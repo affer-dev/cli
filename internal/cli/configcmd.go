@@ -137,7 +137,19 @@ func (c *CLI) resolveWritableConfigPath(global bool) string {
 	}
 }
 
+type configKeyUpdate struct {
+	Key   string
+	Value any
+}
+
 func (c *CLI) writeConfigKey(path, dotPath string, value any) error {
+	return c.writeConfigKeys(path, configKeyUpdate{Key: dotPath, Value: value})
+}
+
+func (c *CLI) writeConfigKeys(path string, updates ...configKeyUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
 	var origData []byte
 	var origMode os.FileMode
 	existed := false
@@ -152,15 +164,22 @@ func (c *CLI) writeConfigKey(path, dotPath string, value any) error {
 		return fmt.Errorf("stat config %s: %w", path, err)
 	}
 
-	if err := config.WriteKey(path, dotPath, value); err != nil {
-		return err
-	}
-	if _, err := config.Load(config.Options{ExtraPath: path}); err != nil {
+	rollback := func() {
 		if existed {
 			_ = os.WriteFile(path, origData, origMode)
 		} else {
 			_ = os.Remove(path)
 		}
+	}
+
+	for _, u := range updates {
+		if err := config.WriteKey(path, u.Key, u.Value); err != nil {
+			rollback()
+			return err
+		}
+	}
+	if _, err := config.Load(config.Options{ExtraPath: path}); err != nil {
+		rollback()
 		return fmt.Errorf("config file no longer valid: %w", err)
 	}
 	return nil

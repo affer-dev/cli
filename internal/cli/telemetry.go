@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +71,8 @@ func (c *CLI) finishCommandTelemetry(cmd string, exitCode int, start time.Time, 
 	rec.Close()
 }
 
+const telemetryUsage = "usage: affer telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n"
+
 // cmdTelemetry implements `affer telemetry <status|enable|disable|stats|inspect|clear|flush>`.
 func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 	var sub, mode, endpoint, modelFilter, provFilter string
@@ -106,6 +108,9 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 			return n, true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprint(c.out(), telemetryUsage)
+			return ExitOK, false
 		case a == "--global":
 			globalOnly = true
 		case a == "--json":
@@ -160,8 +165,16 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 			}
 		}
 	}
+	if sub == "help" {
+		fmt.Fprint(c.out(), telemetryUsage)
+		return ExitOK, false
+	}
 	if sub == "" {
 		sub = "status"
+	}
+	if len(positional) > 0 {
+		fmt.Fprintf(c.err(), "affer telemetry %s: unexpected argument %q\n", sub, positional[0])
+		return ExitUsage, false
 	}
 
 	cfg, err := c.loadConfig()
@@ -171,7 +184,11 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 	}
 	dataDir := c.effectiveDataDir(cfg)
 	eventsPath := paths.TelemetryEventsPath(dataDir)
-	pol := telemetry.ResolvePolicy(&cfg.Telemetry)
+	var tcfg *config.TelemetryConfig
+	if cfg != nil {
+		tcfg = &cfg.Telemetry
+	}
+	pol := telemetry.ResolvePolicy(tcfg)
 	if c.NoTelemetry {
 		pol.Enabled = false
 		pol.Mode = telemetry.ModeOff
@@ -229,24 +246,28 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 			fmt.Fprintf(c.err(), "affer telemetry enable: invalid --mode %q (want local|remote)\n", mode)
 			return ExitUsage, false
 		}
+		if endpoint != "" {
+			u, uerr := url.Parse(endpoint)
+			if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				fmt.Fprintf(c.err(), "affer telemetry enable: invalid --endpoint %q (want http:// or https:// URL with host)\n", endpoint)
+				return ExitUsage, false
+			}
+		}
 		if (cfg.Offline || c.Offline || pol.DisabledBy == "AFFER_OFFLINE") && mode == telemetry.ModeRemote {
 			fmt.Fprintln(c.err(), "affer telemetry enable: remote telemetry is blocked in offline mode")
 			return ExitError, false
 		}
 		target := c.resolveWritableConfigPath(globalOnly)
-		if err := c.writeConfigKey(target, "telemetry.enabled", true); err != nil {
-			fmt.Fprintf(c.err(), "affer telemetry enable: %v\n", err)
-			return ExitError, false
-		}
-		if err := c.writeConfigKey(target, "telemetry.mode", mode); err != nil {
-			fmt.Fprintf(c.err(), "affer telemetry enable: %v\n", err)
-			return ExitError, false
+		updates := []configKeyUpdate{
+			{Key: "telemetry.enabled", Value: true},
+			{Key: "telemetry.mode", Value: mode},
 		}
 		if endpoint != "" {
-			if err := c.writeConfigKey(target, "telemetry.endpoint", endpoint); err != nil {
-				fmt.Fprintf(c.err(), "affer telemetry enable: %v\n", err)
-				return ExitError, false
-			}
+			updates = append(updates, configKeyUpdate{Key: "telemetry.endpoint", Value: endpoint})
+		}
+		if err := c.writeConfigKeys(target, updates...); err != nil {
+			fmt.Fprintf(c.err(), "affer telemetry enable: %v\n", err)
+			return ExitError, false
 		}
 		effEndpoint := nonEmptyCLI(endpoint, cfg.Telemetry.Endpoint)
 		if asJSON {
@@ -270,11 +291,10 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 
 	case "disable":
 		target := c.resolveWritableConfigPath(globalOnly)
-		if err := c.writeConfigKey(target, "telemetry.enabled", false); err != nil {
-			fmt.Fprintf(c.err(), "affer telemetry disable: %v\n", err)
-			return ExitError, true
-		}
-		if err := c.writeConfigKey(target, "telemetry.mode", telemetry.ModeOff); err != nil {
+		if err := c.writeConfigKeys(target,
+			configKeyUpdate{Key: "telemetry.enabled", Value: false},
+			configKeyUpdate{Key: "telemetry.mode", Value: telemetry.ModeOff},
+		); err != nil {
 			fmt.Fprintf(c.err(), "affer telemetry disable: %v\n", err)
 			return ExitError, true
 		}
@@ -361,7 +381,6 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = positional
 		sent, err := telemetry.ExportLocalFile(ctx, &cfg.Telemetry, eventsPath, Version)
 		if err != nil {
 			fmt.Fprintf(c.err(), "affer telemetry flush: %v\n", err)
@@ -377,7 +396,7 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 		return ExitOK, false
 
 	default:
-		fmt.Fprintf(c.err(), "usage: affer telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
+		fmt.Fprint(c.err(), telemetryUsage)
 		return ExitUsage, false
 	}
 }
@@ -465,7 +484,11 @@ func formatTelemetryDoctorDetail(cfg *config.Config, dataDir string, disabledByF
 	if cfg != nil && cfg.Offline {
 		return "PASS", "disabled (offline mode)"
 	}
-	pol := telemetry.ResolvePolicy(&cfg.Telemetry)
+	var tcfg *config.TelemetryConfig
+	if cfg != nil {
+		tcfg = &cfg.Telemetry
+	}
+	pol := telemetry.ResolvePolicy(tcfg)
 	if !pol.Enabled {
 		if pol.DisabledBy != "" && pol.DisabledBy != "config" {
 			return "PASS", "disabled by " + pol.DisabledBy
@@ -485,8 +508,6 @@ func formatTelemetryDoctorDetail(cfg *config.Config, dataDir string, disabledByF
 	}
 	return "PASS", fmt.Sprintf("local (%d events in %s)", count, evPath)
 }
-
-var _ = sort.Strings
 
 func formatUnixMs(ms int64) string {
 	if ms <= 0 {
