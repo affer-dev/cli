@@ -61,7 +61,7 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
 	client := &http.Client{
-		Timeout: callTimeout + 30*time.Second,
+		Timeout: callTimeout + 5*time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("stopped after 10 redirects")

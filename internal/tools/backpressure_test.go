@@ -155,7 +155,7 @@ func TestBashEndToEndBackpressureAndDefs(t *testing.T) {
 		}
 	}
 	bashDesc := reg.defs["bash"].Description
-	for _, want := range []string{"120s", "600s", "read/grep/glob"} {
+	for _, want := range []string{"60s", "600s", "read/grep/glob"} {
 		if !strings.Contains(bashDesc, want) {
 			t.Fatalf("bash description missing %q: %q", want, bashDesc)
 		}

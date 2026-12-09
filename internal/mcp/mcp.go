@@ -25,7 +25,7 @@ import (
 
 const (
 	protocolVersion   = "2024-11-05"
-	callTimeout       = 300 * time.Second
+	callTimeout       = 30 * time.Second
 	defaultInitBudget = 1500 * time.Millisecond
 	// maxTruncate is a memory bound on one tool result. The tool registry
 	// shortens results for the model and saves the full text to a file, so

@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	bashDefaultTimeout = 120 * time.Second
+	bashDefaultTimeout = 60 * time.Second
 	bashMaxTimeout     = 600 * time.Second
 	shellRingMax       = 256 * 1024
 	shellRetention     = 5 * time.Minute
@@ -153,7 +153,7 @@ func registerBash(r *Registry) {
 		Description: "Execute a Bash command, using Git Bash on Windows (not PowerShell or cmd.exe). " +
 			"Quote paths containing spaces; on Windows use forward-slash paths such as C:/project or /c/project. " +
 			"The working directory persists across calls after cd (even if a later command fails). " +
-			"Defaults & timeouts: default timeout is 120s (120000 ms); maximum is 600s (600000 ms); timeouts and cancellations kill the entire process group. " +
+			"Defaults & timeouts: default timeout is 60s (60000 ms); maximum is 600s (600000 ms); timeouts and cancellations kill the entire process group. " +
 			"Output & backpressure: verbose passing test/build output (>20 lines or >2048 bytes) is compacted into a summary with a saved full-log path; " +
 			"failing output (>11,500 bytes) prioritizes failure diagnostics while saving the full log; any result above 11,500 bytes is shortened with a saved-output path for read. " +
 			"Foreground capture keeps at most 5 MiB (4 MiB head + 1 MiB tail), so redirect larger output to a file. " +
@@ -162,7 +162,7 @@ func registerBash(r *Registry) {
 			"Banned network commands are refused. Check exit status before claiming success.",
 		Params: objSchema(map[string]any{
 			"command":           strP("The Bash command to execute."),
-			"timeout":           map[string]any{"type": "integer", "description": "Optional timeout in milliseconds (alias: timeout_ms). Default: 120000 (120s); max: 600000 (600s)."},
+			"timeout":           map[string]any{"type": "integer", "description": "Optional timeout in milliseconds (alias: timeout_ms). Default: 60000 (60s); max: 600000 (600s)."},
 			"run_in_background": map[string]any{"type": "boolean", "description": "Run the command detached in the background and return a shell_id for bash_output / kill_shell. Default: false."},
 			"description":       strP("Brief 3-8 word summary of what this command does."),
 		}, "command"),

@@ -22,6 +22,10 @@ import (
 
 const (
 	fetchMaxBytes         = 5 * 1024 * 1024
+	fetchDefaultTimeout   = 20 * time.Second
+	fetchMaxTimeout       = 30 * time.Second
+	fetchConnectTimeout   = 10 * time.Second
+	fetchHeaderTimeout    = 15 * time.Second
 	fetchCacheTTL         = 15 * time.Minute
 	fetchCacheMax         = 64
 	fetchUA               = "affer/" + version.Version
@@ -31,7 +35,10 @@ const (
 // testAllowedAddr is set only in unit tests to permit dialing a specific
 // httptest.Server host:port while keeping all other loopback/private/link-local
 // addresses blocked.
-var testAllowedAddr string
+var (
+	testAllowedAddr      string
+	fetchTimeoutOverride time.Duration
+)
 
 // ErrBlockedFetchAddr is returned when a fetch target is, or resolves to, a
 // loopback, link-local, or private address. The fetch tool never talks to
@@ -294,12 +301,22 @@ func fetchDialControl(network, address string, _ syscall.RawConn) error {
 // newFetchClient builds the fetch HTTP client: a dialer-level SSRF guard plus
 // a redirect policy that re-validates scheme, host, and permission rules on
 // every hop (at most 5).
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *http.Client {
-	dialer := &net.Dialer{Timeout: timeout, Control: fetchDialControl}
+	dialTimeout := minDuration(timeout, fetchConnectTimeout)
+	hdrTimeout := minDuration(timeout, fetchHeaderTimeout)
+	dialer := &net.Dialer{Timeout: dialTimeout, Control: fetchDialControl}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			ResponseHeaderTimeout: timeout,
+			TLSHandshakeTimeout:   dialTimeout,
+			ResponseHeaderTimeout: hdrTimeout,
 			DialContext:           dialer.DialContext,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -334,7 +351,7 @@ func registerFetch(r *Registry) {
 		Params: objSchema(map[string]any{
 			"url":       strP("HTTP or HTTPS URL to fetch (loopback, private, and link-local addresses are blocked)."),
 			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "raw"}, "description": "Output format: \"markdown\" (default, converts HTML to clean Markdown), \"text\" (plain text), or \"raw\" (unmodified response body)."},
-			"timeout_s": map[string]any{"type": "integer", "description": "Request timeout in seconds, 1..120 (default 30)."},
+			"timeout_s": map[string]any{"type": "integer", "description": "Request timeout in seconds, 1..30 (default 20)."},
 		}, "url"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx != nil && ctx.Offline {
@@ -357,9 +374,12 @@ func registerFetch(r *Registry) {
 		if blockedFetchURL(u) {
 			return Result{IsErr: true, Output: ErrBlockedFetchAddr.Error()}
 		}
-		timeout := 30 * time.Second
-		if v, ok := argInt(args, "timeout_s"); ok && v >= 1 && v <= 120 {
-			timeout = time.Duration(v) * time.Second
+		timeout := fetchDefaultTimeout
+		if v, ok := argInt(args, "timeout_s"); ok && v >= 1 {
+			timeout = minDuration(time.Duration(v)*time.Second, fetchMaxTimeout)
+		}
+		if fetchTimeoutOverride > 0 {
+			timeout = fetchTimeoutOverride
 		}
 		key := format + "|" + rawURL
 		if body, _, redirects, ok := fetchLRU.get(key); ok {
@@ -505,7 +525,10 @@ func registerWebSearch(r *Registry) {
 		q.Set("q", query)
 		u.RawQuery = q.Encode()
 
-		timeout := 30 * time.Second
+		timeout := fetchDefaultTimeout
+		if fetchTimeoutOverride > 0 {
+			timeout = fetchTimeoutOverride
+		}
 		cctx, cancel := context.WithTimeout(ctx.GoContext(), timeout)
 		defer cancel()
 

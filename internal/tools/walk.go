@@ -172,7 +172,7 @@ func pruneWalkOptions(ctx context.Context, root string, opts paths.WalkOptions, 
 
 const (
 	// walkTimeBudget bounds one tool-driven directory walk.
-	walkTimeBudget = 20 * time.Second
+	walkTimeBudget = 8 * time.Second
 	// maxWalkEntries bounds how many paths a single walk visits.
 	maxWalkEntries = 250_000
 	// maxGlobMatches is an intentional early-exit cap for glob: it preserves exact
