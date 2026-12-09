@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -25,7 +26,7 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 	useThinking := req.ThinkingBudget > 0 || req.ReasoningEffort != ""
 	return p.runChat(ctx, req, chatTransport{
 		Name:     "gemini",
-		Endpoint: strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + req.Model + ":streamGenerateContent?alt=sse",
+		Endpoint: strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + url.PathEscape(strings.TrimPrefix(req.Model, "models/")) + ":streamGenerateContent?alt=sse",
 		Headers:  p.headers(),
 		BuildBody: func(msgs []schema.Message, maxTokens int) ([]byte, error) {
 			return p.buildBody(req, msgs, maxTokens, useThinking)
@@ -73,6 +74,19 @@ type geminiStream struct {
 	calls   []schema.AiEvent
 }
 
+type geminiSSEFunctionCall struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Args any    `json:"args"`
+}
+
+type geminiSSEPart struct {
+	Text             string                 `json:"text"`
+	Thought          bool                   `json:"thought"`
+	ThoughtSignature string                 `json:"thoughtSignature"`
+	FunctionCall     *geminiSSEFunctionCall `json:"functionCall"`
+}
+
 func (st *geminiStream) HandlePayload(payload string) bool {
 	var ev struct {
 		Error *struct {
@@ -85,7 +99,7 @@ func (st *geminiStream) HandlePayload(payload string) bool {
 		} `json:"promptFeedback"`
 		Candidates []struct {
 			Content struct {
-				Parts []map[string]any `json:"parts"`
+				Parts []geminiSSEPart `json:"parts"`
 			} `json:"content"`
 			FinishReason *string `json:"finishReason"`
 		} `json:"candidates"`
@@ -119,14 +133,14 @@ func (st *geminiStream) HandlePayload(payload string) bool {
 	}
 	if ev.UsageMetadata != nil {
 		u := ev.UsageMetadata
-		in := u.PromptTokenCount - u.CachedContentTokenCount
-		if in < 0 {
-			in = 0
-		}
-		st.usage.Input = in
-		st.usage.CacheRead = u.CachedContentTokenCount
-		if u.CandidatesTokenCount > 0 || u.ThoughtsTokenCount > 0 {
-			st.usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
+		prompt := max(u.PromptTokenCount, 0)
+		cached := min(max(u.CachedContentTokenCount, 0), prompt)
+		cand := max(u.CandidatesTokenCount, 0)
+		thoughts := max(u.ThoughtsTokenCount, 0)
+		st.usage.Input = prompt - cached
+		st.usage.CacheRead = cached
+		if cand > 0 || thoughts > 0 {
+			st.usage.Output = cand + thoughts
 		}
 		st.usage.Cost = st.usage.ComputeCost(st.price)
 		st.usage.PricingUnknown = st.price.PricingUnknown
@@ -149,17 +163,20 @@ func (st *geminiStream) HandlePayload(payload string) bool {
 			}
 		}
 		for _, part := range c.Content.Parts {
-			sig, _ := part["thoughtSignature"].(string)
-			if fc, ok := part["functionCall"].(map[string]any); ok {
-				name, _ := fc["name"].(string)
-				var args any = fc["args"]
+			sig := part.ThoughtSignature
+			if fc := part.FunctionCall; fc != nil {
+				args := fc.Args
 				if args == nil {
 					args = map[string]any{}
 				}
+				callID := fc.ID
+				if callID == "" {
+					callID = geminiCallID()
+				}
 				tEv := schema.AiEvent{
 					Type:   "tool_call",
-					CallID: geminiCallID(),
-					Tool:   name,
+					CallID: callID,
+					Tool:   fc.Name,
 					Args:   args,
 				}
 				if sig != "" {
@@ -172,16 +189,14 @@ func (st *geminiStream) HandlePayload(payload string) bool {
 				st.calls = append(st.calls, tEv)
 				continue
 			}
-			text, _ := part["text"].(string)
-			if text == "" && sig == "" {
+			if part.Text == "" && sig == "" {
 				continue
 			}
-			thought, _ := part["thought"].(bool)
 			typ := "text_delta"
-			if thought {
+			if part.Thought {
 				typ = "reasoning_delta"
 			}
-			dEv := schema.AiEvent{Type: typ, Text: text}
+			dEv := schema.AiEvent{Type: typ, Text: part.Text}
 			if sig != "" {
 				dEv.ExtraContent = map[string]any{
 					"google": map[string]any{"thought_signature": sig},
@@ -345,7 +360,12 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 		if len(parts) == 0 {
 			continue
 		}
-		contents = append(contents, map[string]any{"role": role, "parts": parts})
+		if len(contents) > 0 && contents[len(contents)-1]["role"] == role {
+			prev := contents[len(contents)-1]["parts"].([]map[string]any)
+			contents[len(contents)-1]["parts"] = append(prev, parts...)
+		} else {
+			contents = append(contents, map[string]any{"role": role, "parts": parts})
+		}
 	}
 	body["contents"] = contents
 
