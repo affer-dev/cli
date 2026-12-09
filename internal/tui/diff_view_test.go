@@ -157,3 +157,101 @@ func TestDiffViewerNavigationReviewToggleAndNoColor(t *testing.T) {
 		t.Fatalf("expected esc to close modalDiff, got %v", m.modal)
 	}
 }
+
+func TestHandleDiffKeyClampsOutOfRangeFileIdxOnSpace(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 100
+	m.height = 24
+	m.modal = modalDiff
+	m.diffReport = DiffReport{
+		Files: []DiffFile{
+			{Path: "only.go", Status: "M", Added: 1, Lines: []DiffLine{{Kind: DiffLineAdd, NewNum: 1, Text: "x"}}},
+		},
+	}
+
+	// Out-of-bounds high index (e.g. after refresh shrank Files) must clamp without panic.
+	m.diffFileIdx = 5
+	nextM, _ := m.handleDiffKey(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	m = nextM.(model)
+	if m.diffFileIdx != 0 || !m.diffReport.Files[0].Reviewed {
+		t.Fatalf("expected clamped idx=0 and Reviewed=true, got idx=%d reviewed=%v", m.diffFileIdx, m.diffReport.Files[0].Reviewed)
+	}
+
+	// Negative index must also clamp without panic.
+	m.diffFileIdx = -3
+	nextM, _ = m.handleDiffKey(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	m = nextM.(model)
+	if m.diffFileIdx != 0 || m.diffReport.Files[0].Reviewed {
+		t.Fatalf("expected clamped idx=0 and Reviewed=false, got idx=%d reviewed=%v", m.diffFileIdx, m.diffReport.Files[0].Reviewed)
+	}
+}
+
+func TestRenderDiffHelpBarNoColorExactDisplayWidth(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	for _, w := range []int{60, 120, 140} {
+		bar := m.renderDiffHelpBar(w)
+		if got := ansi.StringWidth(bar); got != w {
+			t.Fatalf("renderDiffHelpBar(%d) display width = %d, want %d (%q)", w, got, w, bar)
+		}
+	}
+}
+
+func TestTruncatePathLeftWideCJKColumns(t *testing.T) {
+	path := "docs/設計書/詳細仕様.md"
+	for _, maxW := range []int{4, 8, 10, 14} {
+		got := truncatePathLeft(path, maxW)
+		if w := ansi.StringWidth(got); w > maxW {
+			t.Fatalf("truncatePathLeft(%q, %d) = %q has display width %d > %d", path, maxW, got, w, maxW)
+		}
+		if !strings.HasPrefix(got, "…") {
+			t.Fatalf("truncatePathLeft(%q, %d) = %q missing leading ellipsis", path, maxW, got)
+		}
+	}
+}
+
+func TestSliceHorizontalCJKAndDiffHorizCap(t *testing.T) {
+	// Each CJK rune is 2 display columns wide.
+	got := sliceHorizontal("設計書ABCDEF", 2, 6)
+	if !strings.HasPrefix(got, "計") {
+		t.Fatalf("sliceHorizontal offset 2 = %q, expected to start at '計'", got)
+	}
+	if w := ansi.StringWidth(got); w > 6 {
+		t.Fatalf("sliceHorizontal width = %d > 6 (%q)", w, got)
+	}
+	if empty := sliceHorizontal("設計書", 10, 6); empty != "" {
+		t.Fatalf("sliceHorizontal past end = %q, want empty", empty)
+	}
+
+	// Holding right/l must clamp diffHoriz to max horizontal overflow rather than drifting unboundedly.
+	t.Setenv("NO_COLOR", "1")
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 80
+	m.height = 24
+	m.modal = modalDiff
+	m.diffReport = DiffReport{
+		Files: []DiffFile{
+			{
+				Path:   "wide.txt",
+				Status: "M",
+				Lines:  []DiffLine{{Kind: DiffLineAdd, NewNum: 1, Text: strings.Repeat("a", 80)}},
+			},
+		},
+	}
+	_, _, _, _, cardW, _ := m.diffLayoutDims()
+	wantMax := m.maxDiffHoriz(cardW)
+	if wantMax <= 0 {
+		t.Fatalf("expected positive maxDiffHoriz, got %d", wantMax)
+	}
+	for i := 0; i < 50; i++ {
+		nextM, _ := m.handleDiffKey(tea.KeyMsg{Type: tea.KeyRight})
+		m = nextM.(model)
+	}
+	if m.diffHoriz != wantMax {
+		t.Fatalf("diffHoriz after 50 right presses = %d, want capped %d", m.diffHoriz, wantMax)
+	}
+}

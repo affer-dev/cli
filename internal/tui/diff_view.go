@@ -76,12 +76,20 @@ func (m model) handleDiffKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.diffScroll = 0
 			return
 		}
-		_, offsets := m.buildDiffDoc(cardW)
+		docLines, offsets := m.buildDiffDoc(cardW)
 		if m.diffFileIdx >= 0 && m.diffFileIdx < len(offsets) {
 			m.diffScroll = offsets[m.diffFileIdx]
 		}
-		clampScroll()
+		maxOff := max(0, len(docLines)-bodyH)
+		if m.diffScroll < 0 {
+			m.diffScroll = 0
+		}
+		if m.diffScroll > maxOff {
+			m.diffScroll = maxOff
+		}
 	}
+
+	clampSelection()
 
 	switch msg.String() {
 	case "esc", "q", "ctrl+c":
@@ -160,7 +168,8 @@ func (m model) handleDiffKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.diffHoriz = max(0, m.diffHoriz-8)
 		return m, nil
 	case "right", "l":
-		m.diffHoriz += 8
+		maxHoriz := m.maxDiffHoriz(cardW)
+		m.diffHoriz = min(maxHoriz, m.diffHoriz+8)
 		return m, nil
 	}
 	return m, nil
@@ -470,8 +479,8 @@ func (m model) renderDiffHelpBar(w int) string {
 	help := " ↑/↓ file  j/k scroll  ←/→ pan  pgup/pgdn page  space mark reviewed  tab/f focus one|all  r refresh  esc/q close"
 	help = ansi.Truncate(help, w, "…")
 	if t.NoColor {
-		if len(help) < w {
-			help += strings.Repeat(" ", w-len(help))
+		if cur := ansi.StringWidth(help); cur < w {
+			help += strings.Repeat(" ", w-cur)
 		}
 		return help
 	}
@@ -638,6 +647,26 @@ func diffStatusColor(p Palette, status string) lipgloss.Color {
 	}
 }
 
+func (m model) maxDiffHoriz(cardW int) int {
+	const gutterW = 4
+	codeW := max(8, cardW-gutterW-4)
+	maxW := 0
+	for i, f := range m.diffReport.Files {
+		if m.diffSingle && i != m.diffFileIdx {
+			continue
+		}
+		for _, dl := range f.Lines {
+			if dl.Kind == DiffLineHunk {
+				continue
+			}
+			if lw := ansi.StringWidth(strings.ReplaceAll(dl.Text, "\t", "  ")); lw > maxW {
+				maxW = lw
+			}
+		}
+	}
+	return max(0, maxW-codeW)
+}
+
 func truncatePathLeft(p string, maxW int) string {
 	p = filepath.ToSlash(p)
 	if maxW <= 0 {
@@ -650,20 +679,35 @@ func truncatePathLeft(p string, maxW int) string {
 		return ansi.Truncate(p, maxW, "")
 	}
 	r := []rune(p)
-	keep := maxW - 1
-	if keep >= len(r) {
-		return p
+	budget := maxW - 1
+	width := 0
+	start := len(r)
+	for start > 0 {
+		rw := ansi.StringWidth(string(r[start-1]))
+		if width+rw > budget {
+			break
+		}
+		width += rw
+		start--
 	}
-	return "…" + string(r[len(r)-keep:])
+	return "…" + string(r[start:])
 }
 
 func sliceHorizontal(s string, offset, maxW int) string {
 	if offset > 0 {
-		r := []rune(s)
-		if offset >= len(r) {
+		skipped := 0
+		start := len(s)
+		for i, r := range s {
+			if skipped >= offset {
+				start = i
+				break
+			}
+			skipped += ansi.StringWidth(string(r))
+		}
+		if start >= len(s) {
 			return ""
 		}
-		s = string(r[offset:])
+		s = s[start:]
 	}
 	return ansi.Truncate(s, maxW, "…")
 }
