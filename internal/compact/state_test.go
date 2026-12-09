@@ -223,3 +223,94 @@ func TestFormatWorkingStateBoundedSize(t *testing.T) {
 		t.Fatalf("FormatWorkingState missing balanced markers:\n%s", out)
 	}
 }
+
+func TestMultiPassCarryoverPreservesTodosAndErrorsAndResolvesOnSuccess(t *testing.T) {
+	firstSummary := FormatWorkingState(WorkingState{
+		Goal: "Harden compaction state",
+		Todos: []todoEntry{
+			{Status: "in_progress", Content: "Carry todos across passes"},
+			{Status: "pending", Content: "Add regression tests"},
+		},
+		ModifiedFiles: []string{"internal/compact/state.go"},
+		UnresolvedErrors: []string{
+			"bash: FAIL: TestAlpha",
+			"edit: old_string not found",
+		},
+	})
+
+	summaryMsg := schema.Message{
+		ID:    "sum_1",
+		Role:  schema.RoleAssistant,
+		Parts: []schema.Part{{ID: "sp1", Type: schema.PartText, Text: SummaryMarker + "\nPrior summary.\n\n" + firstSummary}},
+	}
+
+	// Pass 2 without store: all 4 sections must survive without duplication.
+	ws := extractWorkingState(Options{}, []schema.Message{summaryMsg})
+	if ws.Goal != "Harden compaction state" {
+		t.Fatalf("Goal = %q, want Harden compaction state", ws.Goal)
+	}
+	if len(ws.Todos) != 2 || ws.Todos[0].Status != "in_progress" || ws.Todos[0].Content != "Carry todos across passes" {
+		t.Fatalf("unexpected carried Todos: %+v", ws.Todos)
+	}
+	if len(ws.ModifiedFiles) != 1 || ws.ModifiedFiles[0] != "internal/compact/state.go" {
+		t.Fatalf("unexpected carried ModifiedFiles: %+v", ws.ModifiedFiles)
+	}
+	if len(ws.UnresolvedErrors) != 2 || ws.UnresolvedErrors[0] != "bash: FAIL: TestAlpha" || ws.UnresolvedErrors[1] != "edit: old_string not found" {
+		t.Fatalf("unexpected carried UnresolvedErrors: %+v", ws.UnresolvedErrors)
+	}
+
+	// Subsequent successful bash tool call clears carried bash error while keeping edit error.
+	msgsWithFix := []schema.Message{
+		summaryMsg,
+		{
+			ID:   "m_call",
+			Role: schema.RoleAssistant,
+			Parts: []schema.Part{
+				{ID: "tc1", Type: schema.PartToolCall, CallID: "c_bash", Tool: "bash", Args: map[string]any{"command": "go test ./..."}},
+			},
+		},
+		{
+			ID:   "m_res",
+			Role: schema.RoleUser,
+			Parts: []schema.Part{
+				{ID: "tr1", Type: schema.PartToolResult, CallID: "c_bash", Output: "ok", IsError: false},
+			},
+		},
+	}
+	wsAfterFix := extractWorkingState(Options{}, msgsWithFix)
+	if len(wsAfterFix.UnresolvedErrors) != 1 || wsAfterFix.UnresolvedErrors[0] != "edit: old_string not found" {
+		t.Fatalf("expected carried bash error resolved and edit error retained, got %+v", wsAfterFix.UnresolvedErrors)
+	}
+}
+
+func TestExtractWorkingStateParsesPatchTextHeadersWithoutStore(t *testing.T) {
+	patchText := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Update File: internal/a.go",
+		"@@",
+		"-old",
+		"+new",
+		"*** Add File: internal/b.go",
+		"+package b",
+		"*** Update File: internal/old.go",
+		"*** Move to: internal/moved.go",
+		"@@",
+		"*** Delete File: internal/dead.go",
+		"*** End Patch",
+	}, "\n")
+
+	msgs := []schema.Message{
+		{
+			ID:   "m_patch",
+			Role: schema.RoleAssistant,
+			Parts: []schema.Part{
+				{ID: "p1", Type: schema.PartToolCall, CallID: "c1", Tool: "patch", Args: map[string]any{"patch_text": patchText}},
+			},
+		},
+	}
+	ws := extractWorkingState(Options{}, msgs)
+	want := []string{"internal/a.go", "internal/b.go", "internal/dead.go", "internal/moved.go", "internal/old.go"}
+	if strings.Join(ws.ModifiedFiles, ",") != strings.Join(want, ",") {
+		t.Fatalf("ModifiedFiles = %v, want %v", ws.ModifiedFiles, want)
+	}
+}

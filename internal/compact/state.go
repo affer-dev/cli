@@ -63,13 +63,16 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 
 	// Track prior preserved state (from an earlier summary) and scan messages
 	// for modified files, goal reminders, and unresolved tool errors.
+	hadStoreTodos := len(ws.Todos) > 0
 	callInfo := map[string]struct {
 		tool string
 		path string
 	}{}
 	type errEntry struct {
-		key  string
-		text string
+		key     string
+		tool    string
+		text    string
+		carried bool
 	}
 	var errs []errEntry
 	errByKey := map[string]int{}
@@ -80,8 +83,27 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 			if ws.Goal == "" && prior.Goal != "" {
 				ws.Goal = prior.Goal
 			}
+			if !hadStoreTodos && len(prior.Todos) > 0 {
+				carried := append([]todoEntry(nil), prior.Todos...)
+				if len(carried) > maxPreservedTodos {
+					carried = carried[:maxPreservedTodos]
+				}
+				ws.Todos = carried
+			}
 			for _, f := range prior.ModifiedFiles {
 				fileSet[f] = true
+			}
+			for _, pe := range prior.UnresolvedErrors {
+				key := "prior|" + pe
+				if _, exists := errByKey[key]; exists {
+					continue
+				}
+				priorTool := ""
+				if t, _, ok := strings.Cut(pe, ": "); ok {
+					priorTool = strings.TrimSpace(t)
+				}
+				errByKey[key] = len(errs)
+				errs = append(errs, errEntry{key: key, tool: priorTool, text: pe, carried: true})
 			}
 			continue
 		}
@@ -94,6 +116,9 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 			case schema.PartToolCall:
 				paths := map[string]bool{}
 				collectPaths(p.Args, paths)
+				if strings.EqualFold(p.Tool, "patch") {
+					collectPatchPaths(p.Args, paths)
+				}
 				firstPath := ""
 				for fp := range paths {
 					if firstPath == "" || fp < firstPath {
@@ -115,17 +140,28 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 				if p.IsError {
 					summary := compactErrorLine(ci.tool, p.Output)
 					if summary != "" {
+						if idx, exists := errByKey["prior|"+summary]; exists {
+							errs[idx].text = ""
+						}
 						if idx, exists := errByKey[key]; exists {
 							errs[idx].text = summary
 						} else {
 							errByKey[key] = len(errs)
-							errs = append(errs, errEntry{key: key, text: summary})
+							errs = append(errs, errEntry{key: key, tool: ci.tool, text: summary})
 						}
 					}
 				} else if key != "|" {
-					// A subsequent successful call to the same tool+path resolves it.
+					// A subsequent successful call to the same tool+path resolves it,
+					// and also resolves carried-forward errors for the same tool.
 					if idx, exists := errByKey[key]; exists {
 						errs[idx].text = ""
+					}
+					if ci.tool != "" {
+						for i := range errs {
+							if errs[i].carried && strings.EqualFold(errs[i].tool, ci.tool) {
+								errs[i].text = ""
+							}
+						}
 					}
 				}
 			}
@@ -344,10 +380,59 @@ func parsePreservedState(text string) WorkingState {
 			section = "errors"
 		case strings.HasPrefix(line, "- "):
 			item := strings.TrimSpace(strings.TrimPrefix(line, "- "))
-			if section == "files" && item != "" {
+			if item == "" {
+				continue
+			}
+			switch section {
+			case "files":
 				ws.ModifiedFiles = append(ws.ModifiedFiles, item)
+			case "todos":
+				if strings.HasPrefix(item, "[") {
+					if end := strings.IndexByte(item, ']'); end > 1 {
+						status := strings.TrimSpace(item[1:end])
+						content := strings.TrimSpace(item[end+1:])
+						if content != "" {
+							if status == "" {
+								status = "pending"
+							}
+							ws.Todos = append(ws.Todos, todoEntry{Status: status, Content: content})
+						}
+					}
+				}
+			case "errors":
+				ws.UnresolvedErrors = append(ws.UnresolvedErrors, item)
 			}
 		}
 	}
 	return ws
+}
+
+func collectPatchPaths(args any, out map[string]bool) {
+	m, ok := args.(map[string]any)
+	if !ok || m == nil {
+		return
+	}
+	prefixes := []string{
+		"*** Update File: ",
+		"*** Add File: ",
+		"*** Delete File: ",
+		"*** Move to: ",
+	}
+	for _, key := range []string{"patch_text", "patch"} {
+		raw, ok := m[key].(string)
+		if !ok || raw == "" {
+			continue
+		}
+		for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+			trimmed := strings.TrimSpace(line)
+			for _, pref := range prefixes {
+				if strings.HasPrefix(trimmed, pref) {
+					if fp := strings.TrimSpace(strings.TrimPrefix(trimmed, pref)); fp != "" {
+						out[fp] = true
+					}
+					break
+				}
+			}
+		}
+	}
 }
