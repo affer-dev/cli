@@ -10,6 +10,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
+	projectctx "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
 )
@@ -28,7 +29,7 @@ func lastToolResult(req ai.ChatRequest) (string, bool) {
 	return "", false
 }
 
-// DefaultTasks returns the seeded 5-task offline evaluation benchmark suite.
+// DefaultTasks returns the seeded 8-task offline evaluation benchmark suite.
 func DefaultTasks() []TaskSpec {
 	return []TaskSpec{
 		taskBugDiagnosisSurgicalEdit(),
@@ -36,6 +37,9 @@ func DefaultTasks() []TaskSpec {
 		taskToolErrorRecoveryAndLoopGuard(),
 		taskLargeOutputSpillAndPagedRead(),
 		taskCompactionStatePreservation(),
+		taskPatchMismatchAndAmbiguityRecovery(),
+		taskMultiLangRepoMapDocstringResilience(),
+		taskProjectMemoryAndVerifyLoop(),
 	}
 }
 
@@ -378,6 +382,343 @@ func taskCompactionStatePreservation() TaskSpec {
 				if !strings.Contains(summary, want) {
 					return fmt.Errorf("compacted summary missing %q:\n%s", want, summary)
 				}
+			}
+			return nil
+		},
+	}
+}
+
+func taskPatchMismatchAndAmbiguityRecovery() TaskSpec {
+	return TaskSpec{
+		Name:        "patch_mismatch_and_ambiguity_recovery",
+		Description: "Trigger ambiguous patch 1-based line diagnostic, recover with @@ anchor, and pass go test",
+		Prompt:      "Fix RetryWrite in retry.go so its limit is 5 without changing RetryRead, then run go test.",
+		Setup: func(dir string, _ *storepkg.Store, _ string) error {
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/retry\n\ngo 1.24\n"), 0o644); err != nil {
+				return err
+			}
+			src := `package retry
+
+func RetryRead(n int) int {
+	limit := 3
+	if n > limit {
+		return limit
+	}
+	return n
+}
+
+func RetryWrite(n int) int {
+	limit := 3
+	if n > limit {
+		return limit
+	}
+	return n
+}
+`
+			if err := os.WriteFile(filepath.Join(dir, "retry.go"), []byte(src), 0o644); err != nil {
+				return err
+			}
+			testSrc := `package retry
+
+import "testing"
+
+func TestRetryLimits(t *testing.T) {
+	if got := RetryRead(10); got != 3 {
+		t.Fatalf("RetryRead(10) = %d, want 3", got)
+	}
+	if got := RetryWrite(10); got != 5 {
+		t.Fatalf("RetryWrite(10) = %d, want 5", got)
+	}
+}
+`
+			return os.WriteFile(filepath.Join(dir, "retry_test.go"), []byte(testSrc), 0o644)
+		},
+		Responder: func(round int, req ai.ChatRequest) []schema.AiEvent {
+			switch round {
+			case 0:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 350, Output: 30}},
+					{Type: "tool_call", CallID: "p0", Tool: "read", Args: map[string]any{"path": "retry.go"}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 1:
+				ambiguous := strings.Join([]string{
+					"*** Begin Patch",
+					"*** Update File: retry.go",
+					"@@",
+					"-\tlimit := 3",
+					"+\tlimit := 5",
+					"*** End Patch",
+				}, "\n")
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 420, Output: 50, CacheRead: 300}},
+					{Type: "tool_call", CallID: "p1", Tool: "patch", Args: map[string]any{"patch": ambiguous}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 2:
+				anchored := strings.Join([]string{
+					"*** Begin Patch",
+					"*** Update File: retry.go",
+					"@@ func RetryWrite(n int) int {",
+					"-\tlimit := 3",
+					"+\tlimit := 5",
+					"*** End Patch",
+				}, "\n")
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 470, Output: 55, CacheRead: 350}},
+					{Type: "tool_call", CallID: "p2", Tool: "patch", Args: map[string]any{"patch": anchored}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 3:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 500, Output: 30, CacheRead: 400}},
+					{Type: "tool_call", CallID: "p3", Tool: "bash", Args: map[string]any{"command": "go test ./..."}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			default:
+				out, isErr := lastToolResult(req)
+				if isErr {
+					return []schema.AiEvent{
+						{Type: "text_delta", Text: "Tests failed: " + out},
+						{Type: "end", StopReason: schema.StopEndTurn},
+					}
+				}
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 520, Output: 25, CacheRead: 430}},
+					{Type: "text_delta", Text: "Fixed RetryWrite limit using anchored patch and verified go test passes."},
+					{Type: "end", StopReason: schema.StopEndTurn},
+				}
+			}
+		},
+		Verify: func(v *VerifyContext) error {
+			if len(v.Requests) < 4 {
+				return fmt.Errorf("expected >= 4 rounds, got %d", len(v.Requests))
+			}
+			diagOut, isErr := lastToolResult(v.Requests[2])
+			if !isErr {
+				return fmt.Errorf("expected ambiguous patch to fail with diagnostic, got ok: %s", diagOut)
+			}
+			if !strings.Contains(diagOut, "4") || !strings.Contains(diagOut, "12") {
+				return fmt.Errorf("expected 1-based duplicate line numbers (4, 12) in patch diagnostic:\n%s", diagOut)
+			}
+			raw, err := os.ReadFile(filepath.Join(v.Dir, "retry.go"))
+			if err != nil {
+				return err
+			}
+			body := string(raw)
+			if !strings.Contains(body, "func RetryRead(n int) int {\n\tlimit := 3") ||
+				!strings.Contains(body, "func RetryWrite(n int) int {\n\tlimit := 5") {
+				return fmt.Errorf("retry.go not updated cleanly:\n%s", body)
+			}
+			if v.Metrics.ToolErrors != 1 {
+				return fmt.Errorf("expected exactly 1 tool error from ambiguous patch, got %d", v.Metrics.ToolErrors)
+			}
+			if v.Metrics.LoopGuards != 0 {
+				return fmt.Errorf("expected 0 loop guards, got %d", v.Metrics.LoopGuards)
+			}
+			if !strings.Contains(v.FinalText, "verified go test passes") {
+				return fmt.Errorf("unexpected final text: %q", v.FinalText)
+			}
+			return nil
+		},
+	}
+}
+
+func taskMultiLangRepoMapDocstringResilience() TaskSpec {
+	return TaskSpec{
+		Name:        "multilang_repomap_docstring_resilience",
+		Description: "Ignore Python docstring decoys and commented TS imports in repomap, then edit real symbol",
+		Prompt:      "Locate the real target_fn implementation via repomap and change its multiplier from 2 to 3.",
+		Setup: func(dir string, _ *storepkg.Store, _ string) error {
+			for _, sub := range []string{"py", "web", "cmd"} {
+				if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+					return err
+				}
+			}
+			decoyPy := `"""Decoy docstring with fake definitions.
+
+def target_fn(x):
+    return x * 999
+"""
+# def target_fn(x): return 0
+
+def helper_py():
+    return 1
+`
+			realPy := `"""Real target implementation."""
+
+def target_fn(x):
+    return x * 2
+`
+			clientTS := `// import { target_fn } from './ghost';
+/* const dead = require('./dead'); */
+export function webHealth(): string {
+  return "ok";
+}
+`
+			mainGo := "package main\n\nfunc main() {}\n"
+			if err := os.WriteFile(filepath.Join(dir, "py", "decoy.py"), []byte(decoyPy), 0o644); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "py", "real_impl.py"), []byte(realPy), 0o644); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "web", "client.ts"), []byte(clientTS), 0o644); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dir, "cmd", "main.go"), []byte(mainGo), 0o644)
+		},
+		Responder: func(round int, _ ai.ChatRequest) []schema.AiEvent {
+			switch round {
+			case 0:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 320, Output: 30}},
+					{Type: "tool_call", CallID: "m0", Tool: "repomap", Args: map[string]any{"symbol": "target_fn"}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 1:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 380, Output: 30, CacheRead: 260}},
+					{Type: "tool_call", CallID: "m1", Tool: "read", Args: map[string]any{"path": "py/real_impl.py"}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 2:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 420, Output: 45, CacheRead: 310}},
+					{Type: "tool_call", CallID: "m2", Tool: "edit", Args: map[string]any{
+						"path":       "py/real_impl.py",
+						"old_string": "    return x * 2",
+						"new_string": "    return x * 3",
+					}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			default:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 440, Output: 25, CacheRead: 340}},
+					{Type: "text_delta", Text: "Located real target_fn in py/real_impl.py and updated multiplier to 3."},
+					{Type: "end", StopReason: schema.StopEndTurn},
+				}
+			}
+		},
+		Verify: func(v *VerifyContext) error {
+			if len(v.Requests) < 2 {
+				return fmt.Errorf("expected >= 2 rounds, got %d", len(v.Requests))
+			}
+			repomapOut, isErr := lastToolResult(v.Requests[1])
+			if isErr {
+				return fmt.Errorf("repomap symbol lookup failed: %s", repomapOut)
+			}
+			if !strings.Contains(repomapOut, "py/real_impl.py") {
+				return fmt.Errorf("repomap output missing py/real_impl.py:\n%s", repomapOut)
+			}
+			if strings.Contains(repomapOut, "py/decoy.py") {
+				return fmt.Errorf("repomap output leaked docstring decoy py/decoy.py:\n%s", repomapOut)
+			}
+			if strings.Contains(repomapOut, "./ghost") || strings.Contains(repomapOut, "./dead") {
+				return fmt.Errorf("repomap output leaked commented TS import:\n%s", repomapOut)
+			}
+			raw, err := os.ReadFile(filepath.Join(v.Dir, "py", "real_impl.py"))
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(raw), "return x * 3") {
+				return fmt.Errorf("py/real_impl.py not updated:\n%s", string(raw))
+			}
+			if v.Metrics.ToolErrors != 0 || v.Metrics.LoopGuards != 0 {
+				return fmt.Errorf("expected 0 errors/guards, got errs=%d guards=%d", v.Metrics.ToolErrors, v.Metrics.LoopGuards)
+			}
+			return nil
+		},
+	}
+}
+
+func taskProjectMemoryAndVerifyLoop() TaskSpec {
+	return TaskSpec{
+		Name:        "project_memory_and_verify_loop",
+		Description: "Inject persistent ProjectMemoryStore notes into prompt, apply surgical fix, and verify cleanly",
+		Prompt:      "Update RetryCap in config.go to match the project memory convention and verify with go test.",
+		Setup: func(dir string, _ *storepkg.Store, _ string) error {
+			dataDir := filepath.Join(filepath.Dir(dir), "data")
+			mem := projectctx.NewProjectMemoryStore(dataDir, dir)
+			if _, err := mem.Add("Always run go test ./... after editing Go code; keep RetryCap at 4."); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/cfg\n\ngo 1.24\n"), 0o644); err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.go"), []byte("package cfg\n\nconst RetryCap = 2\n"), 0o644); err != nil {
+				return err
+			}
+			testSrc := `package cfg
+
+import "testing"
+
+func TestRetryCap(t *testing.T) {
+	if RetryCap != 4 {
+		t.Fatalf("RetryCap = %d, want 4", RetryCap)
+	}
+}
+`
+			return os.WriteFile(filepath.Join(dir, "config_test.go"), []byte(testSrc), 0o644)
+		},
+		Responder: func(round int, req ai.ChatRequest) []schema.AiEvent {
+			switch round {
+			case 0:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 360, Output: 30}},
+					{Type: "tool_call", CallID: "v0", Tool: "read", Args: map[string]any{"path": "config.go"}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 1:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 410, Output: 40, CacheRead: 310}},
+					{Type: "tool_call", CallID: "v1", Tool: "edit", Args: map[string]any{
+						"path":       "config.go",
+						"old_string": "const RetryCap = 2",
+						"new_string": "const RetryCap = 4",
+					}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			case 2:
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 450, Output: 30, CacheRead: 350}},
+					{Type: "tool_call", CallID: "v2", Tool: "bash", Args: map[string]any{"command": "go test ./..."}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				}
+			default:
+				out, isErr := lastToolResult(req)
+				if isErr {
+					return []schema.AiEvent{
+						{Type: "text_delta", Text: "Verification failed: " + out},
+						{Type: "end", StopReason: schema.StopEndTurn},
+					}
+				}
+				return []schema.AiEvent{
+					{Type: "usage", Usage: &schema.Usage{Input: 470, Output: 25, CacheRead: 380}},
+					{Type: "text_delta", Text: "Updated RetryCap to 4 per project memory and verified go test passes."},
+					{Type: "end", StopReason: schema.StopEndTurn},
+				}
+			}
+		},
+		Verify: func(v *VerifyContext) error {
+			if len(v.Requests) < 4 {
+				return fmt.Errorf("expected >= 4 rounds, got %d", len(v.Requests))
+			}
+			if !strings.Contains(v.Requests[0].System, "keep RetryCap at 4") {
+				return fmt.Errorf("project memory note not injected into system prompt")
+			}
+			raw, err := os.ReadFile(filepath.Join(v.Dir, "config.go"))
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(raw), "const RetryCap = 4") {
+				return fmt.Errorf("config.go not updated:\n%s", string(raw))
+			}
+			if v.Metrics.ToolErrors != 0 || v.Metrics.LoopGuards != 0 {
+				return fmt.Errorf("expected 0 tool errors and 0 loop guards, got errs=%d guards=%d", v.Metrics.ToolErrors, v.Metrics.LoopGuards)
+			}
+			if !strings.Contains(v.FinalText, "verified go test passes") {
+				return fmt.Errorf("unexpected final text: %q", v.FinalText)
 			}
 			return nil
 		},

@@ -12,6 +12,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	projectctx "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/tools"
@@ -160,6 +161,12 @@ func RunTask(ctx context.Context, spec TaskSpec) TaskMetrics {
 		Hooks: agent.Hooks{
 			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
 				return prov, schema.ModelPrice{ContextWindow: ctxWin, DefaultMaxTokens: 4096}, nil
+			},
+			MemoryLoader: func(root string) ([]projectctx.MemoryFile, error) {
+				return projectctx.Load(projectctx.Options{
+					Root:    root,
+					DataDir: dataDir,
+				})
 			},
 			CompactSummarizer: func(_ context.Context, text string) (string, error) {
 				return "Compacted session summary.", nil
