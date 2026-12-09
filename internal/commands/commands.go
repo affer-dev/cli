@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/procenv"
 )
@@ -39,7 +40,16 @@ func Load(userDir, projectDir string) []Command {
 			return
 		}
 		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path != root && strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".md") {
 				return nil
 			}
 			rel, err := filepath.Rel(root, path)
@@ -124,7 +134,7 @@ func stripBalancedQuotes(s string) string {
 // and preserves backwards-compatible description extraction.
 func parseFrontmatter(text string) (body string, meta map[string]string) {
 	meta = map[string]string{}
-	norm := normalizeLineEndings(text)
+	norm := normalizeLineEndings(strings.TrimPrefix(text, "\xef\xbb\xbf"))
 	lines := strings.Split(norm, "\n")
 	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
 		for i := 1; i < len(lines); i++ {
@@ -439,6 +449,9 @@ func expandDirective(line string, opts ExpandOptions) string {
 	var b strings.Builder
 	last := 0
 	for _, sp := range shellDirectives(line) {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			break
+		}
 		b.WriteString(line[last:sp.start])
 		shellCmd := strings.TrimSpace(line[sp.start+2 : sp.end-1])
 		if opts.ConfirmShell == nil || !opts.ConfirmShell(shellCmd) {
@@ -557,14 +570,30 @@ func runShell(parent context.Context, command, dir string, timeout time.Duration
 			err = ctx.Err()
 		}
 	}
-	if err != nil {
-		_, _ = out.Write([]byte(fmt.Sprintf("\n[command error: %v]", err)))
-	}
 	out.mu.Lock()
 	defer out.mu.Unlock()
-	text := strings.ToValidUTF8(strings.TrimRight(out.b.String(), "\r\n"), "�")
+	raw := out.b.Bytes()
+	if out.truncated {
+		trimmed := 0
+		for len(raw) > 0 && trimmed < 3 {
+			r, size := utf8.DecodeLastRune(raw)
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
+			if utf8.RuneStart(raw[len(raw)-1]) {
+				raw = raw[:len(raw)-1]
+				break
+			}
+			raw = raw[:len(raw)-1]
+			trimmed++
+		}
+	}
+	text := strings.ToValidUTF8(strings.TrimRight(string(raw), "\r\n"), "�")
 	if out.truncated {
 		text += "\n[command output truncated at 256 KiB]"
+	}
+	if err != nil {
+		text += fmt.Sprintf("\n[command error: %v]", err)
 	}
 	return text
 }

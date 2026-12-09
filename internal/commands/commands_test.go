@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 func TestWindowsPathsStayLiteralAndExpansionsAreBounded(t *testing.T) {
@@ -216,5 +218,80 @@ func TestExpandShellKeepsIndentAndHandlesEdgeCases(t *testing.T) {
 	}
 	if lines[1] != "!`" || lines[2] != "!``" || lines[3] != "text" {
 		t.Fatalf("empty shell markers must stay literal: %q", out)
+	}
+}
+
+func TestRunShellPreservesErrorAfterTruncationAndValidUTF8(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Failing command emitting >256 KiB must keep both truncation notice and [command error: ...].
+	out := runShell(context.Background(), `head -c 270000 /dev/zero | tr '\0' 'a'; exit 1`, dir, 10*time.Second)
+	if !strings.Contains(out, "[command output truncated at 256 KiB]") {
+		t.Fatalf("missing truncation notice in output (len=%d)", len(out))
+	}
+	if !strings.Contains(out, "[command error:") {
+		t.Fatalf("command error dropped after 256 KiB truncation: tail=%q", out[max(0, len(out)-120):])
+	}
+
+	// 2. Multi-byte UTF-8 rune ("🚀") straddling the 256 KiB boundary must truncate cleanly without U+FFFD.
+	// 262142 'a' bytes + 4-byte "🚀" puts bytes 0..1 of "🚀" at 262142..262143 and splits mid-rune at 262144.
+	utf8Cmd := `head -c 262142 /dev/zero | tr '\0' 'a'; printf '🚀tail'`
+	outUTF8 := runShell(context.Background(), utf8Cmd, dir, 10*time.Second)
+	if !utf8.ValidString(outUTF8) {
+		t.Fatal("truncated UTF-8 output is invalid UTF-8")
+	}
+	if strings.ContainsRune(outUTF8, '\ufffd') {
+		t.Fatal("truncated valid UTF-8 output contains spurious replacement character U+FFFD")
+	}
+	if !strings.Contains(outUTF8, "[command output truncated at 256 KiB]") {
+		t.Fatalf("missing truncation marker in UTF-8 output")
+	}
+}
+
+func TestLoadBOMFrontmatterAndSkipsHiddenDirs(t *testing.T) {
+	proj := t.TempDir()
+	// BOM-prefixed command file.
+	bomContent := "\xef\xbb\xbf---\r\ndescription: BOM desc\r\nagent: reviewer\r\nmodel: gemini-2.5-pro\r\nsubagent: true\r\n---\r\nReview $ARGUMENTS"
+	if err := os.WriteFile(filepath.Join(proj, "review.md"), []byte(bomContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Hidden directory containing a .md file that must be skipped.
+	hiddenDir := filepath.Join(proj, ".git")
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenDir, "ignored.md"), []byte("should be skipped"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmds := Load("", proj)
+	if len(cmds) != 1 {
+		t.Fatalf("Load returned %d commands (%+v), want 1 (hidden .git skipped)", len(cmds), cmds)
+	}
+	c := cmds[0]
+	if c.Description != "BOM desc" || c.Agent != "reviewer" || c.Model != "gemini-2.5-pro" || !c.Subagent || c.Body != "Review $ARGUMENTS" {
+		t.Fatalf("BOM frontmatter parsed incorrectly: %+v", c)
+	}
+}
+
+func TestExpandMidLineCancellationStopsSubsequentDirectives(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	confirmCalls := 0
+	cmd := Command{Name: "x", Body: "first !`echo one` second !`echo two` third !`echo three`"}
+	_, err := Expand(cmd, ExpandOptions{
+		ProjectRoot: t.TempDir(),
+		Context:     ctx,
+		ConfirmShell: func(s string) bool {
+			confirmCalls++
+			// Cancel context during the first directive so subsequent directives on the same line do not run.
+			cancel()
+			return true
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Expand error = %v, want context.Canceled", err)
+	}
+	if confirmCalls != 1 {
+		t.Fatalf("ConfirmShell called %d times after mid-line cancel, want 1", confirmCalls)
 	}
 }
