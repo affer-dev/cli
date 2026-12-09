@@ -131,20 +131,6 @@ func projectDir() string {
 	return wd
 }
 
-// resolveVia delegates to runtime.ResolveProvider.
-func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelPrice, error) {
-	return runtime.ResolveProvider(cfg, runtime.EffectiveDataDir("", cfg), modelRef, nil)
-}
-
-func upper(s string) string { return strings.ToUpper(s) }
-
 func modelPrice(cfg *config.Config, aiCfg ai.ProviderConfig, providerName, modelID string) schema.ModelPrice {
-	if p, ok := aiCfg.Models[modelID]; ok {
-		return p
-	}
-	dataDir := runtime.EffectiveDataDir("", cfg)
-	if p, ok := ai.EffectiveCatalog(dataDir)[providerName+"/"+modelID]; ok {
-		return p
-	}
-	return schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
+	return runtime.ModelPrice(cfg, "", aiCfg, providerName, modelID)
 }

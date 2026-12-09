@@ -163,7 +163,7 @@ func envHint(cfg *config.Config, provider string) string {
 	if aiCfg.EnvVar != "" {
 		return aiCfg.EnvVar
 	}
-	return "AFFER_" + upper(provider) + "_API_KEY"
+	return "AFFER_" + strings.ToUpper(provider) + "_API_KEY"
 }
 
 func aiPresetsNames() map[string]bool {

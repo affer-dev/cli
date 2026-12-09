@@ -515,15 +515,8 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 		}
 		aiCfg.APIKey = rr.Key
 	}
-	price, known := aiCfg.Models[modelID]
-	if !known {
-		price = schema.ModelPrice{
-			ContextWindow:    200000,
-			DefaultMaxTokens: 8192,
-			PricingUnknown:   !aiCfg.NoAuth,
-		}
-		aiCfg.Models[modelID] = price
-	}
+	price := ModelPrice(cfg, dataDir, aiCfg, providerName, modelID)
+	aiCfg.Models[modelID] = price
 	if local.IsLocalProvider(providerName, aiCfg.BaseURL) {
 		mapBudget := 1500
 		if cfg != nil {
@@ -537,6 +530,25 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 		return nil, schema.ModelPrice{}, err
 	}
 	return prov, price, nil
+}
+
+// ModelPrice resolves the pricing and context limits for providerName/modelID
+// from aiCfg.Models, falling back to the effective catalog and safe defaults.
+func ModelPrice(cfg *config.Config, dataDir string, aiCfg ai.ProviderConfig, providerName, modelID string) schema.ModelPrice {
+	if p, ok := aiCfg.Models[modelID]; ok {
+		return p
+	}
+	if dataDir == "" {
+		dataDir = EffectiveDataDir("", cfg)
+	}
+	if p, ok := ai.EffectiveCatalog(dataDir)[providerName+"/"+modelID]; ok {
+		return p
+	}
+	return schema.ModelPrice{
+		ContextWindow:    200000,
+		DefaultMaxTokens: 8192,
+		PricingUnknown:   !aiCfg.NoAuth,
+	}
 }
 
 // BuildPermissionEngine maps config permissions and optional overrides onto a

@@ -19,9 +19,5 @@ func shellExec(ctx context.Context, command, dir string) *exec.Cmd {
 		}
 		return c
 	}
-	c := exec.CommandContext(ctx, prep.Cmd.Path, prep.Cmd.Args[1:]...)
-	c.Dir = prep.Cmd.Dir
-	c.Env = prep.Cmd.Env
-	c.SysProcAttr = prep.Cmd.SysProcAttr
-	return c
+	return prep.Cmd
 }
