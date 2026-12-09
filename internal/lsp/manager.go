@@ -20,9 +20,12 @@ type lspRestartState struct {
 	recentRestarts []time.Time
 }
 
+var startServerWithRoot = StartWithRoot
+
 // Manager holds multiple named LSP server connections with bounded auto-restart.
 type Manager struct {
 	mu       sync.Mutex
+	closed   bool
 	conns    map[string]*Conn
 	cfgs     map[string]ServerConfig
 	restarts map[string]*lspRestartState
@@ -52,9 +55,14 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 	if m.restarts == nil {
 		m.restarts = map[string]*lspRestartState{}
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return map[string]error{}
+	}
 	for _, cfg := range cfgs {
 		m.cfgs[cfg.Name] = cfg
 	}
+	root := m.root
 	m.mu.Unlock()
 	var errMu sync.Mutex
 	errs := map[string]error{}
@@ -62,7 +70,7 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 		wg.Add(1)
 		go func(cfg ServerConfig) {
 			defer wg.Done()
-			conn, err := StartWithRoot(ctx, cfg, m.root)
+			conn, err := startServerWithRoot(ctx, cfg, root)
 			if err != nil {
 				errMu.Lock()
 				errs[cfg.Name] = err
@@ -70,8 +78,17 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 				return
 			}
 			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			prev := m.conns[cfg.Name]
 			m.conns[cfg.Name] = conn
 			m.mu.Unlock()
+			if prev != nil && prev != conn {
+				_ = prev.Close()
+			}
 		}(cfg)
 	}
 	wg.Wait()
@@ -95,6 +112,12 @@ func (m *Manager) restartStateFor(name string) *lspRestartState {
 // ensureAlive returns a live connection for name, transparently restarting a
 // crashed server from its stored ServerConfig within the bounded restart cap.
 func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false
+	}
+	m.mu.Unlock()
 	if cur != nil && cur.Alive() {
 		return cur, false
 	}
@@ -103,6 +126,10 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 	defer rs.mu.Unlock()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false
+	}
 	if latest := m.conns[name]; latest != nil && latest != cur && latest.Alive() {
 		m.mu.Unlock()
 		return latest, true
@@ -137,7 +164,7 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), lspRestartTimeout)
 	defer cancel()
-	fresh, err := StartWithRoot(ctx, cfg, root)
+	fresh, err := startServerWithRoot(ctx, cfg, root)
 	if err != nil {
 		m.mu.Lock()
 		if m.conns[name] == cur {
@@ -147,6 +174,19 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 		return nil, false
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = fresh.Close()
+		return nil, false
+	}
+	if prev := m.conns[name]; prev != nil && prev != cur && prev != fresh {
+		if prev.Alive() {
+			m.mu.Unlock()
+			_ = fresh.Close()
+			return prev, true
+		}
+		defer func(old *Conn) { _ = old.Close() }(prev)
+	}
 	m.conns[name] = fresh
 	m.mu.Unlock()
 	return fresh, true
@@ -156,6 +196,10 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 // within the bounded restart cap.
 func (m *Manager) liveConns() (map[string]*Conn, map[string]bool) {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, nil
+	}
 	names := make(map[string]*Conn, len(m.conns)+len(m.cfgs))
 	for k := range m.cfgs {
 		names[k] = m.conns[k]
@@ -225,17 +269,23 @@ func (m *Manager) DidSaveAll(uri string) {
 	}
 }
 
-// Close shuts down every connection.
+// Close shuts down every connection and prevents future restarts.
 func (m *Manager) Close() map[string]error {
+	m.mu.Lock()
+	m.closed = true
+	snap := m.conns
+	m.conns = map[string]*Conn{}
+	m.mu.Unlock()
+
 	errs := map[string]error{}
-	for name, c := range m.Conns() {
+	for name, c := range snap {
+		if c == nil {
+			continue
+		}
 		if err := c.Close(); err != nil {
 			errs[name] = err
 		}
 	}
-	m.mu.Lock()
-	m.conns = map[string]*Conn{}
-	m.mu.Unlock()
 	return errs
 }
 
@@ -318,8 +368,7 @@ func (m *Manager) GetDiagnostics(path string) string {
 	fileTotal := 0
 	selected := allPaths
 	if path != "" {
-		rel := NormalizeToRel(m.root, path)
-		selected = []string{rel}
+		selected = []string{selectedPath}
 	}
 	for _, rel := range selected {
 		if entries, ok := byPath[rel]; ok {
@@ -385,7 +434,8 @@ func severityName(s int) string {
 	}
 }
 
+var xmlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
+
 func xmlEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
-	return r.Replace(s)
+	return xmlEscaper.Replace(s)
 }
