@@ -100,6 +100,11 @@ type OS struct {
 	bwrapProbeMu  sync.Mutex
 	bwrapProbed   bool
 	bwrapProbeErr error
+
+	landlockProbeMu  sync.Mutex
+	landlockProbed   bool
+	landlockABI      int
+	landlockProbeErr error
 }
 
 var defaultSandbox Sandbox = &OS{}
@@ -177,6 +182,9 @@ func (s *OS) probeBwrapFn(ctx context.Context, bwrapPath string) error {
 	if s.bwrapProbed {
 		return s.bwrapProbeErr
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	var err error
 	if s.ProbeBwrap != nil {
 		err = s.ProbeBwrap(ctx, bwrapPath)
@@ -190,6 +198,23 @@ func (s *OS) probeBwrapFn(ctx context.Context, bwrapPath string) error {
 	s.bwrapProbed = true
 	s.bwrapProbeErr = err
 	return s.bwrapProbeErr
+}
+
+func (s *OS) probeLandlockFn() (int, error) {
+	s.landlockProbeMu.Lock()
+	defer s.landlockProbeMu.Unlock()
+	if s.landlockProbed {
+		return s.landlockABI, s.landlockProbeErr
+	}
+	probe := s.ProbeLandlock
+	if probe == nil {
+		probe = defaultProbeLandlock
+	}
+	abi, err := probe()
+	s.landlockProbed = true
+	s.landlockABI = abi
+	s.landlockProbeErr = err
+	return s.landlockABI, s.landlockProbeErr
 }
 
 func runBwrapProbe(ctx context.Context, bwrapPath string) error {
@@ -219,6 +244,9 @@ func runBwrapProbe(ctx context.Context, bwrapPath string) error {
 }
 
 func (s *OS) prepareLinux(ctx context.Context, spec Spec) (ExecSpec, func(), error) {
+	if err := validateSpecPathsNoNUL(spec); err != nil {
+		return ExecSpec{}, noop, err
+	}
 	lookPath := s.lookPathFn()
 	var bwrapReason string
 	if bwrapPath, err := lookPath("bwrap"); err == nil {
@@ -239,11 +267,7 @@ func (s *OS) prepareLinux(ctx context.Context, spec Spec) (ExecSpec, func(), err
 		bwrapReason = fmt.Sprintf("bwrap not found in PATH (%v)", err)
 	}
 
-	probeLandlock := s.ProbeLandlock
-	if probeLandlock == nil {
-		probeLandlock = defaultProbeLandlock
-	}
-	abi, llErr := probeLandlock()
+	abi, llErr := s.probeLandlockFn()
 	if llErr != nil || abi < 1 {
 		if llErr == nil {
 			llErr = fmt.Errorf("unsupported Landlock ABI %d", abi)
@@ -398,6 +422,9 @@ func BuildBwrapArgs(spec Spec) ([]string, error) {
 	if parsed == ModeDangerFullAccess {
 		return nil, errors.New("sandbox: danger-full-access does not use bwrap")
 	}
+	if err := validateSpecPathsNoNUL(spec); err != nil {
+		return nil, err
+	}
 
 	ws := resolvePortablePath(spec.WorkspaceRoot)
 	if ws == "" {
@@ -539,6 +566,18 @@ func BuildSBPLProfile(spec Spec) (string, error) {
 		b.WriteString("(deny network*)\n")
 	}
 	return b.String(), nil
+}
+
+func validateSpecPathsNoNUL(spec Spec) error {
+	if strings.ContainsRune(spec.WorkspaceRoot, '\x00') {
+		return errors.New("sandbox: workspace path contains NUL byte")
+	}
+	for _, extra := range spec.ExtraWritable {
+		if strings.ContainsRune(extra, '\x00') {
+			return errors.New("sandbox: extra writable path contains NUL byte")
+		}
+	}
+	return nil
 }
 
 func validateSBPLPath(label, p string) error {

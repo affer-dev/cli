@@ -495,7 +495,15 @@ func TestBwrapProbeCanceledDoesNotLatch(t *testing.T) {
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// First call with canceled context fails bwrap probe without latching.
+	// Direct pre-canceled probeBwrapFn returns context.Canceled without invoking ProbeBwrap.
+	if err := sb.probeBwrapFn(canceledCtx, "/usr/bin/bwrap"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probeBwrapFn(canceledCtx) = %v, want context.Canceled", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("ProbeBwrap called %d times on pre-canceled ctx, want 0", got)
+	}
+
+	// First Prepare with canceled context short-circuits without invoking ProbeBwrap or latching.
 	if _, cleanup, err := sb.Prepare(canceledCtx, Spec{
 		WorkspaceRoot: "/home/u/ws",
 		Mode:          ModeWorkspaceWrite,
@@ -504,8 +512,11 @@ func TestBwrapProbeCanceledDoesNotLatch(t *testing.T) {
 		cleanup()
 		t.Fatal("expected error when canceled probe falls through to unavailable Landlock")
 	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("ProbeBwrap called %d times after canceled Prepare, want 0", got)
+	}
 
-	// Second call with a fresh context re-probes and succeeds with bwrap.
+	// Second call with a fresh context invokes ProbeBwrap and succeeds with bwrap.
 	execSpec, cleanup, err := sb.Prepare(context.Background(), Spec{
 		WorkspaceRoot: "/home/u/ws",
 		Mode:          ModeWorkspaceWrite,
@@ -518,8 +529,8 @@ func TestBwrapProbeCanceledDoesNotLatch(t *testing.T) {
 	if execSpec.Backend != "bwrap" {
 		t.Fatalf("Backend = %q, want bwrap", execSpec.Backend)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("ProbeBwrap called %d times, want 2", got)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("ProbeBwrap called %d times, want 1", got)
 	}
 
 	// Third call uses the cached successful probe result.
@@ -532,8 +543,8 @@ func TestBwrapProbeCanceledDoesNotLatch(t *testing.T) {
 	if err != nil || execSpec2.Backend != "bwrap" {
 		t.Fatalf("third Prepare: execSpec=%+v err=%v", execSpec2, err)
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("ProbeBwrap called %d times after latch, want 2", got)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("ProbeBwrap called %d times after latch, want 1", got)
 	}
 }
 
@@ -623,5 +634,105 @@ func TestBuildSBPLProfileRejectsControlCharsAndEscapes(t *testing.T) {
 	want := `a\\b\"c\nd\re\tf`
 	if got != want {
 		t.Fatalf("escapeSBPLString = %q, want %q", got, want)
+	}
+}
+
+func TestOSPrepareCachesLandlockProbeConcurrently(t *testing.T) {
+	var bwrapCalls, llCalls atomic.Int32
+	tmpDir := t.TempDir()
+	sb := &OS{
+		GOOS:     "linux",
+		LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		ProbeBwrap: func(ctx context.Context, _ string) error {
+			bwrapCalls.Add(1)
+			return errors.New("userns disabled")
+		},
+		ProbeLandlock: func() (int, error) {
+			llCalls.Add(1)
+			return 4, nil
+		},
+		Executable: func() (string, error) { return "/usr/local/bin/affer", nil },
+		TempDir:    tmpDir,
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			execSpec, cleanup, err := sb.Prepare(context.Background(), Spec{
+				WorkspaceRoot: "/home/u/ws",
+				Mode:          ModeWorkspaceWrite,
+				Command:       "bash",
+			})
+			defer cleanup()
+			if err != nil || execSpec.Backend != "landlock" {
+				t.Errorf("Prepare failed: execSpec=%+v err=%v", execSpec, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := bwrapCalls.Load(); got != 1 {
+		t.Fatalf("ProbeBwrap called %d times, want 1", got)
+	}
+	if got := llCalls.Load(); got != 1 {
+		t.Fatalf("ProbeLandlock called %d times across concurrent Prepare calls, want 1", got)
+	}
+}
+
+func TestBwrapAndPrepareLinuxRejectNULBytes(t *testing.T) {
+	badSpecs := []struct {
+		name string
+		spec Spec
+	}{
+		{
+			name: "workspace NUL",
+			spec: Spec{
+				WorkspaceRoot: "/home/u/bad\x00ws",
+				Mode:          ModeWorkspaceWrite,
+				Command:       "bash",
+			},
+		},
+		{
+			name: "extra writable NUL",
+			spec: Spec{
+				WorkspaceRoot: "/home/u/ws",
+				ExtraWritable: []string{"/tmp/ok", "/tmp/bad\x00dir"},
+				Mode:          ModeWorkspaceWrite,
+				Command:       "bash",
+			},
+		},
+	}
+
+	for _, tc := range badSpecs {
+		t.Run("BuildBwrapArgs/"+tc.name, func(t *testing.T) {
+			if _, err := BuildBwrapArgs(tc.spec); err == nil || !strings.Contains(err.Error(), "NUL") {
+				t.Fatalf("BuildBwrapArgs(%s) err = %v, want NUL error", tc.name, err)
+			}
+		})
+
+		t.Run("prepareLinux/"+tc.name, func(t *testing.T) {
+			scratchParent := t.TempDir()
+			sb := &OS{
+				GOOS:          "linux",
+				LookPath:      func(string) (string, error) { return "", errors.New("not found") },
+				ProbeLandlock: func() (int, error) { return 4, nil },
+				Executable:    func() (string, error) { return "/usr/local/bin/affer", nil },
+				TempDir:       scratchParent,
+			}
+			_, cleanup, err := sb.Prepare(context.Background(), tc.spec)
+			defer cleanup()
+			if err == nil || !strings.Contains(err.Error(), "NUL") {
+				t.Fatalf("Prepare(%s) err = %v, want NUL error", tc.name, err)
+			}
+			entries, readErr := os.ReadDir(scratchParent)
+			if readErr != nil {
+				t.Fatalf("ReadDir: %v", readErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected no scratch dir created on NUL validation failure, found %d entries", len(entries))
+			}
+		})
 	}
 }
