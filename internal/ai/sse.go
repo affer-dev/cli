@@ -73,7 +73,7 @@ func (r *sseReader) nextEvent() (payload string, comment string, err error) {
 			if buf.Len() == 0 {
 				cmt := strings.TrimSpace(trimmed[1:])
 				if len(cmt) > 64 {
-					cmt = cmt[:64]
+					cmt = validUTF8Prefix(cmt, 64)
 				}
 				return "", cmt, nil
 			}
@@ -122,12 +122,19 @@ func formatStreamDuration(d time.Duration) string {
 // streamFirstEventTimeout until the first non-empty data payload (ignoring
 // keepalive-only comments like ": OPENROUTER PROCESSING" when resetting the
 // deadline) and streamIdleTimeout between subsequent data payloads.
+type streamTimeoutError struct {
+	msg        string
+	firstEvent bool
+}
+
+func (e *streamTimeoutError) Error() string { return e.msg }
+
 func readSSEStream(
 	ctx context.Context,
 	body io.ReadCloser,
 	onStatus func(string),
 	onPayload func(payload string) bool,
-) error {
+) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -205,14 +212,15 @@ func readSSEStream(
 	}()
 
 	sr := newSSEReader(body)
+	emittedAny := false
 	for {
 		payload, comment, err := sr.nextEvent()
 		if err != nil {
 			if err == io.EOF {
-				return nil
+				return emittedAny, nil
 			}
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return emittedAny, ctx.Err()
 			}
 			mu.Lock()
 			wasTimeout := timedOut
@@ -222,13 +230,22 @@ func readSSEStream(
 			if wasTimeout {
 				if !hasData {
 					if cmt != "" {
-						return fmt.Errorf("timed out after %s while provider queued (%s) with no output — try again or switch /model", formatStreamDuration(firstTimeout), cmt)
+						return emittedAny, &streamTimeoutError{
+							msg:        fmt.Sprintf("timed out after %s while provider queued (%s) with no output — try again or switch /model", formatStreamDuration(firstTimeout), cmt),
+							firstEvent: true,
+						}
 					}
-					return fmt.Errorf("timed out after %s waiting for first response chunk — try again or switch /model", formatStreamDuration(firstTimeout))
+					return emittedAny, &streamTimeoutError{
+						msg:        fmt.Sprintf("timed out after %s waiting for first response chunk — try again or switch /model", formatStreamDuration(firstTimeout)),
+						firstEvent: true,
+					}
 				}
-				return fmt.Errorf("stream stalled with no data for %s", formatStreamDuration(idleTimeout))
+				return emittedAny, &streamTimeoutError{
+					msg:        fmt.Sprintf("stream stalled with no data for %s", formatStreamDuration(idleTimeout)),
+					firstEvent: false,
+				}
 			}
-			return fmt.Errorf("stream read: %w", err)
+			return emittedAny, fmt.Errorf("stream read: %w", err)
 		}
 
 		now := time.Now()
@@ -259,8 +276,9 @@ func readSSEStream(
 		deadline = now.Add(idleTimeout)
 		mu.Unlock()
 
+		emittedAny = true
 		if !onPayload(payload) {
-			return nil
+			return emittedAny, nil
 		}
 	}
 }

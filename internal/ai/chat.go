@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net"
 	"net/http"
@@ -465,8 +466,12 @@ func parseRetryAfter(h string) time.Duration {
 	}
 	h = strings.TrimSpace(h)
 	if secs, err := strconv.ParseFloat(h, 64); err == nil {
-		if secs <= 0 {
+		if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
 			return 0
+		}
+		const maxSecs = float64(math.MaxInt64 / int64(time.Second))
+		if secs >= maxSecs {
+			return time.Duration(math.MaxInt64)
 		}
 		return time.Duration(secs * float64(time.Second))
 	}

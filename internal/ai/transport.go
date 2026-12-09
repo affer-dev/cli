@@ -2,13 +2,19 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
+
+const maxPreFirstEventRetries = 2
+
+var streamRetryBaseDelay = 250 * time.Millisecond
 
 // streamDecoder consumes individual SSE data payloads for one provider stream
 // and emits normalized schema.AiEvent values.
@@ -98,6 +104,7 @@ func (b *baseProvider) executeChatLoop(
 	ch chan schema.AiEvent,
 ) {
 	client := newHTTPClient()
+	streamRetries := 0
 	for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
 		body, err := tr.BuildBody(msgs, maxTok)
 		if err != nil {
@@ -133,7 +140,36 @@ func (b *baseProvider) executeChatLoop(
 			emitError(ctx, ch, status, "ai: "+tr.Name+": "+resp.Status+": "+strings.TrimSpace(text))
 			return
 		}
-		runSSEStream(ctx, resp.Body, tr.Name, req.OnStatus, ch, tr.NewDecoder(ctx, price, ch))
+		dec := tr.NewDecoder(ctx, price, ch)
+		gotData, streamErr := readSSEStream(ctx, resp.Body, req.OnStatus, dec.HandlePayload)
+		_ = resp.Body.Close()
+		if streamErr == nil {
+			dec.Finish()
+			return
+		}
+		if !gotData && streamRetries < maxPreFirstEventRetries && ctx.Err() == nil && isRetryableStreamErr(streamErr) {
+			streamRetries++
+			wait := streamRetryDelay(streamRetries)
+			if req.OnRetry != nil {
+				req.OnRetry(RetryInfo{
+					Attempt:     streamRetries,
+					MaxAttempts: maxPreFirstEventRetries + 1,
+					Wait:        wait,
+					Reason:      "stream interrupted before first event",
+				})
+			}
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				emitError(ctx, ch, 0, "ai: "+tr.Name+": "+ctx.Err().Error())
+				return
+			case <-t.C:
+			}
+			adapt--
+			continue
+		}
+		emitError(ctx, ch, 0, "ai: "+tr.Name+": "+streamErr.Error())
 		return
 	}
 }
@@ -142,6 +178,35 @@ func isOverflowStatus(status int) bool {
 	return status == http.StatusBadRequest ||
 		status == http.StatusUnprocessableEntity ||
 		status == http.StatusRequestEntityTooLarge
+}
+
+func isRetryableStreamErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var ste *streamTimeoutError
+	if errors.As(err, &ste) {
+		return ste.firstEvent
+	}
+	return isRetryableNetErr(err)
+}
+
+func streamRetryDelay(attempt int) time.Duration {
+	base := streamRetryBaseDelay
+	if retryBaseDelay > 0 && retryBaseDelay < base {
+		base = retryBaseDelay
+	}
+	d := base
+	for i := 1; i < attempt; i++ {
+		d *= 2
+	}
+	if d > 2*time.Second {
+		d = 2 * time.Second
+	}
+	return d
 }
 
 func runSSEStream(
@@ -153,7 +218,7 @@ func runSSEStream(
 	dec streamDecoder,
 ) {
 	defer body.Close()
-	if err := readSSEStream(ctx, body, onStatus, dec.HandlePayload); err != nil {
+	if _, err := readSSEStream(ctx, body, onStatus, dec.HandlePayload); err != nil {
 		emitError(ctx, ch, 0, "ai: "+providerName+": "+err.Error())
 		return
 	}
