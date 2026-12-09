@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -194,5 +195,77 @@ func TestPersistentShellCloseKillsBusyShell(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close skipped busy persistent shell and leaked sleep 30")
+	}
+}
+
+func TestPersistentShellExitTeardownAndRespawn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, _ := persistentCtx(t)
+	for _, cmd := range []string{"exit 0", "exit 7"} {
+		res := run(t, ctx, "bash", `{"command":"`+cmd+`"}`)
+		if !res.IsErr {
+			t.Fatalf("%q: expected error result when shell exits, got %q", cmd, res.Output)
+		}
+		// Immediate next command must cleanly respawn and succeed without racing waitDone.
+		next := run(t, ctx, "bash", `{"command":"echo respawned-ok"}`)
+		if next.IsErr || !strings.Contains(next.Output, "respawned-ok") {
+			t.Fatalf("after %q, immediate next command failed: %+v", cmd, next)
+		}
+	}
+}
+
+func TestPersistentShellCRLFNormalization(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, dir := persistentCtx(t)
+	sub := filepath.Join(dir, "crlfsub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := run(t, ctx, "bash", `{"command":"cd crlfsub\r\necho crlf-ok\r\n"}`)
+	if res.IsErr || !strings.Contains(res.Output, "crlf-ok") {
+		t.Fatalf("CRLF command failed: %+v", res)
+	}
+	if ctx.Cwd == nil || !strings.HasSuffix(filepath.ToSlash(*ctx.Cwd), "/crlfsub") {
+		t.Fatalf("CRLF command did not preserve pwd: %v", ctx.Cwd)
+	}
+}
+
+func TestPersistentShellMarkerOverflowAndRespawn(t *testing.T) {
+	// Unit-test readUntilMarker overflow directly.
+	marker := "<<<AFFER_DONE_1:"
+	overflowInput := marker + strings.Repeat("9", 9000)
+	var out captureBuffer
+	_, _, err := readUntilMarker(bufio.NewReader(strings.NewReader(overflowInput)), &out, marker)
+	if err == nil || !strings.Contains(err.Error(), "marker overflow") {
+		t.Fatalf("readUntilMarker overflow err = %v, want marker overflow", err)
+	}
+
+	// Verify spawn initializes lastAt and run tears down on EOF/exec error then respawns cleanly.
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, _ := persistentCtx(t)
+	ps := ctx.Shells.persistent(ctx.SessionID, shellFor(ctx), ctx.ShellArgs)
+	res := run(t, ctx, "bash", `{"command":"exec true"}`)
+	if !res.IsErr {
+		t.Fatalf("exec true expected shell error, got %q", res.Output)
+	}
+	ps.mu.Lock()
+	wasDead := ps.dead && ps.cmd == nil
+	lastAtZero := ps.lastAt.IsZero()
+	ps.mu.Unlock()
+	if !wasDead {
+		t.Fatalf("expected shell to be torn down immediately on readUntilMarker error")
+	}
+	if lastAtZero {
+		t.Fatalf("expected lastAt to be initialized")
+	}
+	next := run(t, ctx, "bash", `{"command":"echo clean-after-exec"}`)
+	if next.IsErr || !strings.Contains(next.Output, "clean-after-exec") {
+		t.Fatalf("respawn after exec failed: %+v", next)
 	}
 }

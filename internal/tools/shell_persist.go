@@ -95,6 +95,7 @@ func (s *persistentShell) spawn(dir string) error {
 	s.pg = procenv.AssignProcessGroup(cmd)
 	s.dir = dir
 	s.dead = false
+	s.lastAt = time.Now()
 	wd := make(chan struct{})
 	s.waitDone = wd
 	go func() {
@@ -174,12 +175,14 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 		return persistentRunResult{}, false // spawn failed; caller falls back
 	}
 	stdin, reader := s.stdin, s.reader
+	s.nonce++
+	nonceSeq := s.nonce
 	s.mu.Unlock()
 
-	s.nonce++
-	nonce := fmt.Sprintf("%d-%d", time.Now().UnixNano(), s.nonce)
+	nonce := fmt.Sprintf("%d-%d", time.Now().UnixNano(), nonceSeq)
 	marker := "<<<AFFER_DONE_" + nonce + ":"
-	payload := "{\n" + command + "\n} < /dev/null\n__affer_ec=$?\nset +e\n" +
+	normCmd := strings.TrimRight(strings.ReplaceAll(command, "\r\n", "\n"), "\r")
+	payload := "{\n" + normCmd + "\n} < /dev/null\n__affer_ec=$?\nset +e\n" +
 		"printf '\\n" + marker + "%d>>>\\n' \"$__affer_ec\"\n" +
 		"(pwd -W 2>/dev/null || pwd -P) 2>/dev/null\n"
 	if _, err := io.WriteString(stdin, payload); err != nil {
@@ -213,7 +216,9 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 	case r := <-resCh:
 		s.mu.Lock()
 		s.lastAt = time.Now()
-		if r.pwd != "" {
+		if r.err != nil {
+			s.killLocked()
+		} else if r.pwd != "" {
 			s.dir = normalizeMSYSDrive(r.pwd)
 		}
 		s.mu.Unlock()
@@ -253,6 +258,8 @@ func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, s
 	var carry []byte
 	buf := make([]byte, 32*1024)
 	const maxScan = 8192
+	markerBytes := []byte(marker)
+	markerEnd := []byte(">>>")
 	rc := -1
 	phase := 0 // 0 = command output, 1 = reading pwd line
 	var pwd strings.Builder
@@ -270,10 +277,10 @@ func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, s
 			carry = carry[:0]
 
 			if phase == 0 {
-				if i := bytes.Index(data, []byte(marker)); i >= 0 {
+				if i := bytes.Index(data, markerBytes); i >= 0 {
 					_, _ = out.Write(data[:i])
-					rest := data[i+len(marker):]
-					if j := bytes.Index(rest, []byte(">>>")); j >= 0 {
+					rest := data[i+len(markerBytes):]
+					if j := bytes.Index(rest, markerEnd); j >= 0 {
 						rc, _ = strconv.Atoi(string(rest[:j]))
 						carry = append(carry, rest[j+3:]...)
 						data = data[:0] // fully consumed; phase 1 scans carry
@@ -286,7 +293,7 @@ func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, s
 						continue
 					}
 				} else {
-					keep := markerOverlap(data, marker)
+					keep := markerOverlap(data, markerBytes)
 					emit := len(data) - keep
 					_, _ = out.Write(data[:emit])
 					carry = append(carry, data[emit:]...)
@@ -322,13 +329,13 @@ func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, s
 
 // markerOverlap returns the length of the longest suffix of data that is a
 // proper prefix of marker, so a marker split across reads is not emitted.
-func markerOverlap(data []byte, marker string) int {
+func markerOverlap(data, marker []byte) int {
 	max := len(data)
 	if max >= len(marker) {
 		max = len(marker) - 1
 	}
 	for l := max; l > 0; l-- {
-		if bytes.HasSuffix(data, []byte(marker[:l])) {
+		if bytes.HasSuffix(data, marker[:l]) {
 			return l
 		}
 	}
