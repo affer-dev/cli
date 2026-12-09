@@ -48,9 +48,13 @@ type Bus struct {
 	closeFile func()
 }
 
+const defaultRingSize = 256
+
+var logLineSanitizer = strings.NewReplacer("\r", `\r`, "\n", `\n`)
+
 // NewBus creates a bus with the spec's 256-entry ring.
 func NewBus() *Bus {
-	return &Bus{ringSize: 256}
+	return &Bus{ringSize: defaultRingSize}
 }
 
 // Subscribe adds a handler (order: publication order of subscription).
@@ -61,6 +65,9 @@ func (b *Bus) Subscribe(h Handler) {
 // SubscribeCancel adds a handler and returns an idempotent cancel function
 // that removes the handler when called.
 func (b *Bus) SubscribeCancel(h Handler) func() {
+	if b == nil || h == nil {
+		return func() {}
+	}
 	b.mu.Lock()
 	b.nextSubID++
 	id := b.nextSubID
@@ -87,12 +94,18 @@ func (b *Bus) SubscribeCancel(h Handler) func() {
 // Publish delivers an event to every subscriber and retains it in the ring.
 // Delivery is synchronous but subscriber panics are contained.
 func (b *Bus) Publish(e Event) {
+	if b == nil {
+		return
+	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
 	e.Message = ScrubSecrets(e.Message)
 	e.Extra = ScrubSecrets(e.Extra)
 	b.mu.Lock()
+	if b.ringSize <= 0 {
+		b.ringSize = defaultRingSize
+	}
 	if len(b.ring) < b.ringSize {
 		b.ring = append(b.ring, e)
 	} else {
@@ -111,7 +124,12 @@ func (b *Bus) Publish(e Event) {
 			h(e)
 		}()
 	}
-	b.writeLogLine(fmt.Sprintf("%s [%s] %s: %s\n", e.Time.Format(time.RFC3339), e.Level, e.Source, e.Message))
+	b.writeLogLine(fmt.Sprintf("%s [%s] %s: %s\n",
+		e.Time.Format(time.RFC3339),
+		logLineSanitizer.Replace(e.Level),
+		logLineSanitizer.Replace(e.Source),
+		logLineSanitizer.Replace(e.Message),
+	))
 }
 
 func (b *Bus) writeLogLine(line string) {
@@ -157,6 +175,9 @@ func (b *Bus) PublishError(source, msg string) {
 
 // LogRing returns the retained events in chronological order.
 func (b *Bus) LogRing() []Event {
+	if b == nil {
+		return nil
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]Event, 0, len(b.ring))
@@ -171,6 +192,9 @@ func (b *Bus) LogRing() []Event {
 
 // DroppedCount returns how many events were evicted from the ring.
 func (b *Bus) DroppedCount() int64 {
+	if b == nil {
+		return 0
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if len(b.ring) < b.ringSize {
@@ -181,6 +205,9 @@ func (b *Bus) DroppedCount() int64 {
 
 // SetLogFile enables appending to a rotating log file.
 func (b *Bus) SetLogFile(path string) error {
+	if b == nil {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -206,6 +233,9 @@ func (b *Bus) SetLogFile(path string) error {
 
 // Close releases the log file.
 func (b *Bus) Close() {
+	if b == nil {
+		return
+	}
 	b.logMu.Lock()
 	if b.closeFile != nil {
 		b.closeFile()

@@ -193,3 +193,79 @@ func TestBusLogRotationInMemoryByteTracking(t *testing.T) {
 		t.Errorf("reopened logBytes = %d, want %d", seeded, infoMain.Size())
 	}
 }
+
+func TestBusZeroValueAndNilSafety(t *testing.T) {
+	// Zero-value &Bus{} lazily initializes ringSize and handles >256 publishes without panicking.
+	zb := &Bus{}
+	for i := 0; i < 310; i++ {
+		zb.Publish(Event{Source: "zero", Message: "msg", Level: "info"})
+	}
+	if got := len(zb.LogRing()); got != 256 {
+		t.Fatalf("zero-value bus LogRing len = %d, want 256", got)
+	}
+	if got := zb.DroppedCount(); got != 54 {
+		t.Fatalf("zero-value bus DroppedCount = %d, want 54", got)
+	}
+
+	// nil *Bus and SubscribeCancel(nil) are safe no-ops under -race.
+	var nb *Bus
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cancelNilBus := nb.SubscribeCancel(func(Event) {})
+			cancelNilBus()
+			nb.Subscribe(nil)
+			nb.PublishInfo("nil", "msg")
+			nb.PublishError("nil", "err")
+			_ = nb.LogRing()
+			_ = nb.DroppedCount()
+			_ = nb.SetLogFile(filepath.Join(t.TempDir(), "unused.log"))
+			nb.Close()
+
+			cancelNilHandler := zb.SubscribeCancel(nil)
+			cancelNilHandler()
+			zb.PublishInfo("zero", "concurrent")
+		}()
+	}
+	wg.Wait()
+}
+
+func TestBusMultilineLogSanitizationPreservesInMemoryEvent(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "events.log")
+	b := NewBus()
+	if err := b.SetLogFile(logPath); err != nil {
+		t.Fatalf("SetLogFile: %v", err)
+	}
+	defer b.Close()
+
+	origMsg := "line one\nline two\r\nline three"
+	var received string
+	b.Subscribe(func(e Event) {
+		received = e.Message
+	})
+
+	b.Publish(Event{Source: "agent", Level: "warn", Message: origMsg})
+
+	if received != origMsg {
+		t.Fatalf("subscriber received %q, want %q", received, origMsg)
+	}
+	ring := b.LogRing()
+	if len(ring) != 1 || ring[0].Message != origMsg {
+		t.Fatalf("LogRing event message = %q, want %q", ring[0].Message, origMsg)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	content := string(raw)
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 single log line, got %d:\n%s", len(lines), content)
+	}
+	if !strings.Contains(lines[0], `line one\nline two\r\nline three`) {
+		t.Fatalf("expected escaped CRLF/LF in log line, got %q", lines[0])
+	}
+}
