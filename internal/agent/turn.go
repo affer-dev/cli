@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
@@ -533,6 +534,9 @@ func GenerateTitle(ctx context.Context, factory func(modelRef string) (ai.Provid
 	if factory == nil || model == "" || strings.TrimSpace(firstPrompt) == "" {
 		return ""
 	}
+	if ctx.Err() != nil {
+		return ""
+	}
 	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	provider, _, err := factory(model)
@@ -558,16 +562,31 @@ func GenerateTitle(ctx context.Context, factory func(modelRef string) (ai.Provid
 		return ""
 	}
 	var b strings.Builder
-	for ae := range stream {
-		if ae.Type == "text_delta" {
-			b.WriteString(ae.Text)
+	for {
+		select {
+		case <-tctx.Done():
+			goto done
+		case ae, ok := <-stream:
+			if !ok {
+				goto done
+			}
+			if ae.Type == "text_delta" {
+				b.WriteString(ae.Text)
+			}
 		}
 	}
-	title := strings.TrimSpace(b.String())
-	title = strings.Trim(title, "\"'` \t\n.")
+done:
+	title := strings.ReplaceAll(b.String(), "\r\n", " ")
+	title = strings.ReplaceAll(title, "\r", " ")
 	title = strings.ReplaceAll(title, "\n", " ")
+	title = strings.TrimSpace(title)
+	title = strings.Trim(title, "\"'` \t\r\n.")
 	if len(title) > 80 {
-		title = title[:80]
+		end := 80
+		for end > 0 && !utf8.RuneStart(title[end]) {
+			end--
+		}
+		title = strings.TrimSpace(title[:end])
 	}
 	return title
 }
