@@ -103,21 +103,39 @@ func (s *Store) recordMessageToTurnAndRollout(msg *schema.Message) {
 }
 
 func (s *Store) upsertSessionItemDirect(sessionID string, p rollout.ResponseItemPayload, createdAt int64) {
-	_, _ = s.db.Exec(`UPDATE sessions SET time_updated = MAX(time_updated, ?), recency_at = MAX(recency_at, ?) WHERE id = ?`, createdAt, createdAt, sessionID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE sessions SET time_updated = MAX(time_updated, ?), recency_at = MAX(recency_at, ?) WHERE id = ?`, createdAt, createdAt, sessionID); err != nil {
+		return
+	}
 	var maxOrd int64
-	_ = s.db.QueryRow(`SELECT COALESCE(MAX(ordinal), 0) FROM session_items WHERE session_id = ? AND turn_id = ?`, sessionID, p.TurnID).Scan(&maxOrd)
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(ordinal), 0) FROM session_items WHERE session_id = ? AND turn_id = ?`, sessionID, p.TurnID).Scan(&maxOrd); err != nil {
+		return
+	}
 	isErr := 0
 	if p.IsError {
 		isErr = 1
 	}
-	_, _ = s.db.Exec(
-		`INSERT OR REPLACE INTO session_items (
+	if _, err := tx.Exec(
+		`INSERT INTO session_items (
 			session_id, turn_id, message_id, item_id, ordinal, rollout_ordinal,
 			role, item_type, call_id, name, content, input, output, is_error, duration_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id, item_id) DO UPDATE SET
+			turn_id = CASE WHEN excluded.turn_id != '' THEN excluded.turn_id ELSE session_items.turn_id END,
+			content = CASE WHEN excluded.content != '' THEN excluded.content ELSE session_items.content END,
+			output = CASE WHEN excluded.output != '' THEN excluded.output ELSE session_items.output END,
+			is_error = excluded.is_error`,
 		sessionID, p.TurnID, p.MessageID, p.ItemID, maxOrd+1,
 		p.Role, p.ItemType, p.CallID, p.Name, p.Content, p.Input, p.Output, isErr, p.DurationMs, createdAt,
-	)
+	); err != nil {
+		return
+	}
+	_ = tx.Commit()
 }
 
 // ListItems returns a paginated page of projected items for sessionID (optionally filtered to turnID).
