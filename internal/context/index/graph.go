@@ -122,7 +122,7 @@ func readGitChurn(ctx context.Context, root string) map[string]int {
 	churn := map[string]int{}
 	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(gctx, "git", "log", "--numstat", "--pretty=format:", "-n", "60", "--", ".")
+	cmd := exec.CommandContext(gctx, "git", "-c", "core.quotepath=false", "log", "--numstat", "--pretty=format:", "-n", "60", "--", ".")
 	cmd.Dir = root
 	out, err := cmd.Output()
 	if err != nil {
@@ -177,9 +177,18 @@ func readGoModulePath(root string) string {
 		return ""
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "module ") {
-			return strings.TrimSpace(strings.TrimPrefix(trim, "module "))
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			mod := fields[1]
+			if strings.HasPrefix(mod, `"`) || strings.HasPrefix(mod, "`") {
+				if unquoted, err := strconv.Unquote(mod); err == nil {
+					return unquoted
+				}
+			}
+			return mod
 		}
 	}
 	return ""
@@ -234,12 +243,7 @@ func rankFiles(root string, entries []FileEntry, churn map[string]int, opts Opti
 			case "ts", "js":
 				if strings.HasPrefix(imp, ".") {
 					base := path.Clean(path.Join(path.Dir(e.Path), imp))
-					for _, cand := range []string{
-						base,
-						base + ".ts", base + ".tsx", base + ".js", base + ".jsx", base + ".mjs",
-						path.Join(base, "index.ts"), path.Join(base, "index.tsx"),
-						path.Join(base, "index.js"), path.Join(base, "index.jsx"),
-					} {
+					for _, cand := range tsImportCandidates(base) {
 						if t, ok := pathToIdx[cand]; ok {
 							addEdge(i, t, 2.0)
 							break
@@ -534,4 +538,28 @@ var commonGenericSyms = map[string]bool{
 	"New": true, "Run": true, "Get": true, "Set": true, "Add": true,
 	"Close": true, "Open": true, "Init": true, "Name": true, "Error": true,
 	"String": true, "Reset": true, "Clear": true, "main": true, "init": true,
+}
+
+func tsImportCandidates(base string) []string {
+	cands := []string{base}
+	switch path.Ext(base) {
+	case ".js":
+		stem := strings.TrimSuffix(base, ".js")
+		cands = append(cands, stem+".ts", stem+".tsx")
+	case ".jsx":
+		stem := strings.TrimSuffix(base, ".jsx")
+		cands = append(cands, stem+".tsx", stem+".ts")
+	case ".mjs":
+		stem := strings.TrimSuffix(base, ".mjs")
+		cands = append(cands, stem+".mts")
+	case ".cjs":
+		stem := strings.TrimSuffix(base, ".cjs")
+		cands = append(cands, stem+".cts")
+	}
+	cands = append(cands,
+		base+".ts", base+".tsx", base+".js", base+".jsx", base+".mjs", base+".mts", base+".cjs", base+".cts",
+		path.Join(base, "index.ts"), path.Join(base, "index.tsx"),
+		path.Join(base, "index.js"), path.Join(base, "index.jsx"),
+	)
+	return cands
 }

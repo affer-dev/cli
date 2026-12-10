@@ -2,6 +2,8 @@ package index
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -105,6 +107,52 @@ func BenchmarkRankFilesWithQuery(b *testing.B) {
 		ranked := rankFiles(root, entries, nil, opts)
 		if len(ranked) != numFiles {
 			b.Fatalf("ranked len = %d", len(ranked))
+		}
+	}
+}
+
+func TestReadGoModulePathCommentsTabsAndQuotes(t *testing.T) {
+	cases := []struct {
+		name  string
+		goMod string
+		want  string
+	}{
+		{"inline_comment", "module github.com/acme/app // main\n\ngo 1.24\n", "github.com/acme/app"},
+		{"tab_separated", "module\tgithub.com/acme/app\n\ngo 1.24\n", "github.com/acme/app"},
+		{"quoted_path", "module \"github.com/acme/app\" // quoted\n\ngo 1.24\n", "github.com/acme/app"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(tc.goMod), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := readGoModulePath(dir); got != tc.want {
+				t.Fatalf("readGoModulePath = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTSESMRelativeImportEdgesBoostRank(t *testing.T) {
+	entries := []FileEntry{
+		{Path: "src/a.ts", Language: "ts", Imports: []string{"./helper.js", "./widget.jsx", "./util.mjs"}},
+		{Path: "src/b.ts", Language: "ts", Imports: []string{"./helper.js", "./widget.jsx", "./util.mjs"}},
+		{Path: "src/helper.ts", Language: "ts"},
+		{Path: "src/widget.tsx", Language: "ts"},
+		{Path: "src/util.mts", Language: "ts"},
+		{Path: "src/unused.ts", Language: "ts"},
+	}
+
+	ranked := rankFiles(t.TempDir(), entries, nil, Options{})
+	scoreByPath := map[string]float64{}
+	for _, rf := range ranked {
+		scoreByPath[rf.Entry.Path] = rf.Score
+	}
+	for _, target := range []string{"src/helper.ts", "src/widget.tsx", "src/util.mts"} {
+		if scoreByPath[target] <= scoreByPath["src/unused.ts"] {
+			t.Fatalf("expected %s to outrank unused.ts: target=%f unused=%f",
+				target, scoreByPath[target], scoreByPath["src/unused.ts"])
 		}
 	}
 }
