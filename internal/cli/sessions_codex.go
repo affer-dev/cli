@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/store"
@@ -31,6 +30,9 @@ func (c *CLI) cmdResume(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--offline] [--no-telemetry] [--json]")
+			return ExitOK
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
 		case a == "--offline":
@@ -136,7 +138,7 @@ func (c *CLI) cmdResume(args []string) int {
 				return ExitError
 			}
 			if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir}); err != nil {
-				fmt.Fprintf(os.Stderr, "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "affer: %v\n", err)
 				return ExitError
 			}
 			return ExitOK
@@ -153,6 +155,7 @@ func (c *CLI) cmdResume(args []string) int {
 			Prompt:       prompt,
 			Resume:       sessID,
 			Model:        model,
+			Offline:      c.Offline,
 			OutputFormat: "text",
 		}
 		if asJSON {
@@ -172,7 +175,7 @@ func (c *CLI) cmdResume(args []string) int {
 		SessionID:     sessID,
 		ModelOverride: model,
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
 	return ExitOK
@@ -198,6 +201,9 @@ func (c *CLI) cmdFork(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]")
+			return ExitOK
 		case a == "--last":
 			last = true
 		case a == "--open":
@@ -289,7 +295,7 @@ func (c *CLI) cmdFork(args []string) int {
 			return ExitError
 		}
 		if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir, SessionID: forked.ID}); err != nil {
-			fmt.Fprintf(os.Stderr, "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}
 		return ExitOK
@@ -323,6 +329,9 @@ func (c *CLI) cmdArchiveToggle(args []string, archive bool) int {
 	asJSON := false
 	for _, a := range args {
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintf(c.out(), "usage: affer %s <id|name> [--json]\n", verb)
+			return ExitOK
 		case a == "--json":
 			asJSON = true
 		case strings.HasPrefix(a, "-") && len(a) > 1:
@@ -380,6 +389,9 @@ func (c *CLI) cmdDeleteSession(args []string) int {
 	asJSON := false
 	for _, a := range args {
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer delete <id|name> --force [--json]")
+			return ExitOK
 		case a == "--force":
 			force = true
 		case a == "--json":
@@ -449,6 +461,9 @@ func (c *CLI) cmdQueue(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]")
+			return ExitOK
 		case a == "--resume":
 			resumeAfter = true
 		case a == "--list":
@@ -595,6 +610,10 @@ func (c *CLI) cmdQueue(args []string) int {
 		return ExitError
 	}
 	if asJSON {
+		if items == nil {
+			_ = json.NewEncoder(c.out()).Encode([]struct{}{})
+			return ExitOK
+		}
 		_ = json.NewEncoder(c.out()).Encode(items)
 		return ExitOK
 	}
@@ -625,6 +644,9 @@ func (c *CLI) cmdMigrateRollouts(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer migrate-rollouts [--apply] [--thread <id>] [--json]")
+			return ExitOK
 		case a == "--apply":
 			apply = true
 		case a == "--json":

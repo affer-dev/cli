@@ -247,3 +247,50 @@ func TestSessionsErgonomicsAndConsistency(t *testing.T) {
 		t.Fatalf("expected session %q to be deleted", sid)
 	}
 }
+
+func TestSessionCommandsHelpFlags(t *testing.T) {
+	dataDir := t.TempDir()
+	cmds := []string{"resume", "fork", "archive", "unarchive", "delete", "queue", "migrate-rollouts"}
+	for _, cmd := range cmds {
+		for _, flag := range []string{"-h", "--help"} {
+			code, out, errOut := runCLIForTest(t, dataDir, cmd, flag)
+			if code != ExitOK {
+				t.Fatalf("%s %s: code=%d want ExitOK (out=%q err=%q)", cmd, flag, code, out, errOut)
+			}
+			if !strings.Contains(out, "usage: affer "+cmd) {
+				t.Fatalf("%s %s: stdout=%q, want usage text for %s", cmd, flag, out, cmd)
+			}
+		}
+	}
+}
+
+func TestQueueListEmptyJSONOutputsArray(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	t.Chdir(proj)
+
+	db := filepath.Join(dataDir, "state.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "empty-queue-sess"
+	if _, err := st.CreateSession(&schema.Session{
+		ID:         sid,
+		SessionID:  sid,
+		Title:      "empty queue",
+		ProjectDir: proj,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	code, out, errOut := runCLIForTest(t, dataDir, "queue", "--thread", sid, "--list", "--json")
+	if code != ExitOK {
+		t.Fatalf("queue --list --json: code=%d err=%q", code, errOut)
+	}
+	if strings.TrimSpace(out) != "[]" {
+		t.Fatalf("queue --list --json stdout = %q, want []", out)
+	}
+}
