@@ -12,8 +12,9 @@ import (
 
 var (
 	reTSImportFrom = regexp.MustCompile(`(?:import|export)\s+(?:type\s+)?(?:[^{};\n]*\{[^;{}]*\}|[^;\n]*?)\s+from\s+['"]([^'"]+)['"]`)
+	reTSBareImport = regexp.MustCompile(`(?m)(?:^|;)\s*import\s+['"]([^'"]+)['"]`)
 	reTSRequire    = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
-	reTSDecl       = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type|enum|async\s+function\*?|function\*?|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	reTSDecl       = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type|const\s+enum|enum|async\s+function\*?|function\*?|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
 
 	rePyImport     = regexp.MustCompile(`^\s*import\s+(.+)`)
 	rePyModIdent   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
@@ -22,7 +23,7 @@ var (
 	rePyConst      = regexp.MustCompile(`^([A-Z][A-Z0-9_]{2,})\s*=`)
 
 	reRustUse     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;{]+)(?:;|::\{)`)
-	reRustMod     = regexp.MustCompile(`^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;`)
+	reRustMod     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;`)
 	reRustDecl    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(?:extern\s+(?:"[^"]*"\s+)?)?(fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	reRustMacro   = regexp.MustCompile(`^macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	reIdentTokens = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]{2,}\b`)
@@ -36,6 +37,9 @@ func extractTSJS(relPath, lang string, src []byte) FileEntry {
 
 	impSet := map[string]bool{}
 	for _, m := range reTSImportFrom.FindAllStringSubmatch(noComments, -1) {
+		impSet[m[1]] = true
+	}
+	for _, m := range reTSBareImport.FindAllStringSubmatch(noComments, -1) {
 		impSet[m[1]] = true
 	}
 	for _, m := range reTSRequire.FindAllStringSubmatch(noComments, -1) {
@@ -165,7 +169,7 @@ func mapTSKind(raw string) string {
 		return "interface"
 	case raw == "type":
 		return "type"
-	case raw == "enum":
+	case raw == "enum" || strings.HasSuffix(raw, "enum"):
 		return "enum"
 	default:
 		return "const"
@@ -468,7 +472,7 @@ func stripCCommentsOnly(s string) string {
 				b.WriteByte(s[i])
 				continue
 			}
-			if c == quote {
+			if c == quote || (c == '\n' && quote != '`') {
 				quote = 0
 			}
 			continue
@@ -529,6 +533,9 @@ func stripCCommentsAndStrings(s string) string {
 				quote = 0
 			} else if c == '\n' {
 				b.WriteByte('\n')
+				if quote != '`' {
+					quote = 0
+				}
 			}
 			continue
 		}
