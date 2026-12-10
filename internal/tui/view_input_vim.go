@@ -38,7 +38,8 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			req.req.reply <- uiReply{answer: ans}
 		case "backspace":
 			if r := []rune(m.askBuf); len(r) > 0 {
-				m.askBuf = string(r[:len(r)-1])
+				prev := stepInputCursor(m.askBuf, len(r), -1)
+				m.askBuf = string(r[:prev])
 			}
 			return m, nil
 		default:
@@ -58,10 +59,12 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	runes := []rune(m.app.Input)
+	m.cursor = min(max(0, m.cursor), len(runes))
 	switch key {
 	case "ctrl+c", "ctrl+d", "ctrl+p", "ctrl+k", "f2", "alt+m", "ctrl+t", "shift+tab", "ctrl+o", "pgup", "pgdown", "enter":
 		// Delegate global shortcuts and enter submission to standard handler.
 		m.vimPending = ""
+		m.verticalInput = false
 		m.vimNormal = false
 		next, cmd := m.handleKey(msg)
 		if key == "enter" && m.app.IsRunning() && ParseInput(m.app.Input).Kind != InputSlash {
@@ -77,6 +80,7 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	case "esc":
 		m.vimPending = ""
+		m.verticalInput = false
 		if m.app.IsRunning() {
 			m.app.Interrupt()
 			return m, nil
@@ -86,46 +90,55 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.vimNormal = false
 		m.vimPending = ""
+		m.verticalInput = false
 		return m, nil
 	case "I":
 		m.cursor = 0
 		m.vimNormal = false
 		m.vimPending = ""
+		m.verticalInput = false
 		return m, nil
 	case "a":
 		if m.cursor < len(runes) {
-			m.cursor++
+			m.cursor = stepInputCursor(m.app.Input, m.cursor, 1)
 		}
 		m.vimNormal = false
 		m.vimPending = ""
+		m.verticalInput = false
 		return m, nil
 	case "A":
 		m.cursor = len(runes)
 		m.vimNormal = false
 		m.vimPending = ""
+		m.verticalInput = false
 		return m, nil
 	case "h", "left":
 		m.vimPending = ""
+		m.verticalInput = false
 		if m.cursor > 0 {
-			m.cursor--
+			m.cursor = stepInputCursor(m.app.Input, m.cursor, -1)
 		}
 		return m, nil
 	case "l", "right":
 		m.vimPending = ""
+		m.verticalInput = false
 		if m.cursor < len(runes) {
-			m.cursor++
+			m.cursor = stepInputCursor(m.app.Input, m.cursor, 1)
 		}
 		return m, nil
 	case "0", "^":
 		m.vimPending = ""
+		m.verticalInput = false
 		m.cursor = 0
 		return m, nil
 	case "$":
 		m.vimPending = ""
+		m.verticalInput = false
 		m.cursor = len(runes)
 		return m, nil
 	case "w":
 		m.vimPending = ""
+		m.verticalInput = false
 		i := m.cursor
 		for i < len(runes) && !unicode.IsSpace(runes[i]) {
 			i++
@@ -137,6 +150,7 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "b":
 		m.vimPending = ""
+		m.verticalInput = false
 		i := m.cursor
 		if i > 0 {
 			i--
@@ -151,12 +165,15 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "x":
 		m.vimPending = ""
+		m.verticalInput = false
 		if m.cursor < len(runes) {
-			updated := string(runes[:m.cursor]) + string(runes[m.cursor+1:])
+			end := stepInputCursor(m.app.Input, m.cursor, 1)
+			updated := string(runes[:m.cursor]) + string(runes[end:])
 			m.setInput(updated, m.cursor)
 		}
 		return m, nil
 	case "d":
+		m.verticalInput = false
 		if m.vimPending == "d" {
 			m.vimPending = ""
 			m.setInput("", 0)
@@ -165,6 +182,7 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.vimPending = "d"
 		return m, nil
 	case "c":
+		m.verticalInput = false
 		if m.vimPending == "c" {
 			m.vimPending = ""
 			m.setInput("", 0)
@@ -175,6 +193,10 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "k", "up":
 		m.vimPending = ""
+		if m.moveInputVertical(-1) {
+			return m, nil
+		}
+		m.verticalInput = false
 		if len(m.history) > 0 {
 			if m.histIdx < 0 {
 				m.histIdx = len(m.history) - 1
@@ -187,6 +209,10 @@ func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "j", "down":
 		m.vimPending = ""
+		if m.moveInputVertical(1) {
+			return m, nil
+		}
+		m.verticalInput = false
 		if m.histIdx >= 0 {
 			if m.histIdx < len(m.history)-1 {
 				m.histIdx++
