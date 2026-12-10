@@ -6,6 +6,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -205,5 +206,34 @@ func TestParseInputTrailingNewlineIsNotMultiline(t *testing.T) {
 	p := ParseInput("/help\n")
 	if p.Kind != InputSlash || p.Name != "help" {
 		t.Errorf("bad: %+v", p)
+	}
+}
+
+func TestParseInputMultilineSlashCommand(t *testing.T) {
+	cases := []struct {
+		in     string
+		name   string
+		args   string
+		tokens []string
+	}{
+		{
+			in:     "/review\nfocus on concurrency",
+			name:   "review",
+			args:   "focus on concurrency",
+			tokens: []string{"focus", "on", "concurrency"},
+		},
+		{
+			in:     "/diff\r\n--staged",
+			name:   "diff",
+			args:   "--staged",
+			tokens: []string{"--staged"},
+		},
+	}
+	for _, tc := range cases {
+		p := ParseInput(tc.in)
+		if p.Kind != InputSlash || p.Name != tc.name || p.Args != tc.args || !slices.Equal(p.Tokens, tc.tokens) {
+			t.Errorf("%q: got kind=%d name=%q args=%q tokens=%v; want kind=%d name=%q args=%q tokens=%v",
+				tc.in, p.Kind, p.Name, p.Args, p.Tokens, InputSlash, tc.name, tc.args, tc.tokens)
+		}
 	}
 }

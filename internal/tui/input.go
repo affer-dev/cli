@@ -44,7 +44,7 @@ func ParseInput(raw string) ParsedInput {
 	if strings.HasPrefix(trimmed, "/") {
 		rest := trimmed[1:]
 		name, args := rest, ""
-		if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		if i := strings.IndexAny(rest, " \t\n"); i >= 0 {
 			name, args = rest[:i], strings.TrimSpace(rest[i+1:])
 		}
 		name = strings.ToLower(name)
