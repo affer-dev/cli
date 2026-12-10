@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
@@ -312,5 +313,77 @@ func TestExtractWorkingStateParsesPatchTextHeadersWithoutStore(t *testing.T) {
 	want := []string{"internal/a.go", "internal/b.go", "internal/dead.go", "internal/moved.go", "internal/old.go"}
 	if strings.Join(ws.ModifiedFiles, ",") != strings.Join(want, ",") {
 		t.Fatalf("ModifiedFiles = %v, want %v", ws.ModifiedFiles, want)
+	}
+}
+
+func TestExtractWorkingStateOrphanToolResultFallback(t *testing.T) {
+	msgs := []schema.Message{
+		{
+			ID:   "m1",
+			Role: schema.RoleUser,
+			Parts: []schema.Part{
+				// Missing originating PartToolCall (and empty CallID), but Tool is populated.
+				{ID: "p1", Type: schema.PartToolResult, CallID: "", Tool: "bash", Output: "exit status 1", IsError: true},
+				{ID: "p2", Type: schema.PartToolResult, CallID: "orphan-id", Tool: "edit", Output: "permission denied", IsError: true},
+			},
+		},
+		{
+			ID:   "m2",
+			Role: schema.RoleUser,
+			Parts: []schema.Part{
+				// Subsequent successful orphan result for edit resolves its error.
+				{ID: "p3", Type: schema.PartToolResult, CallID: "orphan-id-2", Tool: "edit", Output: "ok", IsError: false},
+			},
+		},
+	}
+
+	ws := extractWorkingState(Options{}, msgs)
+	if len(ws.UnresolvedErrors) != 1 || ws.UnresolvedErrors[0] != "bash: exit status 1" {
+		t.Fatalf("UnresolvedErrors = %v, want [bash: exit status 1]", ws.UnresolvedErrors)
+	}
+}
+
+func TestFormatWorkingStateCRLFNormalization(t *testing.T) {
+	todos := parseTodosJSON(`[{"content":"line one\r\nline two\rline three","status":"in_progress"}]`)
+	if len(todos) != 1 {
+		t.Fatalf("parseTodosJSON len = %d, want 1", len(todos))
+	}
+	if strings.Contains(todos[0].Content, "\r") {
+		t.Fatalf("parsed todo still contains CR: %q", todos[0].Content)
+	}
+	ws := WorkingState{
+		Goal:  "Ship release\r\nwithout stray CR\rbytes",
+		Todos: todos,
+	}
+	out := FormatWorkingState(ws)
+	if strings.Contains(out, "\r") {
+		t.Fatalf("FormatWorkingState contains stray CR bytes: %q", out)
+	}
+	if !strings.Contains(out, "Goal: Ship release without stray CR bytes") {
+		t.Fatalf("normalized goal missing in:\n%s", out)
+	}
+	if !strings.Contains(out, "- [in_progress] line one line two line three") {
+		t.Fatalf("normalized todo missing in:\n%s", out)
+	}
+}
+
+func TestFormatWorkingStateOversizedUTF8MarkerOnOwnLine(t *testing.T) {
+	var files []string
+	for i := 0; i < 30; i++ {
+		files = append(files, fmt.Sprintf("dir_%02d/%s.go", i, strings.Repeat("日本語🚀", 25)))
+	}
+	ws := WorkingState{
+		Goal:          strings.Repeat("é日本語🚀", 60),
+		ModifiedFiles: files,
+	}
+	out := FormatWorkingState(ws)
+	if !utf8.ValidString(out) {
+		t.Fatalf("FormatWorkingState produced invalid UTF-8")
+	}
+	if len(out) > maxPreservedStateBytes {
+		t.Fatalf("len(out) = %d, want <= %d", len(out), maxPreservedStateBytes)
+	}
+	if !strings.HasSuffix(out, "\n"+PreservedStateEndMarker) {
+		t.Fatalf("FormatWorkingState does not end with newline + end marker; tail=%q", out[max(0, len(out)-60):])
 	}
 }

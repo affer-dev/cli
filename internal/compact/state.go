@@ -23,6 +23,8 @@ const (
 	maxPreservedErrorChars = 160
 )
 
+var lineBreakReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
 type todoEntry struct {
 	Content string `json:"content"`
 	Status  string `json:"status"`
@@ -136,9 +138,13 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 				}
 			case schema.PartToolResult:
 				ci := callInfo[p.CallID]
-				key := ci.tool + "|" + ci.path
+				toolName := ci.tool
+				if toolName == "" {
+					toolName = p.Tool
+				}
+				key := toolName + "|" + ci.path
 				if p.IsError {
-					summary := compactErrorLine(ci.tool, p.Output)
+					summary := compactErrorLine(toolName, p.Output)
 					if summary != "" {
 						if idx, exists := errByKey["prior|"+summary]; exists {
 							errs[idx].text = ""
@@ -147,7 +153,7 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 							errs[idx].text = summary
 						} else {
 							errByKey[key] = len(errs)
-							errs = append(errs, errEntry{key: key, tool: ci.tool, text: summary})
+							errs = append(errs, errEntry{key: key, tool: toolName, text: summary})
 						}
 					}
 				} else if key != "|" {
@@ -156,9 +162,9 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 					if idx, exists := errByKey[key]; exists {
 						errs[idx].text = ""
 					}
-					if ci.tool != "" {
+					if toolName != "" {
 						for i := range errs {
-							if errs[i].carried && strings.EqualFold(errs[i].tool, ci.tool) {
+							if errs[i].carried && strings.EqualFold(errs[i].tool, toolName) {
 								errs[i].text = ""
 							}
 						}
@@ -213,7 +219,7 @@ func parseTodosJSON(raw string) []todoEntry {
 	// Prioritize active items (in_progress, pending) before completed items.
 	var active, done []todoEntry
 	for _, item := range all {
-		content := strings.TrimSpace(strings.ReplaceAll(item.Content, "\n", " "))
+		content := strings.TrimSpace(lineBreakReplacer.Replace(item.Content))
 		if content == "" {
 			continue
 		}
@@ -281,7 +287,7 @@ func FormatWorkingState(ws WorkingState) string {
 	b.WriteByte('\n')
 
 	if ws.Goal != "" {
-		g := strings.ReplaceAll(ws.Goal, "\n", " ")
+		g := lineBreakReplacer.Replace(ws.Goal)
 		if len(g) > 240 {
 			g = utf8Prefix(g, 240) + "..."
 		}
@@ -320,6 +326,9 @@ func FormatWorkingState(ws WorkingState) string {
 		if nl := strings.LastIndexByte(body, '\n'); nl > len(PreservedStateMarker) {
 			body = body[:nl+1]
 		}
+	}
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
 	}
 	return body + footer
 }
