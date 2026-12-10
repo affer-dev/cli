@@ -106,6 +106,7 @@ func annotateComments(src string, root *schema.Node) *annotations {
 // scanCommentGroups extracts contiguous comment runs from JSONC source,
 // skipping strings.
 func scanCommentGroups(src string) []commentGroup {
+	src = strings.ReplaceAll(src, "\r\n", "\n")
 	lines := strings.Split(src, "\n")
 	var groups []commentGroup
 	inBlock := false
@@ -124,7 +125,7 @@ func scanCommentGroups(src string) []commentGroup {
 			}
 			if len(groups) > 0 {
 				g := &groups[len(groups)-1]
-				g.lines = append(g.lines, strings.TrimRight(piece, " \t"))
+				g.lines = append(g.lines, strings.TrimRight(piece, " \t\r"))
 				g.lastLine = lineNo
 			}
 			if end < 0 {
@@ -158,7 +159,7 @@ func scanCommentGroups(src string) []commentGroup {
 				if commentSB.Len() > 0 {
 					commentSB.WriteByte(' ')
 				}
-				commentSB.WriteString(strings.TrimRight(code[i:], " \t"))
+				commentSB.WriteString(strings.TrimRight(code[i:], " \t\r"))
 				hasComment = true
 				break
 			}
@@ -184,13 +185,13 @@ func scanCommentGroups(src string) []commentGroup {
 			continue
 		}
 		inline := strings.TrimSpace(codeSB.String()) != ""
-		if len(groups) == 0 || groups[len(groups)-1].lastLine < lineNo-1 ||
-			(groups[len(groups)-1].inline != inline) {
+		if len(groups) == 0 || inline || groups[len(groups)-1].lastLine < lineNo-1 ||
+			groups[len(groups)-1].inline {
 			groups = append(groups, commentGroup{firstLine: lineNo, lastLine: lineNo, inline: inline})
 		}
 		g := &groups[len(groups)-1]
 		g.inline = g.inline || inline
-		g.lines = append(g.lines, strings.TrimRight(commentSB.String(), " 	"))
+		g.lines = append(g.lines, strings.TrimRight(commentSB.String(), " \t\r"))
 		g.lastLine = lineNo
 	}
 	var out []commentGroup
