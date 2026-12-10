@@ -39,8 +39,12 @@ func (s *Store) appendRolloutAndProjectLocked(sessionID string, typ rollout.Reco
 		return err
 	}
 	if info, statErr := os.Stat(rp); statErr == nil && info.Size() > st.NextRolloutByteOffset {
-		if _, projErr := s.reconcileSessionLocked(sessionID); projErr == nil {
-			st, _ = s.getOrInitProjectionState(sessionID)
+		if _, projErr := s.reconcileSessionLocked(sessionID); projErr != nil {
+			return projErr
+		}
+		st, err = s.getOrInitProjectionState(sessionID)
+		if err != nil {
+			return err
 		}
 	}
 	rec, nextOrd, nextOff, err := rollout.AppendRecordDetail(rp, st.NextRolloutOrdinal, typ, payload)
@@ -63,8 +67,12 @@ func (s *Store) projectRecordsSlice(sessionID string, recs []rollout.Record, nex
 		}
 	}
 	var totalTurns, totalItems int64
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM session_turns WHERE session_id = ?`, sessionID).Scan(&totalTurns)
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM session_items WHERE session_id = ?`, sessionID).Scan(&totalItems)
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM session_turns WHERE session_id = ?`, sessionID).Scan(&totalTurns); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM session_items WHERE session_id = ?`, sessionID).Scan(&totalItems); err != nil {
+		return err
+	}
 	now := time.Now().UnixMilli()
 	_, err = tx.Exec(
 		`INSERT INTO session_projection_state (session_id, next_rollout_byte_offset, next_rollout_ordinal, total_turns, total_items, updated_at)
@@ -179,10 +187,12 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 			return err
 		}
 		if p.HarnessVersion != "" {
-			_, _ = tx.Exec(`UPDATE sessions SET harness_version = ? WHERE id = ?`, p.HarnessVersion, sessionID)
+			if _, err := tx.Exec(`UPDATE sessions SET harness_version = ? WHERE id = ?`, p.HarnessVersion, sessionID); err != nil {
+				return err
+			}
 		}
 		if preview := trimPreview(p.UserInput); preview != "" {
-			_, _ = tx.Exec(
+			if _, err := tx.Exec(
 				`UPDATE sessions SET
 					first_user_message = CASE WHEN first_user_message = '' THEN ? ELSE first_user_message END,
 					preview = ?,
@@ -190,7 +200,9 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 					recency_at = MAX(recency_at, ?)
 				 WHERE id = ?`,
 				preview, preview, startedAt, startedAt, sessionID,
-			)
+			); err != nil {
+				return err
+			}
 		}
 		return nil
 
@@ -227,7 +239,7 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 		}
 		if p.Role == "user" && p.ItemType == "message" && p.Content != "" {
 			if preview := trimPreview(p.Content); preview != "" {
-				_, _ = tx.Exec(
+				if _, err := tx.Exec(
 					`UPDATE sessions SET
 						first_user_message = CASE WHEN first_user_message = '' THEN ? ELSE first_user_message END,
 						preview = ?,
@@ -235,11 +247,15 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 						recency_at = MAX(recency_at, ?)
 					 WHERE id = ?`,
 					preview, preview, recMs, recMs, sessionID,
-				)
+				); err != nil {
+					return err
+				}
 			}
 		} else if p.Role == "assistant" && p.ItemType == "message" && p.Content != "" {
 			if preview := trimPreview(p.Content); preview != "" {
-				_, _ = tx.Exec(`UPDATE sessions SET preview = ?, time_updated = MAX(time_updated, ?), recency_at = MAX(recency_at, ?) WHERE id = ?`, preview, recMs, recMs, sessionID)
+				if _, err := tx.Exec(`UPDATE sessions SET preview = ?, time_updated = MAX(time_updated, ?), recency_at = MAX(recency_at, ?) WHERE id = ?`, preview, recMs, recMs, sessionID); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -307,9 +323,15 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 					return nil
 				}
 			}
-			_, _ = tx.Exec(`DELETE FROM session_items WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff)
-			_, _ = tx.Exec(`DELETE FROM parts WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff)
-			_, _ = tx.Exec(`DELETE FROM messages WHERE session_id = ? AND rowid > ?`, sessionID, cutoff)
+			if _, err := tx.Exec(`DELETE FROM session_items WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM parts WHERE session_id = ? AND message_id IN (SELECT id FROM messages WHERE session_id = ? AND rowid > ?)`, sessionID, sessionID, cutoff); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM messages WHERE session_id = ? AND rowid > ?`, sessionID, cutoff); err != nil {
+				return err
+			}
 		}
 		return nil
 
