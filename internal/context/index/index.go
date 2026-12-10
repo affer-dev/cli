@@ -155,7 +155,7 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 			if lang := languageForPath(scope); lang != "" &&
 				!strings.HasSuffix(scope, ".min.js") && !strings.HasSuffix(scope, ".d.ts") &&
 				info.Mode().IsRegular() && info.Size() <= 512*1024 &&
-				(opts.Policy == nil || opts.Policy.AllowPath(scopedAbs)) {
+				(opts.Policy == nil || (opts.Policy.AllowRoot(scopedAbs) && opts.Policy.AllowPath(scopedAbs))) {
 				sourceFiles = append(sourceFiles, diskFile{
 					rel:   scope,
 					lang:  lang,

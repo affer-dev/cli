@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/affer-dev/affer/internal/paths"
 )
 
 func writeFixtureFile(t *testing.T, path, content string) {
@@ -334,5 +336,81 @@ macro_rules! check {
 		if entry.Symbols[i] != want[i] {
 			t.Fatalf("rust symbol[%d]: got %+v, want %+v", i, entry.Symbols[i], want[i])
 		}
+	}
+}
+
+func TestBuildSingleFileScopeEnforcesWorkspaceConfinement(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "repo")
+	outside := filepath.Join(base, "outside")
+	extraDir := filepath.Join(base, "extra")
+
+	writeFixtureFile(t, filepath.Join(root, "inside.go"), "package repo\n\nfunc InsideFunc() {}\n")
+	writeFixtureFile(t, filepath.Join(root, "secret.go"), "package repo\n\nfunc SecretFunc() {}\n")
+	outsideFile := filepath.Join(outside, "leak.go")
+	writeFixtureFile(t, outsideFile, "package outside\n\nfunc LeakedFunc() {}\n")
+	extraFile := filepath.Join(extraDir, "allowed.go")
+	writeFixtureFile(t, extraFile, "package extra\n\nfunc ExtraFunc() {}\n")
+
+	// Symlink inside workspace pointing outside workspace.
+	symPath := filepath.Join(root, "escape.go")
+	if err := os.Symlink(outsideFile, symPath); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	// Symlink inside workspace pointing into AdditionalDirs.
+	extraSym := filepath.Join(root, "extra_link.go")
+	if err := os.Symlink(extraFile, extraSym); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	pol := paths.CompilePathPolicy(paths.PathPolicyConfig{
+		Root:             root,
+		AdditionalDirs:   []string{extraDir},
+		ReadDenyPatterns: []string{"secret.go"},
+	})
+
+	// 1. Single-file scope via symlink escaping workspace must be rejected.
+	rm, err := Build(context.Background(), Options{Root: root, ScopePath: "escape.go", Policy: pol})
+	if err != nil {
+		t.Fatalf("Build(escape.go): %v", err)
+	}
+	if len(rm.Files) != 0 {
+		t.Fatalf("symlink outside workspace was indexed: %+v", rm.Files)
+	}
+
+	// 2. Single-file scope via ../ traversal outside workspace must be rejected.
+	rm, err = Build(context.Background(), Options{Root: root, ScopePath: "../outside/leak.go", Policy: pol})
+	if err != nil {
+		t.Fatalf("Build(../outside/leak.go): %v", err)
+	}
+	if len(rm.Files) != 0 {
+		t.Fatalf("traversal outside workspace was indexed: %+v", rm.Files)
+	}
+
+	// 3. Valid single-file scope inside workspace is indexed normally.
+	rm, err = Build(context.Background(), Options{Root: root, ScopePath: "inside.go", Policy: pol})
+	if err != nil {
+		t.Fatalf("Build(inside.go): %v", err)
+	}
+	if len(rm.Files) != 1 || rm.Files[0].Entry.Path != "inside.go" {
+		t.Fatalf("inside.go not indexed: %+v", rm.Files)
+	}
+
+	// 4. Valid single-file scope targeting AdditionalDirs is indexed normally.
+	rm, err = Build(context.Background(), Options{Root: root, ScopePath: "extra_link.go", Policy: pol})
+	if err != nil {
+		t.Fatalf("Build(extra_link.go): %v", err)
+	}
+	if len(rm.Files) != 1 || rm.Files[0].Entry.Path != "extra_link.go" {
+		t.Fatalf("extra_link.go in AdditionalDirs not indexed: %+v", rm.Files)
+	}
+
+	// 5. ReadDenyPatterns still blocks denied files inside workspace.
+	rm, err = Build(context.Background(), Options{Root: root, ScopePath: "secret.go", Policy: pol})
+	if err != nil {
+		t.Fatalf("Build(secret.go): %v", err)
+	}
+	if len(rm.Files) != 0 {
+		t.Fatalf("ReadDenyPatterns failed to block secret.go: %+v", rm.Files)
 	}
 }

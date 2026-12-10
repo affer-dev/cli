@@ -206,9 +206,10 @@ func (p *PathPolicy) AllowFile(absFile, relSlash string, isSymlink bool) bool {
 	return true
 }
 
-// AllowPath checks an arbitrary path (resolving symlinks) against both
-// workspace confinement and read rules. Used for single-file lookups and
-// permissions.Engine.ReadPathAllowed.
+// AllowPath checks an arbitrary path (resolving symlinks) against read rules
+// (blanket deny, ReadDenyPatterns, and FallbackCheck). It does NOT enforce
+// workspace confinement; callers requiring confinement must also check
+// AllowRoot or use AllowDir/AllowFile. Used for permissions.Engine.ReadPathAllowed.
 func (p *PathPolicy) AllowPath(rawPath string) bool {
 	if p == nil {
 		return true
