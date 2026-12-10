@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +17,10 @@ import (
 )
 
 // catalogTTL is how long a saved catalog stays fresh.
-const catalogTTL = 12 * time.Hour
+const (
+	catalogTTL      = 12 * time.Hour
+	maxCatalogBytes = 16 << 20
+)
 
 type catalogFile struct {
 	Version   int                          `json:"version,omitempty"`
@@ -30,8 +34,17 @@ func LoadCatalog(dataDir string) map[string]schema.ModelPrice {
 	if dataDir == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(dataDir, "model-catalog.json"))
+	f, err := os.Open(filepath.Join(dataDir, "model-catalog.json"))
 	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCatalogBytes {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxCatalogBytes+1))
+	if err != nil || int64(len(raw)) > maxCatalogBytes {
 		return nil
 	}
 	var cf catalogFile
@@ -82,21 +95,45 @@ func SaveCatalog(dataDir string, prices map[string]schema.ModelPrice) error {
 		return err
 	}
 	name := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(name)
+		}
+	}()
 	if _, err := tmp.Write(raw); err != nil {
-		tmp.Close()
-		os.Remove(name)
+		_ = tmp.Close()
 		return err
 	}
-	_ = tmp.Sync()
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(name)
 		return err
 	}
 	if err := os.Chmod(name, 0o644); err != nil {
-		os.Remove(name)
 		return err
 	}
-	return os.Rename(name, filepath.Join(dataDir, "model-catalog.json"))
+	dst := filepath.Join(dataDir, "model-catalog.json")
+	if err := os.Rename(name, dst); err != nil {
+		if runtime.GOOS != "windows" {
+			return err
+		}
+		_ = os.Chmod(dst, 0o644)
+		backup := name + ".bak"
+		if berr := os.Rename(dst, backup); berr == nil {
+			if rerr := os.Rename(name, dst); rerr != nil {
+				_ = os.Rename(backup, dst)
+				return rerr
+			}
+			_ = os.Remove(backup)
+		} else if rerr := os.Rename(name, dst); rerr != nil {
+			return rerr
+		}
+	}
+	cleanup = false
+	return nil
 }
 
 // DefaultModelForProvider returns the recommended starter model ref for a preset provider.
@@ -304,7 +341,7 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 	if provider == "" {
 		provider = cfg.Type
 	}
-	baseURL := strings.TrimSuffix(cfg.BaseURL, "/")
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
 	if cfg.Type == "anthropic" && !strings.HasSuffix(baseURL, "/v1") {
 		baseURL += "/v1"
 	}

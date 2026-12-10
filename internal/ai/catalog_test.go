@@ -174,3 +174,105 @@ func TestFetchCatalogProviderMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveAndLoadCatalogOverwriteAndNoTempLeak(t *testing.T) {
+	dir := t.TempDir()
+	first := map[string]schema.ModelPrice{
+		"openai/gpt-test-1": {Input: 1.0, Output: 2.0, ContextWindow: 128000},
+	}
+	if err := SaveCatalog(dir, first); err != nil {
+		t.Fatalf("first SaveCatalog: %v", err)
+	}
+	second := map[string]schema.ModelPrice{
+		"openai/gpt-test-2": {Input: 3.0, Output: 6.0, ContextWindow: 256000},
+	}
+	if err := SaveCatalog(dir, second); err != nil {
+		t.Fatalf("second SaveCatalog: %v", err)
+	}
+	loaded := LoadCatalog(dir)
+	if len(loaded) != 1 || loaded["openai/gpt-test-2"].Input != 3.0 {
+		t.Fatalf("LoadCatalog after overwrite = %+v", loaded)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "model-catalog-*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("leftover temp files: %v", matches)
+	}
+}
+
+func TestLoadCatalogRejectsOversizedAndDirectory(t *testing.T) {
+	dir := t.TempDir()
+	catPath := filepath.Join(dir, "model-catalog.json")
+
+	// Directory at catalog path returns nil cleanly.
+	if err := os.Mkdir(catPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadCatalog(dir); got != nil {
+		t.Fatalf("LoadCatalog on directory = %+v, want nil", got)
+	}
+	if err := os.Remove(catPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized regular file (> maxCatalogBytes) returns nil cleanly.
+	f, err := os.Create(catPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxCatalogBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadCatalog(dir); got != nil {
+		t.Fatalf("LoadCatalog on oversized file = %+v, want nil", got)
+	}
+}
+
+func TestSaveCatalogCleansUpTempOnRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	// Make destination a directory so os.Rename fails.
+	if err := os.Mkdir(filepath.Join(dir, "model-catalog.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := SaveCatalog(dir, map[string]schema.ModelPrice{
+		"openai/gpt-test": {Input: 1.0, Output: 2.0},
+	})
+	if err == nil {
+		t.Fatal("expected SaveCatalog to fail when destination is a directory")
+	}
+	matches, globErr := filepath.Glob(filepath.Join(dir, "model-catalog-*.tmp"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("SaveCatalog leaked temp files after rename failure: %v", matches)
+	}
+}
+
+func TestFetchCatalogNormalizesMultipleTrailingSlashes(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+	}))
+	defer srv.Close()
+
+	got := FetchCatalog(context.Background(), ProviderConfig{
+		Name:    "custom",
+		Type:    "openai-compatible",
+		BaseURL: srv.URL + "///",
+	})
+	if gotPath != "/models" {
+		t.Fatalf("request path = %q, want /models", gotPath)
+	}
+	if _, ok := got["custom/demo-model"]; !ok {
+		t.Fatalf("FetchCatalog missing custom/demo-model: %+v", got)
+	}
+}
