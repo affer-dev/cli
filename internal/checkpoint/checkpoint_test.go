@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -455,5 +456,84 @@ func TestRewindRestoresFileThatGrewPastMaxSnapshotBytes(t *testing.T) {
 	}
 	if got, _ := readFile(t, f); got != "small-original" {
 		t.Fatalf("restored content = %q, want %q", got, "small-original")
+	}
+}
+
+func TestSnapshotAndReadRejectDirectory(t *testing.T) {
+	st, root := setup(t)
+	subdir := filepath.Join(root, "adir")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := readFileIfExists(subdir, MaxSnapshotBytes); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("readFileIfExists(dir) error = %v, want not a regular file", err)
+	}
+	appendMsg(t, st, "m1")
+	if _, err := SnapshotBefore(st, "s1", "m1", subdir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("SnapshotBefore(dir) error = %v, want not a regular file", err)
+	}
+}
+
+func TestRewindSymlinkDoesNotChmodTarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits and unprivileged symlinks differ on Windows")
+	}
+	st, root := setup(t)
+	// Create a read-only target inside workspace so workspace confinement passes,
+	// and verify chmodIfRegular + Rewind never mutate the symlink target's mode bits.
+	target := filepath.Join(root, "readonly_target.txt")
+	if err := os.WriteFile(target, []byte("secret-target"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+
+	f := filepath.Join(root, "work.txt")
+	if err := os.WriteFile(f, []byte("original-work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m1")
+	sn, err := SnapshotBefore(st, "s1", "m1", f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace work.txt with a symlink pointing to the 0o400 target.
+	if err := os.Remove(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, f); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	// Directly verify chmodIfRegular does not follow the symlink.
+	chmodIfRegular(f, 0o644)
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("chmodIfRegular mutated symlink target mode to %o, want 0400", info.Mode().Perm())
+	}
+
+	// Rewind replaces the symlink with the snapshotted regular file without altering target permissions.
+	if err := Rewind(st, root, RewindCode, sn.ID, "s1", ""); err != nil {
+		t.Fatalf("Rewind over symlink: %v", err)
+	}
+	linfo, err := os.Lstat(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !linfo.Mode().IsRegular() {
+		t.Fatalf("rewound path mode = %v, want regular file", linfo.Mode())
+	}
+	if got, _ := readFile(t, f); got != "original-work" {
+		t.Fatalf("rewound content = %q, want %q", got, "original-work")
+	}
+	info, err = os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o400 {
+		t.Fatalf("Rewind mutated symlink target mode to %o, want 0400", info.Mode().Perm())
 	}
 }

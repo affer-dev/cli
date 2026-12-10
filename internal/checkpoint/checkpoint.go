@@ -310,7 +310,7 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 		if !t.exists {
 			if _, err := os.Lstat(full); err == nil {
 				if err := os.Remove(full); err != nil {
-					_ = os.Chmod(full, 0o644)
+					chmodIfRegular(full, 0o644)
 					if err2 := os.Remove(full); err2 != nil {
 						return fmt.Errorf("checkpoint: delete %s: %w", full, err2)
 					}
@@ -407,7 +407,7 @@ func writeFileAtomicPreservePerm(full string, data []byte) error {
 	}
 	_ = os.Chmod(tmpPath, perm)
 	if err := os.Rename(tmpPath, full); err != nil {
-		_ = os.Chmod(full, 0o644)
+		chmodIfRegular(full, 0o644)
 		if runtime.GOOS == "windows" {
 			// Windows os.Rename cannot replace an existing destination. Move
 			// the existing file aside instead of deleting it so a failed rename
@@ -443,6 +443,12 @@ func resolvePath(root, p string) string {
 	return filepath.Join(root, p)
 }
 
+func chmodIfRegular(full string, mode os.FileMode) {
+	if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
+		_ = os.Chmod(full, mode)
+	}
+}
+
 func readFileIfExists(path string, maxBytes int64) (content string, exists bool, tooLarge bool, err error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -452,8 +458,15 @@ func readFileIfExists(path string, maxBytes int64) (content string, exists bool,
 		return "", false, false, fmt.Errorf("checkpoint: read %s: %w", path, err)
 	}
 	defer f.Close()
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return "", true, false, fmt.Errorf("checkpoint: stat %s: %w", path, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return "", true, false, fmt.Errorf("checkpoint: %s is not a regular file", path)
+	}
 	if maxBytes >= 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+		if info.Size() > maxBytes {
 			return "", true, true, nil
 		}
 		b, readErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
