@@ -179,7 +179,15 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 			if !ok {
 				return nil, bad("--permission-mode requires a value", nil)
 			}
-			f.PermMode = v
+			if strings.TrimSpace(v) == "" {
+				return nil, bad("invalid --permission-mode %q", v)
+			}
+			switch norm := permissions.NormalizeMode(permissions.Mode(v)); norm {
+			case permissions.ModeDefault, permissions.ModePlan, permissions.ModeAcceptEdits, permissions.ModeBypass:
+				f.PermMode = string(norm)
+			default:
+				return nil, bad("invalid --permission-mode %q", v)
+			}
 		case key == "--sandbox":
 			v, ok := val("--sandbox")
 			if !ok {
@@ -323,7 +331,10 @@ type RunResult struct {
 // RunOnce executes a single-turn agent run, writing output per format.
 // The returned int is the process exit code.
 func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) (RunResult, int) {
-	if flags != nil && flags.Offline {
+	if flags == nil {
+		flags = &RunFlags{OutputFormat: "text", InputFormat: "text"}
+	}
+	if flags.Offline {
 		c.Offline = true
 		cp := *cfg
 		cp.Offline = true
@@ -332,12 +343,12 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		cp.Telemetry.Endpoint = ""
 		cfg = &cp
 	}
-	if flags != nil && flags.SandboxMode != "" {
+	if flags.SandboxMode != "" {
 		cp := *cfg
 		cp.Sandbox.Mode = flags.SandboxMode
 		cfg = &cp
 	}
-	if flags != nil && flags.MapBudgetSet {
+	if flags.MapBudgetSet {
 		cp := *cfg
 		cp.MapBudget = flags.MapBudget
 		cfg = &cp
@@ -450,14 +461,13 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		}
 		sessionID = forkID
 		resuming = true
+		if flags.Ephemeral {
+			forkedID := sessionID
+			defer func() { _ = st.DeleteSession(forkedID) }()
+		}
 	}
 
-	var prevLastMsgID string
-	if resuming {
-		if hist, herr := st.History(sessionID, false); herr == nil && len(hist) > 0 {
-			prevLastMsgID = hist[len(hist)-1].ID
-		}
-	} else {
+	if !resuming {
 		now := time.Now().UnixMilli()
 		if _, err := st.CreateSession(&schema.Session{
 			ID:                  sessionID,
@@ -483,7 +493,6 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 			defer func() { _ = st.DeleteEphemeralSession(sessionID) }()
 		}
 	}
-	_ = prevLastMsgID
 
 	// Slash-command handling parity with the TUI: custom .md commands expand
 	// to their prompt; builtin interactive commands are rejected instead of
@@ -528,9 +537,6 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 
 		res := c.consumeEvents(c.out(), c.err(), evs, flags)
 		res.SessionID = sessionID
-		if flags.OutputFormat == "stream-json" && prevLastMsgID != "" && res.SessionID == "" {
-			res.SessionID = sessionID
-		}
 		if res.Reason == string(schema.CompleteAborted) || ctx.Err() != nil {
 			return res, ExitAborted
 		}

@@ -2,12 +2,19 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/store"
 )
 
 // TestConsumeEventsNDJSON verifies stream-json envelopes are one JSON
@@ -115,5 +122,117 @@ func TestExpandRunPrompt(t *testing.T) {
 	// Unknown slash input passes through unchanged (model sees literal text).
 	if p, rej, err := expandRunPrompt(root, "/notacommand hi"); err != nil || rej != "" || p != "/notacommand hi" {
 		t.Fatalf("unknown: %q %q %v", p, rej, err)
+	}
+}
+
+func TestParseRunFlagsPermissionModeValidation(t *testing.T) {
+	var out, errOut bytes.Buffer
+	valid := map[string]string{
+		"default":            "default",
+		"plan":               "plan",
+		"acceptEdits":        "acceptEdits",
+		"accept-edits":       "acceptEdits",
+		"bypassPermissions":  "bypassPermissions",
+		"bypass-permissions": "bypassPermissions",
+	}
+	for raw, want := range valid {
+		out.Reset()
+		errOut.Reset()
+		flags, code := parseRunFlags([]string{"--permission-mode", raw, "hello"}, &out, &errOut)
+		if code != -1 || flags == nil {
+			t.Fatalf("parseRunFlags(--permission-mode %q) failed: code=%d err=%s", raw, code, errOut.String())
+		}
+		if flags.PermMode != want {
+			t.Fatalf("PermMode(%q) = %q, want %q", raw, flags.PermMode, want)
+		}
+	}
+
+	for _, invalid := range []string{"bogus", "", "   "} {
+		out.Reset()
+		errOut.Reset()
+		if _, code := parseRunFlags([]string{"--permission-mode", invalid, "hello"}, &out, &errOut); code != ExitUsage {
+			t.Fatalf("parseRunFlags(--permission-mode %q) code = %d, want ExitUsage (%d)", invalid, code, ExitUsage)
+		}
+	}
+}
+
+func TestRunOnceNilFlagsNoPanic(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	t.Chdir(tmp)
+
+	var out, errOut bytes.Buffer
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, nil)
+	_, code := c.RunOnce(context.Background(), &config.Config{}, nil)
+	if code == ExitOK {
+		t.Fatalf("RunOnce(nil flags, no model) unexpectedly returned ExitOK")
+	}
+}
+
+func TestRunOnceEphemeralForkDeletesForkedSessionKeepsSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"forked ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "extra-config.json")
+	cfgJSON := `{"model":"mock/m1","providers":{"mock":{"type":"openai-compatible","baseURL":"` + srv.URL + `","apiKey":"k","models":["m1"]}}}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(tmp)
+
+	// Seed a source session in the dataDir SQLite store.
+	st, err := store.Open(filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const srcID = "src-session-1"
+	const forkID = "ephemeral-fork-1"
+	if _, err := st.CreateSession(&schema.Session{
+		ID:         srcID,
+		SessionID:  srcID,
+		Title:      "source",
+		ProjectDir: tmp,
+		Model:      "mock/m1",
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--data-dir", dataDir,
+		"--config", cfgPath,
+		"run",
+		"--model", "mock/m1",
+		"--fork", srcID,
+		"--session-id", forkID,
+		"--ephemeral",
+		"hello fork",
+	})
+	if code := c.Run(); code != ExitOK {
+		t.Fatalf("ephemeral fork run failed: code=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+
+	// Verify forked session was deleted while source session remains intact.
+	st2, err := store.Open(filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if _, err := st2.GetSession(srcID); err != nil {
+		t.Fatalf("source session %q should remain intact, got err: %v", srcID, err)
+	}
+	if _, err := st2.GetSession(forkID); err == nil {
+		t.Fatalf("ephemeral forked session %q was leaked in SQLite", forkID)
 	}
 }
