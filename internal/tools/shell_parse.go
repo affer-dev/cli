@@ -63,6 +63,10 @@ func shellInvocations(script string, depth int) [][]string {
 				i++ // shell line continuation removes both bytes
 				continue
 			}
+			if n == '\r' && i+2 < len(script) && script[i+2] == '\n' {
+				i += 2 // CRLF line continuation removes backslash + CRLF
+				continue
+			}
 			windowsPath := len(word.String()) >= 2 && word.String()[1] == ':'
 			if quote == 0 && !windowsPath || strings.ContainsRune("\"\\$`", rune(n)) {
 				word.WriteByte(n)
@@ -303,28 +307,64 @@ func unwrapInvocation(argv []string, depth int) [][]string {
 		if argIdx < len(argv) {
 			out = append(out, shellInvocations(strings.Join(argv[argIdx:], " "), depth+1)...)
 		}
-	case "bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd":
+	case "bash", "sh", "zsh", "dash", "ksh", "fish":
 		for i := 1; i < len(argv); i++ {
 			flag := strings.ToLower(argv[i])
 			if flag == "--" {
 				break
 			}
-			if flag == "--rcfile" || flag == "--init-file" || flag == "-executionpolicy" {
+			if flag == "--rcfile" || flag == "--init-file" {
 				i++
 				continue
 			}
-			if flag == "/c" || flag == "-command" || flag == "--command" ||
-				strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.Contains(strings.TrimPrefix(flag, "-"), "c") {
+			if flag == "-command" || flag == "--command" ||
+				(strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.Contains(strings.TrimPrefix(flag, "-"), "c")) {
 				argIdx := i + 1
 				if argIdx < len(argv) && argv[argIdx] == "--" {
 					argIdx++
 				}
 				if argIdx < len(argv) {
-					script := argv[argIdx]
-					if name == "cmd" || name == "pwsh" || name == "powershell" {
-						script = strings.Join(argv[argIdx:], " ")
-					}
-					out = append(out, shellInvocations(script, depth+1)...)
+					out = append(out, shellInvocations(argv[argIdx], depth+1)...)
+				}
+				break
+			}
+		}
+	case "pwsh", "powershell":
+		for i := 1; i < len(argv); i++ {
+			flag := strings.ToLower(argv[i])
+			if flag == "--" {
+				break
+			}
+			switch flag {
+			case "-executionpolicy", "-ep", "-workingdirectory", "-configurationname",
+				"-custompipename", "-inputformat", "-outputformat", "-windowstyle":
+				i++
+				continue
+			}
+			if flag == "-c" || flag == "-command" || flag == "--command" {
+				argIdx := i + 1
+				if argIdx < len(argv) && argv[argIdx] == "--" {
+					argIdx++
+				}
+				if argIdx < len(argv) {
+					out = append(out, shellInvocations(strings.Join(argv[argIdx:], " "), depth+1)...)
+				}
+				break
+			}
+		}
+	case "cmd":
+		for i := 1; i < len(argv); i++ {
+			flag := strings.ToLower(argv[i])
+			if flag == "--" {
+				break
+			}
+			if flag == "/c" || flag == "/k" {
+				argIdx := i + 1
+				if argIdx < len(argv) && argv[argIdx] == "--" {
+					argIdx++
+				}
+				if argIdx < len(argv) {
+					out = append(out, shellInvocations(strings.Join(argv[argIdx:], " "), depth+1)...)
 				}
 				break
 			}

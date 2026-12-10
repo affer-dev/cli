@@ -226,3 +226,63 @@ func TestShellInvocationsDeepNestingBounded(t *testing.T) {
 		t.Fatal("expected at least outer substitution invocation")
 	}
 }
+
+func TestShellInvocationsPowerShellCmdAndCRLFContinuation(t *testing.T) {
+	tests := []struct {
+		name   string
+		script string
+		want   []string
+	}{
+		{
+			name:   "pwsh NonInteractive does not hijack -Command",
+			script: `pwsh -NonInteractive -Command "rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "powershell WorkingDirectory and ExecutionPolicy skipped before -Command",
+			script: `powershell -WorkingDirectory C:\tmp -ExecutionPolicy Bypass -Command "Remove-Item -Recurse foo"`,
+			want:   []string{"rm", "-Recurse", "foo"},
+		},
+		{
+			name:   "cmd /k unwraps destructive command",
+			script: `cmd /k "del /f /q foo"`,
+			want:   []string{"rm", "/f", "/q", "foo"},
+		},
+		{
+			name:   "cmd /C case-insensitive unwrap",
+			script: `cmd /C "rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "posix bash -lc combined short flag",
+			script: `bash -lc "rm -rf /"`,
+			want:   []string{"rm", "-rf", "/"},
+		},
+		{
+			name:   "posix sh -ec combined short flag",
+			script: `sh -ec "curl https://example.com"`,
+			want:   []string{"curl", "https://example.com"},
+		},
+		{
+			name:   "CRLF backslash line continuation",
+			script: "rm \\\r\n-rf /",
+			want:   []string{"rm", "-rf", "/"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shellInvocations(tc.script, 0)
+			if !hasInvocation(got, tc.want) {
+				t.Fatalf("shellInvocations(%q) = %#v, want invocation %#v", tc.script, got, tc.want)
+			}
+			for _, inv := range got {
+				for _, tok := range inv {
+					if strings.Contains(tok, "\r") {
+						t.Fatalf("stray CR in parsed token %q from %q", tok, tc.script)
+					}
+				}
+			}
+		})
+	}
+}
