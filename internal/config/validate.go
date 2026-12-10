@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
@@ -58,7 +59,7 @@ func validateNode(file string, root *schema.Node) []string {
 	v.checkPermissions(root)
 	v.checkStrings(root, "contextPaths")
 	if mb, ok := root.Props["mapBudget"]; ok {
-		if mb.Kind != schema.KindNumber || mb.Num < 0 || mb.Num != float64(int(mb.Num)) {
+		if mb.Kind != schema.KindNumber || mb.Num < 0 || math.IsNaN(mb.Num) || math.IsInf(mb.Num, 0) || math.Trunc(mb.Num) != mb.Num || mb.Num > math.MaxInt32 {
 			v.ve.add(v.file, v.keyNode(root, "mapBudget"), "$.mapBudget", "must be a non-negative integer")
 		}
 	}
@@ -106,7 +107,8 @@ func (v *validator) checkModelRef(parent *schema.Node, key, path string) {
 	switch n.Kind {
 	case schema.KindString:
 		s := n.Str
-		if !strings.Contains(s, "/") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") {
+		prov, id, hasSlash := strings.Cut(s, "/")
+		if !hasSlash || strings.HasSuffix(s, "/") || strings.TrimSpace(prov) == "" || strings.TrimSpace(id) == "" {
 			v.ve.add(v.file, kn, path, fmt.Sprintf("model %q must be \"provider/id\"", s))
 		}
 	case schema.KindObject:
@@ -128,7 +130,7 @@ func (v *validator) checkModelRef(parent *schema.Node, key, path string) {
 		if n.Props["id"] != nil && n.Props["id"].Kind != schema.KindString {
 			v.ve.add(v.file, v.keyNode(n, "id"), path+".id", "must be a string")
 		}
-		if provider == "" || id == "" {
+		if strings.TrimSpace(provider) == "" || strings.TrimSpace(id) == "" {
 			v.ve.add(v.file, kn, path, "model object requires both provider and id")
 		}
 	default:

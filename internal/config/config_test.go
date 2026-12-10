@@ -800,3 +800,38 @@ func TestTUIAnimationsConfigKey(t *testing.T) {
 		t.Fatal("non-boolean tui.animations must be rejected")
 	}
 }
+
+func TestValidateMapBudgetOverflowAndWhitespaceModelRef(t *testing.T) {
+	_, dir := isolate(t)
+
+	invalidCases := []struct {
+		name string
+		body string
+	}{
+		{"mapBudget_overflow", `{"mapBudget": 1e20}`},
+		{"mapBudget_fractional", `{"mapBudget": 12.5}`},
+		{"model_whitespace_provider", `{"model": " /gpt-5"}`},
+		{"model_whitespace_id", `{"model": "openai/ "}`},
+		{"model_obj_whitespace_provider", `{"model": {"provider": " ", "id": "gpt-5"}}`},
+		{"model_obj_whitespace_id", `{"model": {"provider": "openai", "id": "  "}}`},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(Options{Dir: dir, ExtraPath: path}); err == nil {
+				t.Fatalf("%s (%s) should fail validation", tc.name, tc.body)
+			}
+		})
+	}
+
+	validPath := filepath.Join(dir, "valid_refs.json")
+	if err := os.WriteFile(validPath, []byte(`{"mapBudget": 4096, "model": "openai/gpt-5", "smallModel": {"provider": "openai", "id": "gpt-5-mini"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(Options{Dir: dir, ExtraPath: validPath}); err != nil {
+		t.Fatalf("valid config unexpectedly rejected: %v", err)
+	}
+}

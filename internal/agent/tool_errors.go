@@ -44,6 +44,12 @@ func classifyToolError(tool, output string, denied, invalidArgs bool) (toolError
 		strings.Contains(low, "deadline exceeded") {
 		return errKindTimeout, "Narrow the scope, run in background, or increase timeout instead of repeating the same command."
 	}
+	if strings.Contains(low, "no such file or directory") ||
+		strings.Contains(low, "cannot find the file") ||
+		strings.Contains(low, "does not exist") ||
+		strings.Contains(low, "file not found") {
+		return errKindNotFound, "Verify the path with ls or glob before retrying."
+	}
 	toolLow := strings.ToLower(strings.TrimSpace(tool))
 	if (toolLow == "edit" || toolLow == "patch") &&
 		(strings.Contains(low, "not found") ||
@@ -53,12 +59,6 @@ func classifyToolError(tool, output string, denied, invalidArgs bool) (toolError
 			strings.Contains(low, "multiple occurrences") ||
 			strings.Contains(low, "old_string")) {
 		return errKindEditMismatch, "Re-read the target file to inspect its current exact lines before retrying edit or patch."
-	}
-	if strings.Contains(low, "no such file or directory") ||
-		strings.Contains(low, "cannot find the file") ||
-		strings.Contains(low, "does not exist") ||
-		strings.Contains(low, "file not found") {
-		return errKindNotFound, "Verify the path with ls or glob before retrying."
 	}
 	return errKindOther, ""
 }
