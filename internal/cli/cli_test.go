@@ -1045,3 +1045,65 @@ func TestConfigLeadingGlobalFlagDispatchesSubcommand(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthHelpAndFlagValidation(t *testing.T) {
+	runHelpCases := [][]string{
+		{"auth", "-h"},
+		{"auth", "--help"},
+		{"auth", "login", "-h"},
+		{"auth", "login", "--help"},
+		{"auth", "logout", "-h"},
+		{"auth", "logout", "--help"},
+		{"auth", "status", "-h"},
+		{"auth", "status", "--help"},
+	}
+	for _, args := range runHelpCases {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, args)
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("Run(%v) code=%d want %d (out=%q err=%q)", args, code, ExitOK, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), "usage: affer auth") {
+			t.Fatalf("Run(%v) stdout=%q want usage text", args, out.String())
+		}
+	}
+
+	directHelpCases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-h"}, "usage: affer auth"},
+		{[]string{"--help"}, "usage: affer auth"},
+		{[]string{"login", "-h"}, "usage: affer auth login"},
+		{[]string{"login", "--help"}, "usage: affer auth login"},
+		{[]string{"logout", "-h"}, "usage: affer auth logout"},
+		{[]string{"logout", "--help"}, "usage: affer auth logout"},
+		{[]string{"status", "-h"}, "usage: affer auth status"},
+		{[]string{"status", "--help"}, "usage: affer auth status"},
+	}
+	for _, tc := range directHelpCases {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, nil)
+		if code := c.cmdAuth(tc.args); code != ExitOK {
+			t.Fatalf("cmdAuth(%v) code=%d want %d (out=%q err=%q)", tc.args, code, ExitOK, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("cmdAuth(%v) stdout=%q want substring %q", tc.args, out.String(), tc.want)
+		}
+	}
+
+	badFlagCases := [][]string{
+		{"auth", "logout", "--bogus"},
+		{"auth", "status", "--bogus"},
+	}
+	for _, args := range badFlagCases {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, args)
+		if code := c.Run(); code != ExitUsage {
+			t.Fatalf("%v code=%d want %d (out=%q err=%q)", args, code, ExitUsage, out.String(), errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "unknown flag") {
+			t.Fatalf("%v stderr=%q want unknown flag message", args, errOut.String())
+		}
+	}
+}

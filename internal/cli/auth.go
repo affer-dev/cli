@@ -19,6 +19,9 @@ func (c *CLI) cmdAuth(args []string) int {
 		return ExitUsage
 	}
 	switch args[0] {
+	case "-h", "--help":
+		fmt.Fprintln(c.out(), "usage: affer auth <login|logout|status|list> [provider] [key]")
+		return ExitOK
 	case "login":
 		return c.authLogin(args[1:])
 	case "logout":
@@ -40,6 +43,10 @@ func (c *CLI) authLogin(args []string) int {
 flagLoop:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "-h" || a == "--help" {
+			fmt.Fprintln(c.out(), "usage: affer auth login <provider> [key]")
+			return ExitOK
+		}
 		if a == "--" {
 			positional = append(positional, args[i+1:]...)
 			break flagLoop
@@ -100,30 +107,62 @@ flagLoop:
 }
 
 func (c *CLI) authLogout(args []string) int {
-	if len(args) == 0 {
+	var positional []string
+flagLoop:
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer auth logout <provider>")
+			return ExitOK
+		case a == "--":
+			positional = append(positional, args[i+1:]...)
+			break flagLoop
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			fmt.Fprintf(c.err(), "affer auth logout: unknown flag %q\n", a)
+			return ExitUsage
+		default:
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) == 0 {
 		fmt.Fprintln(c.err(), "affer auth logout: provider required")
 		return ExitUsage
 	}
+	provider := positional[0]
 	path := paths.AuthPath()
 	store_, err := config.LoadAuth(path)
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: cannot read %s: %v\n", path, err)
 		return ExitError
 	}
-	if _, ok := store_[args[0]]; !ok {
-		fmt.Fprintf(c.err(), "affer auth logout: no saved key for %q\n", args[0])
+	if _, ok := store_[provider]; !ok {
+		fmt.Fprintf(c.err(), "affer auth logout: no saved key for %q\n", provider)
 		return ExitError
 	}
-	delete(store_, args[0])
+	delete(store_, provider)
 	if err := config.SaveAuth(path, store_); err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
-	fmt.Fprintf(c.out(), "removed API key for %q\n", args[0])
+	fmt.Fprintf(c.out(), "removed API key for %q\n", provider)
 	return ExitOK
 }
 
 func (c *CLI) authStatus(args []string) int {
+	for _, a := range args {
+		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer auth status")
+			return ExitOK
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			fmt.Fprintf(c.err(), "affer auth status: unknown flag %q\n", a)
+			return ExitUsage
+		default:
+			fmt.Fprintf(c.err(), "affer auth status: unexpected argument %q\n", a)
+			return ExitUsage
+		}
+	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
@@ -145,6 +184,7 @@ func (c *CLI) authStatus(args []string) int {
 		sort.Strings(custom)
 		providers = append(providers, custom...)
 	}
+	dataDir := c.effectiveDataDir(cfg)
 	status := 0
 	for _, name := range providers {
 		var provCfg *config.ProviderConfig
@@ -155,7 +195,7 @@ func (c *CLI) authStatus(args []string) int {
 			fmt.Fprintf(c.out(), "%-12s disabled\n", name)
 			continue
 		}
-		if aiProviderConfig(name, provCfg).NoAuth {
+		if aiProviderConfig(name, provCfg, dataDir).NoAuth {
 			fmt.Fprintf(c.out(), "%-12s no-auth (local)\n", name)
 			continue
 		}
