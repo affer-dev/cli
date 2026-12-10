@@ -4,24 +4,35 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/rollout"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
 // RevertSession trims turns, items, and messages starting at beforeTurnID without altering workspace files.
 func (s *Store) RevertSession(id, beforeTurnID string) (int64, error) {
-	if _, err := s.GetSession(id); err != nil {
-		return 0, err
-	}
 	if beforeTurnID == "" {
 		return 0, fmt.Errorf("turn ID required for revert")
 	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	if _, err := scanSession(tx.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, id)); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+
 	var targetOrdinal int64
-	err := s.db.QueryRow(
+	err = tx.QueryRow(
 		`SELECT ordinal FROM session_turns WHERE session_id = ? AND turn_id = ?`,
 		id, beforeTurnID,
 	).Scan(&targetOrdinal)
@@ -31,12 +42,6 @@ func (s *Store) RevertSession(id, beforeTurnID string) (int64, error) {
 		}
 		return 0, err
 	}
-
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 
 	rows, err := tx.Query(
 		`SELECT DISTINCT si.message_id
@@ -87,6 +92,12 @@ func (s *Store) RevertSession(id, beforeTurnID string) (int64, error) {
 			return 0, err
 		}
 	}
+
+	now := time.Now().UnixMilli()
+	if _, err := tx.Exec(`UPDATE sessions SET time_updated = ?, recency_at = ? WHERE id = ?`, now, now, id); err != nil {
+		return 0, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -104,7 +115,32 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 	if newID == "" {
 		newID = NewUUIDv7()
 	}
-	src, err := s.GetSession(srcID)
+	if beforeTurnID == "" {
+		src, err := s.GetSession(srcID)
+		if err != nil {
+			return nil, err
+		}
+		title := strings.TrimSpace(newTitle)
+		if title == "" {
+			title = SuggestForkTitle(src.Title)
+		}
+		if err := s.ForkSession(srcID, newID, title); err != nil {
+			return nil, err
+		}
+		return s.GetSession(newID)
+	}
+
+	dataDir := s.DataDir()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	src, err := scanSession(tx.QueryRow(`SELECT `+sessionCols+` FROM sessions WHERE id = ?`, srcID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -112,40 +148,93 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 	if title == "" {
 		title = SuggestForkTitle(src.Title)
 	}
-	if beforeTurnID == "" {
-		if err := s.ForkSession(srcID, newID, title); err != nil {
-			return nil, err
-		}
-		return s.GetSession(newID)
-	}
 
 	var cutoffOrdinal int64
-	err = s.db.QueryRow(
+	err = tx.QueryRow(
 		`SELECT ordinal FROM session_turns WHERE session_id = ? AND turn_id = ?`,
 		srcID, beforeTurnID,
 	).Scan(&cutoffOrdinal)
 	if err != nil {
-		return nil, fmt.Errorf("fork cutoff turn %q not found in session %s", beforeTurnID, srcID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("fork cutoff turn %q not found in session %s", beforeTurnID, srcID)
+		}
+		return nil, err
 	}
 
-	allowedMsgs := make(map[string]bool)
-	rows, err := s.db.Query(
-		`SELECT DISTINCT si.message_id
-		 FROM session_items si
-		 JOIN session_turns st ON st.session_id = si.session_id AND st.turn_id = si.turn_id
-		 WHERE si.session_id = ? AND st.ordinal < ? AND si.message_id != ''`,
-		srcID, cutoffOrdinal,
-	)
+	rootID := src.SessionID
+	if rootID == "" {
+		rootID = src.ID
+	}
+	now := time.Now().UnixMilli()
+	var newRolloutPath string
+	if !src.Ephemeral && dataDir != "" {
+		newRolloutPath = rollout.NewRolloutPath(paths.SessionsDir(dataDir), newID, time.UnixMilli(now).UTC())
+	}
+
+	if _, err := tx.Exec(`INSERT INTO sessions(
+			id, parent_id, title, project_dir, time_created, time_updated,
+			parent_session_id, summary_message_id, model,
+			prompt_tokens, completion_tokens, cache_read_tokens, cost, pricing_unknown, finished_at,
+			todos_json, last_input_tokens,
+			session_id, forked_from_id, rollout_path, history_mode,
+			source, originator, cli_version, first_user_message, preview,
+			archived, archived_at, is_pinned, recency_at,
+			git_branch, git_sha, agent_role, agent_nickname, agent_depth, ephemeral,
+			permission_mode, session_allowed_tools, harness_version)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		newID, src.ID, title, src.ProjectDir, now, now,
+		src.ID, nil, src.Model,
+		0, 0, 0, 0.0, boolInt(src.PricingUnknown), nil,
+		nil, 0,
+		rootID, src.ID, newRolloutPath, "paginated",
+		src.Source, src.Originator, src.CLIVersion, "", "",
+		0, 0, 0, now,
+		src.GitBranch, src.GitSHA, src.AgentRole, src.AgentNickname, src.AgentDepth, 0,
+		src.PermissionMode, encodeAllowedTools(src.SessionAllowedTools), src.HarnessVersion); err != nil {
+		return nil, fmt.Errorf("store: fork session at turn: %w", err)
+	}
+
+	if _, err := tx.Exec(`INSERT INTO messages(id, session_id, role, time_created)
+		SELECT m.id || '_fork_' || ?, ?, m.role, m.time_created
+		FROM messages m
+		WHERE m.session_id = ?
+		  AND m.id IN (
+			SELECT DISTINCT si.message_id
+			FROM session_items si
+			JOIN session_turns st ON st.session_id = si.session_id AND st.turn_id = si.turn_id
+			WHERE si.session_id = ? AND st.ordinal < ? AND si.message_id != ''
+		  )
+		ORDER BY m.rowid`, newID, newID, srcID, srcID, cutoffOrdinal); err != nil {
+		return nil, err
+	}
+
+	type rawPartRow struct {
+		id, msgID, pType string
+		callID           sql.NullString
+		data             string
+		ts               int64
+	}
+	rows, err := tx.Query(`SELECT p.id, p.message_id, p.type, p.call_id, p.data, p.time_created
+		FROM parts p
+		WHERE p.session_id = ?
+		  AND p.message_id IN (
+			SELECT DISTINCT si.message_id
+			FROM session_items si
+			JOIN session_turns st ON st.session_id = si.session_id AND st.turn_id = si.turn_id
+			WHERE si.session_id = ? AND st.ordinal < ? AND si.message_id != ''
+		  )
+		ORDER BY p.rowid`, srcID, srcID, cutoffOrdinal)
 	if err != nil {
 		return nil, err
 	}
+	var copied []rawPartRow
 	for rows.Next() {
-		var mid string
-		if scanErr := rows.Scan(&mid); scanErr != nil {
+		var r rawPartRow
+		if scanErr := rows.Scan(&r.id, &r.msgID, &r.pType, &r.callID, &r.data, &r.ts); scanErr != nil {
 			rows.Close()
 			return nil, scanErr
 		}
-		allowedMsgs[mid] = true
+		copied = append(copied, r)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -153,55 +242,28 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 	}
 	rows.Close()
 
-	now := time.Now().UnixMilli()
-	forked := &schema.Session{
-		ID:                  newID,
-		ParentID:            src.ID,
-		ParentSessionID:     src.ID,
-		Title:               title,
-		ProjectDir:          src.ProjectDir,
-		TimeCreated:         now,
-		TimeUpdated:         now,
-		Model:               src.Model,
-		PricingUnknown:      src.PricingUnknown,
-		SessionID:           src.SessionID,
-		ForkedFromID:        src.ID,
-		HistoryMode:         "paginated",
-		Source:              src.Source,
-		Originator:          src.Originator,
-		CLIVersion:          src.CLIVersion,
-		GitBranch:           src.GitBranch,
-		GitSHA:              src.GitSHA,
-		RecencyAt:           now,
-		PermissionMode:      src.PermissionMode,
-		SessionAllowedTools: slices.Clone(src.SessionAllowedTools),
-		HarnessVersion:      src.HarnessVersion,
-	}
-	if _, err := s.CreateSession(forked); err != nil {
-		return nil, err
+	for _, r := range copied {
+		newPartID := r.id + "_fork_" + newID
+		newMsgID := r.msgID + "_fork_" + newID
+		data := r.data
+		if p, uerr := unmarshalPart(newPartID, r.data); uerr == nil {
+			if mdata, merr := marshalPart(p); merr == nil {
+				data = mdata
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO parts(id, message_id, session_id, type, call_id, data, time_created)
+			VALUES(?,?,?,?,?,?,?)`,
+			newPartID, newMsgID, newID, r.pType, r.callID, data, r.ts); err != nil {
+			return nil, err
+		}
 	}
 
-	msgs, err := s.History(srcID, true)
-	if err != nil {
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	for _, m := range msgs {
-		if !allowedMsgs[m.ID] {
-			continue
-		}
-		parts := slices.Clone(m.Parts)
-		for i := range parts {
-			parts[i].ID = parts[i].ID + "_fork_" + newID
-		}
-		copied := &schema.Message{
-			ID:          m.ID + "_fork_" + newID,
-			SessionID:   newID,
-			Role:        m.Role,
-			Parts:       parts,
-			TimeCreated: m.TimeCreated,
-		}
-		if err := s.AppendMessage(copied); err != nil {
-			return nil, err
+	if newRolloutPath != "" && !src.Ephemeral {
+		if _, err := s.MigrateRollouts(true, []string{newID}); err == nil {
+			_, _ = s.ProjectSession(newID)
 		}
 	}
 	return s.GetSession(newID)
