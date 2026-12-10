@@ -19,7 +19,7 @@ const maxAuthFileBytes = 1 << 20 // 1 MiB
 
 func LoadAuth(path string) (AuthStore, error) {
 	store := AuthStore{}
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return store, nil

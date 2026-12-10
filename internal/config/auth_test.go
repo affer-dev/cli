@@ -167,3 +167,33 @@ func TestLoadAuthRejectsOversizedAndHandlesMissing(t *testing.T) {
 		t.Fatalf("expected size-limit error for oversized auth.json, got %v", err)
 	}
 }
+
+func TestLoadAuthRejectsSymlinkWithoutChmod(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink mode test skipped on windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	if err := os.WriteFile(target, []byte(`{"anthropic":"sk-1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "auth.json")
+	if err := os.Symlink(target, linkPath); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	if _, err := LoadAuth(linkPath); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("LoadAuth(symlink) err = %v, want not a regular file error", err)
+	}
+
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("symlink target mode mutated to %o, want 644", perm)
+	}
+}
