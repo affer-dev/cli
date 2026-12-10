@@ -23,6 +23,9 @@ func (c *CLI) cmdDoctor(args []string) int {
 	asJSON := false
 	for _, a := range args {
 		switch a {
+		case "-h", "--help":
+			fmt.Fprintln(c.out(), "usage: affer doctor [--json] [--offline]")
+			return ExitOK
 		case "--json":
 			asJSON = true
 		case "--offline":
@@ -48,6 +51,7 @@ func (c *CLI) cmdDoctor(args []string) int {
 	} else {
 		emit("config", "PASS", "parses and validates")
 	}
+	dataDir := c.effectiveDataDir(cfg)
 
 	// Database opens & migrates.
 	if cfg != nil {
@@ -73,11 +77,15 @@ func (c *CLI) cmdDoctor(args []string) int {
 		}
 		for _, name := range names {
 			p := cfg.Providers[name]
+			if p == nil {
+				emit("provider."+name, "WARN", "empty provider config")
+				continue
+			}
 			if p.Disabled {
 				emit("provider."+name, "WARN", "disabled in config")
 				continue
 			}
-			aiCfg := aiProviderConfig(name, p)
+			aiCfg := aiProviderConfig(name, p, dataDir)
 			if aiCfg.NoAuth || aiCfg.APIKey != "" || config.ResolveKey(name, cfg, auth, authPath).Key != "" {
 				emit("provider."+name, "PASS", aiCfg.Type)
 				continue
@@ -158,13 +166,6 @@ func (c *CLI) cmdDoctor(args []string) int {
 	emit("runtime", "PASS", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
 
 	// Data dir writable.
-	dataDir := ""
-	if cfg != nil {
-		dataDir = cfg.Data.Directory
-	}
-	if dataDir == "" {
-		dataDir = paths.DataDir()
-	}
 	// Bootstrap the data dir if missing so a fresh install passes doctor.
 	_ = os.MkdirAll(dataDir, 0o755)
 	if f, err := os.CreateTemp(dataDir, ".doctor-write-probe-*"); err != nil {
