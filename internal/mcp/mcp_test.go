@@ -709,3 +709,84 @@ func TestStdioReadLoopHandlesServerPingWithStringID(t *testing.T) {
 	<-done
 	_ = c.Close()
 }
+
+func TestFailPendingPreservesFirstTransportErrorAcrossClose(t *testing.T) {
+	c := newMockMCPConn("crash-srv")
+	rootErr := errors.New("server crashed: unexpected EOF")
+	c.failPending(rootErr)
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	c.pendMu.Lock()
+	gotErr := c.readErr
+	c.pendMu.Unlock()
+	if !errors.Is(gotErr, rootErr) {
+		t.Fatalf("readErr = %v, want preserved %v", gotErr, rootErr)
+	}
+}
+
+func TestGetPromptContentBlockEdgeCases(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{"prompts": map[string]any{}}}
+		case "tools/list":
+			result = map[string]any{"tools": []any{}}
+		case "prompts/list":
+			result = map[string]any{"prompts": []any{map[string]any{"name": "mixed"}}}
+		case "prompts/get":
+			result = map[string]any{"messages": []any{
+				map[string]any{"role": "user", "content": "First string"},
+				// Empty single map block must not add extra blank lines.
+				map[string]any{"role": "user", "content": map[string]any{"type": "text", "text": ""}},
+				map[string]any{"role": "user", "content": map[string]any{"type": "text", "text": "Second map"}},
+				// Array of content blocks including an empty block.
+				map[string]any{"role": "user", "content": []any{
+					map[string]any{"type": "text", "text": ""},
+					map[string]any{"type": "text", "text": "Third array item"},
+					map[string]any{"type": "text", "text": "Fourth array item"},
+				}},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	if errs := client.ConnectAll(context.Background(), []ServerConfig{{Name: "docs", Transport: "http", URL: srv.URL}}, 2*time.Second); len(errs) != 0 {
+		t.Fatalf("ConnectAll: %v", errs)
+	}
+	defer client.Close()
+
+	got, err := client.GetPrompt(context.Background(), "docs", "mixed", nil)
+	if err != nil {
+		t.Fatalf("GetPrompt: %v", err)
+	}
+	want := "First string\n\nSecond map\n\nThird array item\n\nFourth array item"
+	if got != want {
+		t.Fatalf("GetPrompt = %q, want %q", got, want)
+	}
+}
+
+func TestNotifyContextRejectsUnmarshalableParams(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	c := &Conn{
+		cfg:      ServerConfig{Name: "bad-notify", Transport: "stdio"},
+		stdin:    pw,
+		pending:  map[int64]chan rpcResult{},
+		closedCh: make(chan struct{}),
+	}
+	if err := c.notifyContext(context.Background(), "notifications/test", map[string]any{"bad": make(chan int)}); err == nil {
+		t.Fatal("notifyContext with unmarshalable params should fail")
+	}
+}

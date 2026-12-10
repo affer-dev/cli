@@ -845,7 +845,9 @@ func readStdioMessage(r *bufio.Reader) (string, error) {
 
 func (c *Conn) failPending(err error) {
 	c.pendMu.Lock()
-	c.readErr = err
+	if c.readErr == nil {
+		c.readErr = err
+	}
 	for id, ch := range c.pending {
 		ch <- rpcResult{connErr: err}
 		delete(c.pending, id)
@@ -950,7 +952,10 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 }
 func (c *Conn) notifyContext(ctx context.Context, method string, params any) error {
 	req := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		return fmt.Errorf("marshal notify %s: %w", method, err)
+	}
 	return c.write(ctx, 0, body, false)
 }
 
@@ -981,26 +986,44 @@ func (c *Conn) GetPrompt(ctx context.Context, name string, args map[string]strin
 	}
 	var b strings.Builder
 	for _, m := range out.Messages {
-		switch c := m.Content.(type) {
+		switch content := m.Content.(type) {
 		case string:
-			if c != "" {
-				if b.Len() > 0 {
-					b.WriteString("\n\n")
-				}
-				b.WriteString(c)
-			}
+			appendPromptText(&b, content)
 		case map[string]any:
-			raw, _ := json.Marshal(c)
-			var block ContentBlock
-			if json.Unmarshal(raw, &block) == nil {
-				if b.Len() > 0 {
-					b.WriteString("\n\n")
+			appendPromptBlock(&b, content)
+		case []any:
+			for _, item := range content {
+				switch elem := item.(type) {
+				case string:
+					appendPromptText(&b, elem)
+				case map[string]any:
+					appendPromptBlock(&b, elem)
 				}
-				b.WriteString(block.text())
 			}
 		}
 	}
 	return strings.TrimSpace(b.String()), nil
+}
+
+func appendPromptText(b *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteString("\n\n")
+	}
+	b.WriteString(s)
+}
+
+func appendPromptBlock(b *strings.Builder, m map[string]any) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	var block ContentBlock
+	if json.Unmarshal(raw, &block) == nil {
+		appendPromptText(b, block.text())
+	}
 }
 
 // CallTool invokes an MCP tool and returns the text output.
@@ -1100,6 +1123,19 @@ func (c *Conn) Close() error {
 		if !timer.Stop() {
 			select {
 			case <-timer.C:
+			default:
+			}
+		}
+	}
+	if c.stderr.done != nil {
+		stderrTimer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-c.stderr.done:
+		case <-stderrTimer.C:
+		}
+		if !stderrTimer.Stop() {
+			select {
+			case <-stderrTimer.C:
 			default:
 			}
 		}
