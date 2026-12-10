@@ -567,7 +567,10 @@ func parallelDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore bool,
 				continue
 			}
 
-			// File entry: match Pattern BEFORE stat/symlink/policy resolution.
+			// File entry: skip special files (FIFOs, sockets, devices) and match Pattern BEFORE stat/symlink/policy resolution.
+			if !isSym && !e.Type().IsRegular() {
+				continue
+			}
 			if req.Pattern != "" {
 				ok, _ := doublestar.Match(req.Pattern, childRel)
 				if !ok {
@@ -687,10 +690,10 @@ func breadthFirstDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore b
 						continue
 					}
 					childAbs := filepath.Join(n.dir, name)
-					isSym := e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0
+					isSym := e.Type()&fs.ModeSymlink != 0
 
 					if isDir {
-						if isSym {
+						if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 							continue
 						}
 						if req.Pattern != "" && !canDescend {
@@ -726,6 +729,9 @@ func breadthFirstDirWalk(ctx context.Context, req WalkRequest, filterGitIgnore b
 						continue
 					}
 
+					if !isSym && !e.Type().IsRegular() {
+						continue
+					}
 					if req.Pattern != "" {
 						ok, _ := doublestar.Match(req.Pattern, childRel)
 						if !ok {
@@ -840,13 +846,18 @@ func gitFileWalk(ctx context.Context, req WalkRequest, fn WalkFunc) (bool, error
 		}
 
 		isTruncatedDir := false
+		entryDepth := len(parts)
 		if req.MaxDepth > 0 && len(parts) > req.MaxDepth {
+			if req.DepthCapped != nil {
+				*req.DepthCapped = true
+			}
 			slashRel = strings.Join(parts[:req.MaxDepth], "/")
 			if visibleDirs[slashRel] {
 				continue
 			}
 			visibleDirs[slashRel] = true
 			isTruncatedDir = true
+			entryDepth = req.MaxDepth
 		}
 
 		// Match Pattern BEFORE any os.Lstat or Policy.AllowFile call.
@@ -879,7 +890,7 @@ func gitFileWalk(ctx context.Context, req WalkRequest, fn WalkFunc) (bool, error
 				continue
 			}
 		}
-		if err := fn(WalkEntry{Rel: slashRel, Abs: abs, DirEntry: fs.FileInfoToDirEntry(info), Depth: len(parts)}); err != nil {
+		if err := fn(WalkEntry{Rel: slashRel, Abs: abs, DirEntry: fs.FileInfoToDirEntry(info), Depth: entryDepth}); err != nil {
 			if err == fs.SkipDir && info.IsDir() {
 				prunedDirs[slashRel] = true
 				continue

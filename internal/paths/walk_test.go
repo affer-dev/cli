@@ -201,3 +201,86 @@ func TestWalkSkipsProfileDebris(t *testing.T) {
 		t.Fatalf("expected keep/hit.txt in walk results, got %v", seen)
 	}
 }
+
+func TestGitFileWalkDepthCappedAndTruncatedDirDepth(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.name", "test")
+	runGit("config", "user.email", "test@example.com")
+
+	shallow := filepath.Join(root, "top.go")
+	deep := filepath.Join(root, "a", "b", "c", "d", "deep.go") // depth 5
+	if err := os.MkdirAll(filepath.Dir(deep), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shallow, []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deep, []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	w := DefaultWalker()
+
+	// 1. Pattern == "" with MaxDepth: 4 -> gitFileWalk runs, sets DepthCapped, and emits truncated dir at Depth 4.
+	var capped bool
+	foundTruncDir := false
+	err := w.Walk(context.Background(), WalkRequest{
+		Root:        root,
+		MaxDepth:    4,
+		DepthCapped: &capped,
+	}, func(e WalkEntry) error {
+		if e.Depth > 4 {
+			t.Fatalf("entry %q emitted with Depth=%d > MaxDepth=4", e.Rel, e.Depth)
+		}
+		if e.Rel == "a/b/c/d" {
+			foundTruncDir = true
+			if e.Depth != 4 {
+				t.Fatalf("truncated dir %q Depth = %d, want 4", e.Rel, e.Depth)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Walk(Pattern=''): %v", err)
+	}
+	if !capped {
+		t.Fatal("expected DepthCapped=true for gitFileWalk with Pattern=''")
+	}
+	if !foundTruncDir {
+		t.Fatal("expected truncated directory a/b/c/d at Depth 4")
+	}
+
+	// 2. Non-empty Pattern with MaxDepth: 4 -> gitFileWalk still sets DepthCapped even though truncated dirs are skipped.
+	capped = false
+	err = w.Walk(context.Background(), WalkRequest{
+		Root:        root,
+		Pattern:     "**/*.go",
+		MaxDepth:    4,
+		DepthCapped: &capped,
+	}, func(e WalkEntry) error {
+		if e.Depth > 4 {
+			t.Fatalf("entry %q emitted with Depth=%d > MaxDepth=4", e.Rel, e.Depth)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Walk(Pattern='**/*.go'): %v", err)
+	}
+	if !capped {
+		t.Fatal("expected DepthCapped=true for gitFileWalk with non-empty Pattern")
+	}
+}
