@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/mcp"
@@ -221,9 +222,11 @@ func ClosestCommand(c Controller, name string) string {
 	if q == "" {
 		return ""
 	}
+	qRunes := utf8.RuneCountInString(q)
+	entries := Catalog(c)
 	bestName := ""
 	bestDist := 999
-	for _, spec := range Catalog(c) {
+	for _, spec := range entries {
 		cand := strings.ToLower(spec.Name)
 		d := editDistance(q, cand)
 		if d < bestDist {
@@ -238,15 +241,15 @@ func ClosestCommand(c Controller, name string) string {
 		}
 	}
 	limit := 2
-	if len(q) >= 6 {
+	if qRunes >= 6 {
 		limit = 3
 	}
 	if bestDist <= limit {
 		return bestName
 	}
-	if bestScoreName := ""; len(q) >= 2 {
+	if bestScoreName := ""; qRunes >= 2 {
 		bestScore := 0
-		for _, spec := range Catalog(c) {
+		for _, spec := range entries {
 			if sc, ok := FuzzyMatchScore(q, spec.Name); ok && sc > bestScore {
 				bestScore = sc
 				bestScoreName = spec.Name
