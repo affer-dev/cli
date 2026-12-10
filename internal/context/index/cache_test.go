@@ -108,3 +108,15 @@ func TestSaveCacheOverwriteCleanTempAndPerms(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadCacheLimitedRejectsDirectory(t *testing.T) {
+	dataDir := t.TempDir()
+	root := filepath.Join(t.TempDir(), "repo")
+	dst := cacheFilePath(dataDir, root)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCacheLimited(dataDir, root, maxIndexCacheBytes); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("directory loadCacheLimited error = %v, want os.ErrInvalid", err)
+	}
+}

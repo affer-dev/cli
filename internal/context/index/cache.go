@@ -53,9 +53,17 @@ func loadCacheLimited(dataDir, absRoot string, maxBytes int64) (*cachePayload, e
 	}
 	defer f.Close()
 
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return nil, statErr
+	}
+	if !info.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+
 	var data []byte
 	if maxBytes >= 0 {
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
+		if info.Size() > maxBytes {
 			return nil, os.ErrInvalid
 		}
 		data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))

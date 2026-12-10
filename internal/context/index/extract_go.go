@@ -162,8 +162,5 @@ func firstDocLine(cg *ast.CommentGroup) string {
 	if strings.HasPrefix(line, "go:build") || strings.HasPrefix(line, "+build") {
 		return ""
 	}
-	if len(line) > 84 {
-		line = strings.TrimSpace(line[:81]) + "..."
-	}
-	return line
+	return clampRole(line)
 }

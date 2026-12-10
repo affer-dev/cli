@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
 )
@@ -412,5 +413,38 @@ func TestBuildSingleFileScopeEnforcesWorkspaceConfinement(t *testing.T) {
 	}
 	if len(rm.Files) != 0 {
 		t.Fatalf("ReadDenyPatterns failed to block secret.go: %+v", rm.Files)
+	}
+}
+
+func TestExtractGoUTF8DocLineAndFormatMapUTF8Truncation(t *testing.T) {
+	// Package doc >84 bytes with multi-byte UTF-8 runes straddling byte 81.
+	goSrc := "// " + strings.Repeat("a", 79) + "—日本語パッケージ説明ドキュメント\npackage demo\n\nfunc Run() {}\n"
+	entry := extractGo("pkg/demo.go", []byte(goSrc))
+	if !utf8.ValidString(entry.Role) {
+		t.Fatalf("extractGo Role produced invalid UTF-8: %q", entry.Role)
+	}
+	if !strings.HasSuffix(entry.Role, "...") {
+		t.Fatalf("extractGo Role = %q, want ... suffix", entry.Role)
+	}
+
+	// Tight budgets landing inside em-dash (" — ") and multi-byte UTF-8 path/role must stay valid UTF-8.
+	files := []RankedFile{
+		{
+			Entry: FileEntry{
+				Path:     "pkg/日本語/モジュール.go",
+				Language: "go",
+				Role:     "処理エンジン — 状態管理と検証",
+				Symbols:  []Symbol{{Name: "RunEngine", Kind: "func"}},
+			},
+		},
+	}
+	for budget := 11; budget <= 30; budget++ {
+		out, included, _ := formatMap(files, budget, "")
+		if included != 1 {
+			t.Fatalf("budget=%d: included=%d, want 1", budget, included)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("budget=%d: formatMap produced invalid UTF-8: %q", budget, out)
+		}
 	}
 }

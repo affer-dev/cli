@@ -3,6 +3,7 @@ package index
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 func estimateTokens(s string) int {
@@ -44,8 +45,13 @@ func formatMap(files []RankedFile, budgetTokens int, query string) (string, int,
 			if included == 0 && maxChars-b.Len() > 24 {
 				avail := maxChars - b.Len() - 4
 				if avail > 0 && avail < len(line) {
-					b.WriteString(line[:avail] + "...\n")
-					included++
+					for avail > 0 && !utf8.RuneStart(line[avail]) {
+						avail--
+					}
+					if avail > 0 {
+						b.WriteString(line[:avail] + "...\n")
+						included++
+					}
 				}
 			}
 			break
