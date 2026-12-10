@@ -294,3 +294,47 @@ func TestQueueListEmptyJSONOutputsArray(t *testing.T) {
 		t.Fatalf("queue --list --json stdout = %q, want []", out)
 	}
 }
+
+func TestSessionsHelpFlags(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, flag := range []string{"-h", "--help"} {
+		code, out, errOut := runCLIForTest(t, dataDir, "sessions", flag)
+		if code != ExitOK {
+			t.Fatalf("sessions %s: code=%d want ExitOK (out=%q err=%q)", flag, code, out, errOut)
+		}
+		if !strings.Contains(out, "usage: affer sessions") {
+			t.Fatalf("sessions %s: stdout=%q, want usage text", flag, out)
+		}
+	}
+}
+
+func TestSessionsQueueEmptyListJSONOutputsArray(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	t.Chdir(proj)
+
+	db := filepath.Join(dataDir, "state.db")
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "sessions-empty-queue-1"
+	if _, err := st.CreateSession(&schema.Session{
+		ID:         sid,
+		SessionID:  sid,
+		Title:      "empty queue",
+		ProjectDir: proj,
+	}); err != nil {
+		_ = st.Close()
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	code, out, errOut := runCLIForTest(t, dataDir, "sessions", "queue", sid, "--list", "--json")
+	if code != ExitOK {
+		t.Fatalf("sessions queue --list --json: code=%d err=%q", code, errOut)
+	}
+	if strings.TrimSpace(out) != "[]" {
+		t.Fatalf("sessions queue --list --json stdout = %q, want []", out)
+	}
+}

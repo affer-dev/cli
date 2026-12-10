@@ -38,6 +38,10 @@ flagLoop:
 			key = k
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer sessions [list|show|search|rename|archive|unarchive|pin|unpin|fork|delete|queue|backfill|migrate] [flags]")
+			fmt.Fprintln(c.out(), "Flags: --all, --archived, --pinned, --limit <n>, --offset <n>, --turns, --items, --turn <id>, --before-turn <id>, --name <title>, --message/-m <text>, --mode <m>, --list, --clear, --thread <id>, --apply, --force, --json")
+			return ExitOK
 		case a == "--":
 			rest := args[i+1:]
 			if sub == "" && len(rest) > 0 {
@@ -454,6 +458,10 @@ flagLoop:
 			return ExitError
 		}
 		if asJSON {
+			if items == nil {
+				_ = json.NewEncoder(c.out()).Encode([]struct{}{})
+				return ExitOK
+			}
 			_ = json.NewEncoder(c.out()).Encode(items)
 			return ExitOK
 		}
