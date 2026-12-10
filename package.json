@@ -1,7 +1,7 @@
 {
   "name": "@affer-dev/cli",
-  "version": "beta",
-  "description": "affer coding agent CLI and interactive terminal UI",
+  "version": "0.1.0-beta.0",
+  "description": "afference coding agent CLI and interactive terminal UI",
   "homepage": "https://github.com/affer-dev/affer-cli#readme",
   "repository": {
     "type": "git",
@@ -12,13 +12,13 @@
   },
   "type": "module",
   "bin": {
-    "affer": "bin/affer.js"
+    "afference": "bin/afference.js"
   },
   "publishConfig": {
     "access": "public"
   },
   "files": [
-    "bin/affer.js",
+    "bin/afference.js",
     "dist/",
     "README.md"
   ],

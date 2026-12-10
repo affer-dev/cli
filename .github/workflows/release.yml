@@ -26,13 +26,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-artifacts
-          (cd dist && sha256sum */affer* | sed 's#  #  dist/#' > ../release-artifacts/SHA256SUMS.txt)
+          (cd dist && sha256sum */afference* | sed 's#  #  dist/#' > ../release-artifacts/SHA256SUMS.txt)
           node - <<'NODE'
           const fs = require('fs');
           const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const files = [];
           for (const target of fs.readdirSync('dist')) {
-            const name = target.startsWith('win32') ? 'affer.exe' : 'affer';
+            const name = target.startsWith('win32') ? 'afference.exe' : 'afference';
             const p = `dist/${target}/${name}`;
             if (fs.existsSync(p)) files.push({ target, path: p, bytes: fs.statSync(p).size });
           }
@@ -46,7 +46,7 @@ jobs:
           }, null, 2) + '\n');
           NODE
       - name: Smoke test linux binary
-        run: ./dist/linux-x64/affer --version
+        run: ./dist/linux-x64/afference --version
       - name: Package npm tarball
         run: npm pack --ignore-scripts
       - name: Add tarball checksum
@@ -61,6 +61,11 @@ jobs:
       - name: Publish npm package
         # Set the repository variable NPM_PUBLISH=true and secret NPM_TOKEN to publish.
         if: vars.NPM_PUBLISH == 'true'
-        run: npm publish affer-dev-cli-*.tgz --access public
+        run: |
+          TAG_ARGS=""
+          if node -e "const fs = require('fs'); const v = JSON.parse(fs.readFileSync('package.json', 'utf8')).version; process.exit(v.includes('-') ? 0 : 1)"; then
+            TAG_ARGS="--tag beta"
+          fi
+          npm publish affer-dev-cli-*.tgz --access public $TAG_ARGS
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

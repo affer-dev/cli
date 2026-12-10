@@ -31,9 +31,9 @@ jobs:
           node-version: '24'
       - run: npm pack --dry-run
       - run: |
-          test -f dist/win32-x64/affer.exe
-          test -f dist/win32-arm64/affer.exe
-          test -f dist/linux-x64/affer
-          test -f dist/linux-arm64/affer
-          test -f dist/darwin-x64/affer
-          test -f dist/darwin-arm64/affer
+          test -f dist/win32-x64/afference.exe
+          test -f dist/win32-arm64/afference.exe
+          test -f dist/linux-x64/afference
+          test -f dist/linux-arm64/afference
+          test -f dist/darwin-x64/afference
+          test -f dist/darwin-arm64/afference

@@ -8,12 +8,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const target = `${process.platform}-${process.arch}`;
-const binaryName = process.platform === "win32" ? "affer.exe" : "affer";
+const binaryName = process.platform === "win32" ? "afference.exe" : "afference";
 const binPath = path.resolve(__dirname, "..", "dist", target, binaryName);
 
 if (!fs.existsSync(binPath)) {
   console.error(
-    `affer does not bundle a prebuilt binary for ${process.platform}/${process.arch} (${binPath} not found).`
+    `afference does not bundle a prebuilt binary for ${process.platform}/${process.arch} (${binPath} not found).`
   );
   process.exit(1);
 }
@@ -54,7 +54,7 @@ const cleanup = () => {
 
 child.on("error", (err) => {
   cleanup();
-  console.error(`failed to start affer: ${err.message}`);
+  console.error(`failed to start afference: ${err.message}`);
   process.exit(1);
 });
 

@@ -70,13 +70,13 @@ Prebuilt targets bundled in `@affer-dev/cli`: `win32-x64` (Windows x64), `win32-
 ```bash
 git clone https://github.com/affer-dev/affer-cli.git
 cd affer-cli
-go install ./cmd/affer
+go install ./cmd/afference
 ```
 
 Or build locally:
 
 ```bash
-go build -o affer ./cmd/affer    # Windows: affer.exe
+go build -o afference ./cmd/afference    # Windows: afference.exe
 npm run build:npm                # Cross-compile all npm dist/ binaries
 ```
 
