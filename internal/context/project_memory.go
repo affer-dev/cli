@@ -1,6 +1,7 @@
 package context
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -234,16 +235,20 @@ func (s *ProjectMemoryStore) readLocked() ([]string, error) {
 		return nil, err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("project memory path %q is not a regular file", s.path)
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxProjectMemoryReadBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > maxProjectMemoryReadBytes {
-		raw = raw[:maxProjectMemoryReadBytes]
-		for len(raw) > 0 && !utf8.Valid(raw) {
-			raw = raw[:len(raw)-1]
-		}
-		if nl := strings.LastIndexByte(string(raw), '\n'); nl >= 0 {
+		raw = trimIncompleteTrailingUTF8(raw[:maxProjectMemoryReadBytes])
+		if nl := bytes.LastIndexByte(raw, '\n'); nl >= 0 {
 			raw = raw[:nl]
 		}
 	}
@@ -329,4 +334,25 @@ func normalizeMemoryNote(note string) string {
 	note = strings.ReplaceAll(note, "\n", " ")
 	note = strings.ReplaceAll(note, "\r", " ")
 	return strings.TrimSpace(strings.Join(strings.Fields(note), " "))
+}
+
+// trimIncompleteTrailingUTF8 removes an incomplete trailing UTF-8 rune split by
+// a byte-cap truncation in O(1) time (inspecting at most utf8.UTFMax-1 bytes)
+// without scanning or discarding earlier bytes in the buffer.
+func trimIncompleteTrailingUTF8(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	start := len(raw) - 1
+	minStart := len(raw) - (utf8.UTFMax - 1)
+	if minStart < 0 {
+		minStart = 0
+	}
+	for start > minStart && !utf8.RuneStart(raw[start]) {
+		start--
+	}
+	if utf8.RuneStart(raw[start]) && !utf8.FullRune(raw[start:]) {
+		return raw[:start]
+	}
+	return raw
 }

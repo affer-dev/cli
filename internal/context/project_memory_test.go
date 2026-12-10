@@ -259,3 +259,99 @@ func TestProjectMemoryForgetNoCorruptionAndConcurrentCRUD(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestProjectMemoryOversizedWithEarlyInvalidUTF8PreservesNotes(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	if err := os.MkdirAll(filepath.Dir(st.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString(projectMemoryHeader)
+	b.WriteString("- note before invalid byte\n")
+	b.WriteByte(0xff)
+	b.WriteString("\n")
+	b.WriteString("- note after invalid byte\n")
+	for b.Len() <= maxProjectMemoryReadBytes+2048 {
+		b.WriteString("- padding entry " + strings.Repeat("a", 80) + "\n")
+	}
+	if err := os.WriteFile(st.Path(), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := st.List()
+	if err != nil {
+		t.Fatalf("List() failed: %v", err)
+	}
+	if len(entries) < 3 {
+		t.Fatalf("expected valid notes preserved, got %d entries: %#v", len(entries), entries)
+	}
+	if entries[0] != "note before invalid byte" {
+		t.Fatalf("entries[0] = %q, want %q", entries[0], "note before invalid byte")
+	}
+	if entries[1] != "note after invalid byte" {
+		t.Fatalf("entries[1] = %q, want %q", entries[1], "note after invalid byte")
+	}
+}
+
+func TestProjectMemoryOversizedSplitMultiByteRuneAtBoundary(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	if err := os.MkdirAll(filepath.Dir(st.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString(projectMemoryHeader)
+	b.WriteString("- first valid note\n")
+	// Fill up to maxProjectMemoryReadBytes-2 so a 4-byte rune straddles the 64 KiB boundary.
+	prefix := "- boundary line "
+	for b.Len()+len(prefix)+100 < maxProjectMemoryReadBytes-2 {
+		b.WriteString(prefix + strings.Repeat("b", 99) + "\n")
+	}
+	remaining := (maxProjectMemoryReadBytes - 2) - b.Len()
+	if remaining > 0 {
+		b.WriteString("- " + strings.Repeat("c", max(0, remaining-2)))
+	}
+	// 4-byte UTF-8 emoji straddling maxProjectMemoryReadBytes.
+	b.WriteString("\U0001f680 trailing text\n- after boundary\n")
+	if b.Len() <= maxProjectMemoryReadBytes {
+		t.Fatalf("test file size %d must exceed %d", b.Len(), maxProjectMemoryReadBytes)
+	}
+	if err := os.WriteFile(st.Path(), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := st.List()
+	if err != nil {
+		t.Fatalf("List() failed: %v", err)
+	}
+	if len(entries) == 0 || entries[0] != "first valid note" {
+		t.Fatalf("unexpected entries after boundary split: %#v", entries)
+	}
+	for i, e := range entries {
+		if !utf8.ValidString(e) {
+			t.Fatalf("entry[%d] contains invalid UTF-8: %q", i, e)
+		}
+	}
+}
+
+func TestProjectMemoryNonRegularPathRejected(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	// Create a directory at the exact project memory file path.
+	if err := os.MkdirAll(st.Path(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.List(); err == nil {
+		t.Fatal("expected List() to return an error when memory path is a directory")
+	}
+	if rendered := st.Render(); rendered != "" {
+		t.Fatalf("expected Render() to return empty string for directory path, got %q", rendered)
+	}
+}
