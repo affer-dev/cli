@@ -2,43 +2,46 @@ package store
 
 import (
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/rollout"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-var storeActiveTurnsMu sync.Mutex
-var storeActiveTurns = make(map[*Store]map[string]string) // Store -> sessionID -> turnID
-
 func (s *Store) setActiveTurn(sessionID, turnID string) {
-	storeActiveTurnsMu.Lock()
-	defer storeActiveTurnsMu.Unlock()
-	m := storeActiveTurns[s]
-	if m == nil {
-		m = make(map[string]string)
-		storeActiveTurns[s] = m
-	}
+	s.activeTurnsMu.Lock()
+	defer s.activeTurnsMu.Unlock()
 	if turnID == "" {
-		delete(m, sessionID)
+		delete(s.activeTurns, sessionID)
 		return
 	}
-	m[sessionID] = turnID
+	if s.activeTurns == nil {
+		s.activeTurns = make(map[string]string)
+	}
+	s.activeTurns[sessionID] = turnID
+}
+
+func (s *Store) clearActiveTurnIfMatch(sessionID, turnID string) {
+	s.activeTurnsMu.Lock()
+	defer s.activeTurnsMu.Unlock()
+	if s.activeTurns == nil {
+		return
+	}
+	if turnID == "" || s.activeTurns[sessionID] == turnID {
+		delete(s.activeTurns, sessionID)
+	}
 }
 
 // ActiveTurnID returns the in-progress turn ID for sessionID, if any.
 func (s *Store) ActiveTurnID(sessionID string) string {
-	storeActiveTurnsMu.Lock()
-	if m := storeActiveTurns[s]; m != nil {
-		if tid := m[sessionID]; tid != "" {
-			storeActiveTurnsMu.Unlock()
-			return tid
-		}
+	s.activeTurnsMu.Lock()
+	tid := s.activeTurns[sessionID]
+	s.activeTurnsMu.Unlock()
+	if tid != "" {
+		return tid
 	}
-	storeActiveTurnsMu.Unlock()
 
-	var tid string
 	_ = s.db.QueryRow(
 		`SELECT turn_id FROM session_turns WHERE session_id = ? AND status = 'in_progress' ORDER BY ordinal DESC LIMIT 1`,
 		sessionID,
@@ -48,10 +51,14 @@ func (s *Store) ActiveTurnID(sessionID string) string {
 
 func trimPreview(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) > 160 {
-		return s[:157] + "..."
+	if len(s) <= 160 {
+		return s
 	}
-	return s
+	cut := 157
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // TurnOptions carries metadata recorded when opening a conversation turn.
@@ -91,14 +98,21 @@ func (s *Store) BeginTurnWithContext(sessionID string, opt TurnOptions) error {
 	if turnID == "" {
 		turnID = NewUUIDv7()
 	}
-	s.setActiveTurn(sessionID, turnID)
 
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
 
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
 	var maxOrd int64
-	_ = s.db.QueryRow(`SELECT COALESCE(MAX(ordinal), 0) FROM session_turns WHERE session_id = ?`, sessionID).Scan(&maxOrd)
-	_, err := s.db.Exec(
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(ordinal), 0) FROM session_turns WHERE session_id = ?`, sessionID).Scan(&maxOrd); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
 		`INSERT INTO session_turns (session_id, turn_id, ordinal, status, user_input, model, provider, cwd, harness_version, started_at, ended_at)
 		 VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, 0)
 		 ON CONFLICT(session_id, turn_id) DO UPDATE SET
@@ -108,15 +122,16 @@ func (s *Store) BeginTurnWithContext(sessionID string, opt TurnOptions) error {
 			cwd = excluded.cwd,
 			harness_version = CASE WHEN excluded.harness_version != '' THEN excluded.harness_version ELSE session_turns.harness_version END`,
 		sessionID, turnID, maxOrd+1, opt.UserInput, opt.Model, opt.Provider, opt.Cwd, opt.HarnessVersion, nowMs,
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
 	if opt.HarnessVersion != "" {
-		_, _ = s.db.Exec(`UPDATE sessions SET harness_version = ? WHERE id = ?`, opt.HarnessVersion, sessionID)
+		if _, err := tx.Exec(`UPDATE sessions SET harness_version = ? WHERE id = ?`, opt.HarnessVersion, sessionID); err != nil {
+			return err
+		}
 	}
 	if preview := trimPreview(opt.UserInput); preview != "" {
-		_, _ = s.db.Exec(
+		if _, err := tx.Exec(
 			`UPDATE sessions SET
 				first_user_message = CASE WHEN first_user_message = '' THEN ? ELSE first_user_message END,
 				preview = ?,
@@ -124,8 +139,14 @@ func (s *Store) BeginTurnWithContext(sessionID string, opt TurnOptions) error {
 				recency_at = MAX(recency_at, ?)
 			 WHERE id = ?`,
 			preview, preview, nowMs, nowMs, sessionID,
-		)
+		); err != nil {
+			return err
+		}
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.setActiveTurn(sessionID, turnID)
 
 	return s.appendRolloutAndProject(sessionID, rollout.TypeTurnContext, rollout.TurnContextPayload{
 		TurnID:         turnID,
@@ -150,15 +171,18 @@ func (s *Store) CompleteTurn(sessionID, turnID, status string) error {
 	if status == "" {
 		status = "completed"
 	}
-	s.setActiveTurn(sessionID, "")
 
 	now := time.Now().UnixMilli()
 	if turnID != "" {
-		_, _ = s.db.Exec(
+		if _, err := s.db.Exec(
 			`UPDATE session_turns SET status = ?, ended_at = ? WHERE session_id = ? AND turn_id = ?`,
 			status, now, sessionID, turnID,
-		)
+		); err != nil {
+			return err
+		}
 	}
+	s.clearActiveTurnIfMatch(sessionID, turnID)
+
 	evType := "turn_" + status
 	return s.appendRolloutAndProject(sessionID, rollout.TypeEventMsg, rollout.EventMsgPayload{
 		TurnID:    turnID,

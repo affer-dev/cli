@@ -16,9 +16,11 @@ import (
 
 // Store is a handle to the affer session database.
 type Store struct {
-	db     *sql.DB
-	mu     sync.Mutex
-	sessMu map[string]*sync.Mutex
+	db            *sql.DB
+	mu            sync.Mutex
+	sessMu        map[string]*sync.Mutex
+	activeTurnsMu sync.Mutex
+	activeTurns   map[string]string
 }
 
 // Open opens (creating if necessary) the database at dbPath, applies
@@ -58,7 +60,13 @@ func Open(dbPath string) (*Store, error) {
 
 // Close closes the database.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.activeTurnsMu.Lock()
+	s.activeTurns = nil
+	s.activeTurnsMu.Unlock()
+	if s.db == nil {
 		return nil
 	}
 	return s.db.Close()
