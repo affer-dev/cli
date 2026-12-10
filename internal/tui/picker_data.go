@@ -2,13 +2,14 @@ package tui
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
@@ -58,11 +59,9 @@ func pickInitialPermMode(cfg *config.Config, dataDir string) permissions.Mode {
 		return permissions.NormalizeMode(permissions.Mode(cfg.Permissions.DefaultMode))
 	}
 	if dataDir != "" {
-		if raw, err := os.ReadFile(filepath.Join(dataDir, "tui-state.json")); err == nil {
-			var st tuiState
-			if json.Unmarshal(raw, &st) == nil && st.LastPermMode != "" && isValidPermMode(st.LastPermMode) {
-				return permissions.NormalizeMode(permissions.Mode(st.LastPermMode))
-			}
+		st := modelselect.LoadState(dataDir)
+		if st.LastPermMode != "" && isValidPermMode(st.LastPermMode) {
+			return permissions.NormalizeMode(permissions.Mode(st.LastPermMode))
 		}
 	}
 	return permissions.ModeDefault
@@ -150,13 +149,13 @@ func (a *App) HasProviderAuth(provider string) bool {
 	if provider == "" {
 		return false
 	}
-	if p, ok := ai.Presets[provider]; ok && p.NoAuth {
-		return true
-	}
-	if cp, ok := a.Cfg.Providers[provider]; ok && cp != nil {
-		if cp.Disabled {
+	if a.Cfg != nil {
+		if cp, ok := a.Cfg.Providers[provider]; ok && cp != nil && cp.Disabled {
 			return false
 		}
+	}
+	if p, ok := ai.Presets[provider]; ok && p.NoAuth {
+		return true
 	}
 	auth, path := a.cachedAuth()
 	return config.ResolveKey(provider, a.Cfg, auth, path).Key != ""
@@ -214,7 +213,8 @@ func providerDisplayName(name string) string {
 		if len(name) == 0 {
 			return ""
 		}
-		return strings.ToUpper(name[:1]) + name[1:]
+		r, size := utf8.DecodeRuneInString(name)
+		return string(unicode.ToUpper(r)) + name[size:]
 	}
 }
 
