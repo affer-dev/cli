@@ -963,3 +963,85 @@ func TestCompletionScriptsAndHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestModelsAndConfigHelp(t *testing.T) {
+	for _, helpFlag := range []string{"-h", "--help"} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"models", helpFlag})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("models %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
+		}
+		if !strings.Contains(out.String(), "usage: affer models") {
+			t.Fatalf("models %s missing usage text: %q", helpFlag, out.String())
+		}
+	}
+	for _, helpFlag := range []string{"-h", "--help"} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"config", helpFlag})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("config %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
+		}
+		if !strings.Contains(out.String(), "usage: affer config") {
+			t.Fatalf("config %s missing usage text: %q", helpFlag, out.String())
+		}
+	}
+}
+
+func TestModelsEmptyJSONValid(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg-cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--data-dir", filepath.Join(tmp, "custom-data"),
+		"models", "--provider", "nonexistent", "--offline", "--json",
+	})
+	if code := c.Run(); code != ExitOK {
+		t.Fatalf("models --provider nonexistent --offline --json code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out.String()), &parsed); err != nil {
+		t.Fatalf("expected valid JSON object, got %q: %v", out.String(), err)
+	}
+	if len(parsed) != 0 {
+		t.Fatalf("expected empty JSON object, got %v", parsed)
+	}
+}
+
+func TestConfigLeadingGlobalFlagDispatchesSubcommand(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg-cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+
+	// Set a model value in the global config first.
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+			"config", "--global", "set", "model", "openai/gpt-5",
+		})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("config --global set model code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
+		}
+	}
+
+	// Now pass --global BEFORE the `get` subcommand and verify it dispatches to `get` rather than `list`.
+	{
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+			"config", "--global", "get", "model",
+		})
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("config --global get model code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
+		}
+		got := strings.TrimSpace(out.String())
+		want := `{"provider":"openai","id":"gpt-5"}`
+		if got != want {
+			t.Fatalf("config --global get model output=%q want %q", got, want)
+		}
+	}
+}

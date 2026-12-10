@@ -15,22 +15,23 @@ import (
 
 // cmdConfig implements `affer config` (get/set/list).
 func (c *CLI) cmdConfig(args []string) int {
-	sub := "list"
-	var rest []string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub = args[0]
-		rest = args[1:]
-	} else {
-		rest = args
-	}
+	sub := ""
 	global := false
 	var positional []string
 flagLoop:
-	for i := 0; i < len(rest); i++ {
-		a := rest[i]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer config [list|show|get <dot.path>|set <dot.path> <value>|schema] [--global]")
+			return ExitOK
 		case a == "--":
-			positional = append(positional, rest[i+1:]...)
+			rest := args[i+1:]
+			if sub == "" && len(rest) > 0 {
+				sub = rest[0]
+				rest = rest[1:]
+			}
+			positional = append(positional, rest...)
 			break flagLoop
 		case a == "--global":
 			global = true
@@ -38,8 +39,15 @@ flagLoop:
 			fmt.Fprintf(c.err(), "affer config: unknown flag %q\n", a)
 			return ExitUsage
 		default:
-			positional = append(positional, a)
+			if sub == "" {
+				sub = a
+			} else {
+				positional = append(positional, a)
+			}
 		}
+	}
+	if sub == "" {
+		sub = "list"
 	}
 
 	cfg, err := c.loadConfig()

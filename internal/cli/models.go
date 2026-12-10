@@ -24,6 +24,9 @@ func (c *CLI) cmdModels(args []string) int {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer models [--provider <name>] [--all] [--refresh] [--offline] [--json]")
+			return ExitOK
 		case a == "--provider":
 			if i+1 >= len(args) {
 				fmt.Fprintln(c.err(), "affer models: --provider requires a value")
@@ -66,11 +69,16 @@ func (c *CLI) cmdModels(args []string) int {
 		}
 	}
 	if provider == "" && !all {
+		if asJSON {
+			fmt.Fprintln(c.out(), "{}")
+			return ExitOK
+		}
 		fmt.Fprintln(c.out(), "no connected providers or configured model (use --provider, --all, or `affer auth login <provider>`)")
 		return ExitOK
 	}
 
-	catalog := ai.EffectiveCatalog(cfg.Data.Directory)
+	dataDir := c.effectiveDataDir(cfg)
+	catalog := ai.EffectiveCatalog(dataDir)
 	if catalog == nil {
 		catalog = map[string]schema.ModelPrice{}
 	}
@@ -102,7 +110,7 @@ func (c *CLI) cmdModels(args []string) int {
 		injectProviderModels(provider, cfg.Providers[provider], false)
 	}
 	if refresh && (cfg.Offline || c.Offline) && provider != "" {
-		baseURL := aiProviderConfig(provider, cfg.Providers[provider], cfg.Data.Directory).BaseURL
+		baseURL := aiProviderConfig(provider, cfg.Providers[provider], dataDir).BaseURL
 		if err := local.CheckEndpointAllowed(baseURL, true); err != nil {
 			fmt.Fprintf(c.err(), "affer models: --refresh blocked for remote provider %q: %v\n", provider, err)
 			return ExitError
@@ -110,7 +118,7 @@ func (c *CLI) cmdModels(args []string) int {
 	}
 	if refresh || len(catalog) == 0 {
 		fetched := c.fetchCatalog(cfg, provider)
-		if (refresh && (all || provider == "")) || local.IsLocalProvider(provider, aiProviderConfig(provider, cfg.Providers[provider], cfg.Data.Directory).BaseURL) {
+		if (refresh && (all || provider == "")) || local.IsLocalProvider(provider, aiProviderConfig(provider, cfg.Providers[provider], dataDir).BaseURL) {
 			if probed := c.probeLocalCatalog(cfg, provider); len(probed) > 0 {
 				if fetched == nil {
 					fetched = map[string]schema.ModelPrice{}
@@ -125,7 +133,7 @@ func (c *CLI) cmdModels(args []string) int {
 			// records so refresh cannot erase authoritative builtin/cache data or
 			// turn a known paid model into a free one.
 			catalog = ai.MergeCatalog(catalog, fetched)
-			_ = ai.SaveCatalog(cfg.Data.Directory, catalog)
+			_ = ai.SaveCatalog(dataDir, catalog)
 		}
 	}
 
@@ -143,6 +151,10 @@ func (c *CLI) cmdModels(args []string) int {
 	}
 	sort.Strings(keys)
 	if len(keys) == 0 {
+		if asJSON {
+			fmt.Fprintln(c.out(), "{}")
+			return ExitOK
+		}
 		fmt.Fprintf(c.out(), "no models for provider %q in catalog\n", provider)
 		return ExitOK
 	}
@@ -179,7 +191,7 @@ func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schem
 	if cfg != nil {
 		provCfg = cfg.Providers[provider]
 	}
-	aiCfg := aiProviderConfig(provider, provCfg)
+	aiCfg := aiProviderConfig(provider, provCfg, c.effectiveDataDir(cfg))
 	if err := local.CheckEndpointAllowed(aiCfg.BaseURL, c.Offline || (cfg != nil && cfg.Offline)); err != nil {
 		return nil
 	}
