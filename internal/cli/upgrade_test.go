@@ -132,21 +132,55 @@ func TestParseSemverAndCompareStrictPrereleaseAndBuild(t *testing.T) {
 }
 
 func TestCmdUpgradeHandlesBetaVersion(t *testing.T) {
+	tag := "v1.2.3"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"tag_name":"v1.2.3"}`))
+		_, _ = w.Write([]byte(`{"tag_name":"` + tag + `"}`))
 	}))
 	defer srv.Close()
 	old := githubAPIBase
 	githubAPIBase = srv.URL
 	defer func() { githubAPIBase = old }()
 
-	var out, errBuf bytes.Buffer
-	c := &CLI{Stdout: &out, Stderr: &errBuf}
-	code := c.cmdUpgrade([]string{"--check"})
-	if code != ExitOK {
-		t.Fatalf("cmdUpgrade(--check) = %d, want ExitOK; stderr=%q", code, errBuf.String())
+	// --check against a newer semver release
+	{
+		var out, errBuf bytes.Buffer
+		c := &CLI{Stdout: &out, Stderr: &errBuf}
+		code := c.cmdUpgrade([]string{"--check"})
+		if code != ExitOK {
+			t.Fatalf("cmdUpgrade(--check) = %d, want ExitOK; stderr=%q", code, errBuf.String())
+		}
+		want := "update available: " + Version + " -> 1.2.3"
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("cmdUpgrade(--check) stdout = %q, want %q", out.String(), want)
+		}
 	}
-	if !strings.Contains(out.String(), "update available: beta -> 1.2.3") {
-		t.Fatalf("cmdUpgrade(--check) stdout = %q, want update available: beta -> 1.2.3", out.String())
+
+	// Default output (without --check) includes afference CLI name
+	{
+		var out, errBuf bytes.Buffer
+		c := &CLI{Stdout: &out, Stderr: &errBuf}
+		code := c.cmdUpgrade(nil)
+		if code != ExitOK {
+			t.Fatalf("cmdUpgrade(nil) = %d, want ExitOK; stderr=%q", code, errBuf.String())
+		}
+		want := "update available: afference " + Version + " -> 1.2.3"
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("cmdUpgrade(nil) stdout = %q, want %q", out.String(), want)
+		}
+	}
+
+	// Identical tag reports up to date
+	tag = "v" + Version
+	{
+		var out, errBuf bytes.Buffer
+		c := &CLI{Stdout: &out, Stderr: &errBuf}
+		code := c.cmdUpgrade([]string{"--check"})
+		if code != ExitOK {
+			t.Fatalf("cmdUpgrade(same) = %d, want ExitOK; stderr=%q", code, errBuf.String())
+		}
+		want := "afference " + Version + " is up to date"
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("cmdUpgrade(same) stdout = %q, want %q", out.String(), want)
+		}
 	}
 }

@@ -55,7 +55,7 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		fmt.Fprintf(c.out(), "update available: %s -> %s\n", Version, latest)
 		return ExitOK
 	}
-	fmt.Fprintf(c.out(), "update available: affer %s -> %s\n", Version, latest)
+	fmt.Fprintf(c.out(), "update available: afference %s -> %s\n", Version, latest)
 	fmt.Fprintln(c.out(), "download the new release from https://github.com/affer-dev/affer-cli/releases/latest")
 	return ExitOK
 }

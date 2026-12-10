@@ -156,7 +156,7 @@ func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	th := NewTheme(builtinPalettes["affer"], true)
 	out := RenderBanner(BannerInfo{
 		AppName: "afference",
-		Version: "beta",
+		Version: "0.1-beta",
 		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/ernie-5.5-flash-preview:free",
 		Cwd:     `C:\Users\devuser`,

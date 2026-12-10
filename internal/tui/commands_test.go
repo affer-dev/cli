@@ -240,7 +240,7 @@ func TestModelExitScrollShiftTabAndAsk(t *testing.T) {
 	if m.scrollOffset != m.maxScroll() || m.maxScroll() == 0 {
 		t.Fatalf("scroll did not clamp cleanly: offset=%d max=%d", m.scrollOffset, m.maxScroll())
 	}
-	if !strings.Contains(m.View(), "afference "+appVersion) {
+	if !strings.Contains(m.View(), "afference v"+appVersion) {
 		t.Fatal("welcome header disappeared when scrolled to top")
 	}
 	// Scrolling back down resets cleanly to 0.
