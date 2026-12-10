@@ -307,10 +307,14 @@ func rolloutPayloadToPart(ptID string, p rollout.ResponseItemPayload, nowMs int6
 		return schema.Part{ID: ptID, Type: schema.PartReasoning, Text: p.Content, Time: nowMs}
 	case "tool_call":
 		var parsedArgs any
+		var invalidArgs string
 		if p.Input != "" {
-			_ = json.Unmarshal([]byte(p.Input), &parsedArgs)
+			if err := json.Unmarshal([]byte(p.Input), &parsedArgs); err != nil {
+				parsedArgs = nil
+				invalidArgs = p.Input
+			}
 		}
-		return schema.Part{ID: ptID, Type: schema.PartToolCall, CallID: p.CallID, Tool: p.Name, Args: parsedArgs, Time: nowMs}
+		return schema.Part{ID: ptID, Type: schema.PartToolCall, CallID: p.CallID, Tool: p.Name, Args: parsedArgs, InvalidArgs: invalidArgs, Time: nowMs}
 	case "tool_result":
 		return schema.Part{ID: ptID, Type: schema.PartToolResult, CallID: p.CallID, Tool: p.Name, Output: p.Output, IsError: p.IsError, Time: nowMs}
 	case "attachment":

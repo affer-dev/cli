@@ -36,6 +36,7 @@ func (s *Store) BackfillFromRollouts() (*schema.BackfillReport, error) {
 	all := append(active, archived...)
 	report.SessionsScanned = len(all)
 
+	var errs []error
 	for _, dr := range all {
 		id := dr.SessionID
 		if id == "" {
@@ -69,7 +70,7 @@ func (s *Store) BackfillFromRollouts() (*schema.BackfillReport, error) {
 				archVal = 1
 				archAt = now
 			}
-			_, insErr := s.db.Exec(
+			res, insErr := s.db.Exec(
 				`INSERT OR IGNORE INTO sessions (
 					id, parent_id, title, project_dir, time_created, time_updated,
 					parent_session_id, summary_message_id, model,
@@ -92,39 +93,55 @@ func (s *Store) BackfillFromRollouts() (*schema.BackfillReport, error) {
 			if insErr != nil {
 				return nil, insErr
 			}
-			imported = true
-			report.SessionsImported++
-			report.SessionIDs = append(report.SessionIDs, id)
+			if n, _ := res.RowsAffected(); n > 0 {
+				imported = true
+				report.SessionsImported++
+				report.SessionIDs = append(report.SessionIDs, id)
+			}
 		} else {
 			archVal := 0
 			if dr.Archived {
 				archVal = 1
 			}
 			if existing.RolloutPath != dr.Path || existing.Archived != dr.Archived {
-				_, _ = s.db.Exec(
+				if _, updErr := s.db.Exec(
 					`UPDATE sessions SET rollout_path = ?, archived = ?, history_mode = 'paginated' WHERE id = ?`,
 					dr.Path, archVal, id,
-				)
+				); updErr != nil {
+					errs = append(errs, fmt.Errorf("session %s update: %w", id, updErr))
+				}
 			}
 		}
 
 		st, projErr := s.ProjectSession(id)
-		if projErr == nil && st != nil {
+		if projErr != nil {
+			errs = append(errs, fmt.Errorf("session %s project: %w", id, projErr))
+		} else if st != nil {
 			report.TurnsProjected += st.TotalTurns
 			report.ItemsProjected += st.TotalItems
 		}
 
 		var msgCount int64
-		_ = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, id).Scan(&msgCount)
-		if msgCount == 0 && (imported || st != nil) {
-			_ = s.rebuildMessagesFromRollout(id, dr.Path)
+		if cntErr := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, id).Scan(&msgCount); cntErr != nil {
+			errs = append(errs, fmt.Errorf("session %s count messages: %w", id, cntErr))
+		} else if msgCount == 0 && (imported || st != nil) {
+			if rebErr := s.rebuildMessagesFromRollout(id, dr.Path); rebErr != nil {
+				errs = append(errs, fmt.Errorf("session %s rebuild messages: %w", id, rebErr))
+			}
 		}
 	}
 
+	lastErrStr := ""
+	var joinedErr error
+	if len(errs) > 0 {
+		report.Status = "partial"
+		joinedErr = errors.Join(errs...)
+		lastErrStr = joinedErr.Error()
+	}
 	now := time.Now().UnixMilli()
 	_, _ = s.db.Exec(
 		`INSERT INTO backfill_state (id, status, last_run_at, sessions_scanned, sessions_imported, turns_projected, items_projected, last_error)
-		 VALUES (1, 'complete', ?, ?, ?, ?, ?, '')
+		 VALUES (1, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 			status = excluded.status,
 			last_run_at = excluded.last_run_at,
@@ -132,10 +149,10 @@ func (s *Store) BackfillFromRollouts() (*schema.BackfillReport, error) {
 			sessions_imported = excluded.sessions_imported,
 			turns_projected = excluded.turns_projected,
 			items_projected = excluded.items_projected,
-			last_error = ''`,
-		now, report.SessionsScanned, report.SessionsImported, report.TurnsProjected, report.ItemsProjected,
+			last_error = excluded.last_error`,
+		report.Status, now, report.SessionsScanned, report.SessionsImported, report.TurnsProjected, report.ItemsProjected, lastErrStr,
 	)
-	return report, nil
+	return report, joinedErr
 }
 
 func (s *Store) rebuildMessagesFromRollout(sessionID, rolloutPath string) error {
@@ -188,10 +205,14 @@ func (s *Store) rebuildMessagesFromRollout(sessionID, rolloutPath string) error 
 			pt = schema.Part{ID: ptID, Type: schema.PartReasoning, Text: p.Content, Time: nowMs}
 		case "tool_call":
 			var parsedArgs any
+			var invalidArgs string
 			if p.Input != "" {
-				_ = json.Unmarshal([]byte(p.Input), &parsedArgs)
+				if err := json.Unmarshal([]byte(p.Input), &parsedArgs); err != nil {
+					parsedArgs = nil
+					invalidArgs = p.Input
+				}
 			}
-			pt = schema.Part{ID: ptID, Type: schema.PartToolCall, CallID: p.CallID, Tool: p.Name, Args: parsedArgs, Time: nowMs}
+			pt = schema.Part{ID: ptID, Type: schema.PartToolCall, CallID: p.CallID, Tool: p.Name, Args: parsedArgs, InvalidArgs: invalidArgs, Time: nowMs}
 		case "tool_result":
 			pt = schema.Part{ID: ptID, Type: schema.PartToolResult, CallID: p.CallID, Tool: p.Name, Output: p.Output, IsError: p.IsError, Time: nowMs}
 		case "attachment":
