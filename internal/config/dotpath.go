@@ -39,6 +39,9 @@ func Get(cfg *Config, dotPath string) (any, bool) {
 			return nil, false
 		}
 	}
+	if !v.CanInterface() {
+		return nil, false
+	}
 	return v.Interface(), true
 }
 
@@ -66,7 +69,11 @@ func navigateStep(v reflect.Value, seg string) reflect.Value {
 		if v.IsNil() {
 			return reflect.Value{}
 		}
-		return v.MapIndex(reflect.ValueOf(seg).Convert(v.Type().Key()))
+		keyVal := reflect.ValueOf(seg)
+		if !keyVal.Type().ConvertibleTo(v.Type().Key()) {
+			return reflect.Value{}
+		}
+		return v.MapIndex(keyVal.Convert(v.Type().Key()))
 	case reflect.Slice:
 		idx, err := strconv.Atoi(seg)
 		if err != nil || idx < 0 || idx >= v.Len() {
@@ -86,11 +93,14 @@ func structFieldByJSONTag(v reflect.Value, name string) (reflect.Value, bool) {
 	t := v.Type()
 	for i := 0; i < t.NumField(); i++ {
 		tag := t.Field(i).Tag.Get("json")
-		if tag == "" {
+		if tag == "" || tag == "-" {
 			continue
 		}
 		if comma := strings.Index(tag, ","); comma >= 0 {
 			tag = tag[:comma]
+		}
+		if tag == "" {
+			continue
 		}
 		if tag == name {
 			return v.Field(i), true
