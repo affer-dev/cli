@@ -415,6 +415,11 @@ func buildUntrackedDiffFile(root, relPath string) DiffFile {
 	if err != nil {
 		return f
 	}
+	if len(data) > maxReadBytes {
+		f.Binary = true
+		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: fmt.Sprintf("large untracked file (>%d bytes)", maxReadBytes)}}
+		return f
+	}
 	text, err := tools.DecodeText(data)
 	if err != nil {
 		f.Binary = true
@@ -494,10 +499,10 @@ func parseUnifiedDiff(raw string) []DiffFile {
 		case !inHunk && (strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "index ") || strings.HasPrefix(ln, "similarity ") || strings.HasPrefix(ln, "old mode") || strings.HasPrefix(ln, "new mode")):
 			continue
 		case !inHunk && strings.HasPrefix(ln, "+++ "):
-			p := strings.TrimSpace(strings.TrimPrefix(ln, "+++ "))
+			p := unquoteGitPath(strings.TrimSpace(strings.TrimPrefix(ln, "+++ ")))
 			p = strings.TrimPrefix(p, "b/")
 			if p != "" && p != "/dev/null" {
-				cur.Path = unquoteGitPath(p)
+				cur.Path = p
 			}
 		case !inHunk && strings.HasPrefix(ln, "Binary files "):
 			cur.Binary = true
@@ -544,7 +549,11 @@ func parseDiffGitHeader(ln string) (aPath, bPath string) {
 
 func parseHunkHeader(ln string) (oldStart, newStart int) {
 	// Format: @@ -oldStart,oldLen +newStart,newLen @@ optional context
-	fields := strings.Fields(ln)
+	rest := strings.TrimPrefix(ln, "@@")
+	if idx := strings.Index(rest, "@@"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	fields := strings.Fields(rest)
 	for _, f := range fields {
 		if strings.HasPrefix(f, "-") && len(f) > 1 {
 			n, _, _ := strings.Cut(f[1:], ",")

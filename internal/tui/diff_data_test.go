@@ -99,3 +99,35 @@ func TestTrimIncompleteTrailingUTF8(t *testing.T) {
 		t.Fatalf("full valid UTF-8 altered: %q", got)
 	}
 }
+
+func TestParseHunkHeaderIgnoresTrailingContextTokens(t *testing.T) {
+	oldStart, newStart := parseHunkHeader("@@ -42,5 +50,7 @@ func calc(x int) // -1 +2 -foo +bar")
+	if oldStart != 42 || newStart != 50 {
+		t.Fatalf("parseHunkHeader = (%d, %d), want (42, 50)", oldStart, newStart)
+	}
+	oldStart, newStart = parseHunkHeader("@@ -10,3 +12,4 @@ -flag +other")
+	if oldStart != 10 || newStart != 12 {
+		t.Fatalf("parseHunkHeader(-flag) = (%d, %d), want (10, 12)", oldStart, newStart)
+	}
+}
+
+func TestParseUnifiedDiffQuotedPlusPlusPlusPath(t *testing.T) {
+	diff := strings.Join([]string{
+		`diff --git "a/dir/tab\tfile.go" "b/dir/tab\tfile.go"`,
+		`index 1111111..2222222 100644`,
+		`--- "a/dir/tab\tfile.go"`,
+		`+++ "b/dir/tab\tfile.go"`,
+		`@@ -1,2 +1,2 @@`,
+		`-old`,
+		`+new`,
+	}, "\n")
+
+	files := parseUnifiedDiff(diff)
+	if len(files) != 1 {
+		t.Fatalf("parseUnifiedDiff len = %d, want 1", len(files))
+	}
+	want := "dir/tab\tfile.go"
+	if files[0].Path != want {
+		t.Fatalf("Path = %q, want %q", files[0].Path, want)
+	}
+}
