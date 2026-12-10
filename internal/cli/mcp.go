@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/local"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/procenv"
@@ -28,6 +29,9 @@ func (c *CLI) cmdMCP(args []string) int {
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
+	case "-h", "--help":
+		fmt.Fprintln(c.out(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]")
+		return ExitOK
 	case "list":
 		return c.mcpList(rest)
 	case "add":
@@ -68,9 +72,17 @@ func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig
 }
 
 func (c *CLI) mcpList(args []string) int {
-	if len(args) > 0 {
-		fmt.Fprintf(c.err(), "affer mcp list: unexpected argument %q\n", args[0])
-		return ExitUsage
+	for _, a := range args {
+		switch a {
+		case "-h", "--help":
+			fmt.Fprintln(c.out(), "usage: affer mcp list [--offline]")
+			return ExitOK
+		case "--offline":
+			c.Offline = true
+		default:
+			fmt.Fprintf(c.err(), "affer mcp list: unexpected argument %q\n", a)
+			return ExitUsage
+		}
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
@@ -89,6 +101,12 @@ func (c *CLI) mcpList(args []string) int {
 		if mc.Disabled {
 			fmt.Fprintf(c.out(), "%s  %s  disabled\n", name, mc.Transport)
 			continue
+		}
+		if (cfg.Offline || c.Offline) && (mc.Transport == "http" || mc.Transport == "sse") && mc.URL != "" {
+			if err := local.CheckEndpointAllowed(mc.URL, true); err != nil {
+				fmt.Fprintf(c.out(), "%s  %s  skipped (offline mode)\n", name, mc.Transport)
+				continue
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		conn, err := mcp.Connect(ctx, mc)
@@ -134,6 +152,9 @@ func (c *CLI) mcpAdd(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(c.out(), "usage: affer mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
+			return ExitOK
 		case key == "--transport":
 			v, ok := val("--transport")
 			if !ok {
@@ -233,6 +254,10 @@ func (c *CLI) mcpAdd(args []string) int {
 }
 
 func (c *CLI) mcpGet(args []string) int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(c.out(), "usage: affer mcp get <name>")
+		return ExitOK
+	}
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(c.err(), "usage: affer mcp get <name>")
 		return ExitUsage
@@ -257,6 +282,10 @@ func (c *CLI) mcpGet(args []string) int {
 }
 
 func (c *CLI) mcpRemove(args []string) int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(c.out(), "usage: affer mcp remove <name>")
+		return ExitOK
+	}
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
 		fmt.Fprintln(c.err(), "usage: affer mcp remove <name>")
 		return ExitUsage
@@ -607,6 +636,10 @@ func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 // stdio MCP server: bytes on stdin are forwarded verbatim to the server
 // process and its stdout is forwarded back.
 func (c *CLI) mcpServeProxy(args []string) int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(c.out(), "usage: affer mcp serve-proxy <name>")
+		return ExitOK
+	}
 	if len(args) == 0 {
 		fmt.Fprintln(c.err(), "usage: affer mcp serve-proxy <name>")
 		return ExitUsage

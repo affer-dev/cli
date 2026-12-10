@@ -1107,3 +1107,68 @@ func TestAuthHelpAndFlagValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPHelpAndOfflineList(t *testing.T) {
+	for _, args := range [][]string{
+		{"mcp", "-h"},
+		{"mcp", "--help"},
+		{"mcp", "list", "-h"},
+		{"mcp", "list", "--help"},
+	} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, args)
+		if code := c.Run(); code != ExitOK {
+			t.Fatalf("Run(%v) code=%d want %d (out=%q err=%q)", args, code, ExitOK, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), "usage: affer mcp") {
+			t.Fatalf("Run(%v) stdout=%q want usage text", args, out.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-h"}, "usage: affer mcp"},
+		{[]string{"--help"}, "usage: affer mcp"},
+		{[]string{"list", "-h"}, "usage: affer mcp list"},
+		{[]string{"list", "--help"}, "usage: affer mcp list"},
+		{[]string{"add", "--help"}, "usage: affer mcp add"},
+		{[]string{"get", "--help"}, "usage: affer mcp get"},
+		{[]string{"remove", "--help"}, "usage: affer mcp remove"},
+		{[]string{"serve-proxy", "--help"}, "usage: affer mcp serve-proxy"},
+	} {
+		var out, errOut strings.Builder
+		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, nil)
+		if code := c.cmdMCP(tc.args); code != ExitOK {
+			t.Fatalf("cmdMCP(%v) code=%d want %d (out=%q err=%q)", tc.args, code, ExitOK, out.String(), errOut.String())
+		}
+		if !strings.Contains(out.String(), tc.want) {
+			t.Fatalf("cmdMCP(%v) stdout=%q want substring %q", tc.args, out.String(), tc.want)
+		}
+	}
+
+	// Remote HTTP MCP server must be skipped under --offline without attempting network connection.
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg-cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
+
+	cfgPath := filepath.Join(tmp, "custom.json")
+	cfgBody := `{"mcpServers":{"remote":{"transport":"http","url":"https://example.invalid/mcp"}}}`
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--offline", "--config", cfgPath, "mcp", "list",
+	})
+	if code := c.Run(); code != ExitOK {
+		t.Fatalf("affer --offline mcp list code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "skipped (offline mode)") {
+		t.Fatalf("affer --offline mcp list stdout=%q want %q", out.String(), "skipped (offline mode)")
+	}
+}
