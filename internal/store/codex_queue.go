@@ -94,13 +94,13 @@ func (s *Store) ListQueue(sessionID, status string) ([]*schema.QueuedItem, error
 	if status != "" {
 		rows, err = s.db.Query(
 			`SELECT id, session_id, prompt, mode, status, revision, created_at, dispatched_at
-			 FROM queued_items WHERE session_id = ? AND status = ? ORDER BY created_at ASC`,
+			 FROM queued_items WHERE session_id = ? AND status = ? ORDER BY created_at ASC, revision ASC, rowid ASC`,
 			sessionID, status,
 		)
 	} else {
 		rows, err = s.db.Query(
 			`SELECT id, session_id, prompt, mode, status, revision, created_at, dispatched_at
-			 FROM queued_items WHERE session_id = ? ORDER BY created_at ASC`,
+			 FROM queued_items WHERE session_id = ? ORDER BY created_at ASC, revision ASC, rowid ASC`,
 			sessionID,
 		)
 	}
@@ -131,7 +131,7 @@ func (s *Store) PopQueuedItem(sessionID string) (*schema.QueuedItem, error) {
 	var qi schema.QueuedItem
 	err = tx.QueryRow(
 		`SELECT id, session_id, prompt, mode, status, revision, created_at, dispatched_at
-		 FROM queued_items WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC LIMIT 1`,
+		 FROM queued_items WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC, revision ASC, rowid ASC LIMIT 1`,
 		sessionID,
 	).Scan(&qi.ID, &qi.SessionID, &qi.Prompt, &qi.Mode, &qi.Status, &qi.Revision, &qi.CreatedAt, &qi.DispatchedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -162,7 +162,7 @@ func (s *Store) PopQueuedItem(sessionID string) (*schema.QueuedItem, error) {
 
 // MarkQueuedDone marks a dispatched queued item as completed.
 func (s *Store) MarkQueuedDone(itemID string) error {
-	_, err := s.db.Exec(`UPDATE queued_items SET status = 'done' WHERE id = ?`, itemID)
+	_, err := s.db.Exec(`UPDATE queued_items SET status = 'done' WHERE id = ? AND status = 'dispatched'`, itemID)
 	return err
 }
 
@@ -175,11 +175,15 @@ func (s *Store) CancelQueuedItem(itemID string) error {
 	defer tx.Rollback()
 	var sessID string
 	_ = tx.QueryRow(`SELECT session_id FROM queued_items WHERE id = ?`, itemID).Scan(&sessID)
-	if _, err := tx.Exec(`UPDATE queued_items SET status = 'cancelled' WHERE id = ? AND status = 'pending'`, itemID); err != nil {
+	res, err := tx.Exec(`UPDATE queued_items SET status = 'cancelled' WHERE id = ? AND status = 'pending'`, itemID)
+	if err != nil {
 		return err
 	}
-	if sessID != "" {
-		_, _ = bumpQueueRevisionTx(tx, sessID)
+	n, _ := res.RowsAffected()
+	if n > 0 && sessID != "" {
+		if _, err := bumpQueueRevisionTx(tx, sessID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -197,7 +201,9 @@ func (s *Store) ClearQueue(sessionID string) (int64, error) {
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
-		_, _ = bumpQueueRevisionTx(tx, sessionID)
+		if _, err := bumpQueueRevisionTx(tx, sessionID); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
