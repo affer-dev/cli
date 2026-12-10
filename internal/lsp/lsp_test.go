@@ -499,3 +499,113 @@ func TestNormalizeToRelAndRelPathDotDotDirName(t *testing.T) {
 		t.Fatalf("relPath(%q) = %q, want %q", outside, got, filepath.ToSlash(outside))
 	}
 }
+
+type recordingWriteCloser struct {
+	mu     sync.Mutex
+	closed bool
+	writes int
+}
+
+func (r *recordingWriteCloser) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, errors.New("write after close")
+	}
+	r.writes++
+	return len(p), nil
+}
+
+func (r *recordingWriteCloser) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	return nil
+}
+
+func TestConnCloseConcurrentWriteSafety(t *testing.T) {
+	for iter := 0; iter < 20; iter++ {
+		rec := &recordingWriteCloser{}
+		c := &Conn{
+			stdin:       rec,
+			pending:     map[int64]chan rpcResult{},
+			openedUris:  map[string]bool{},
+			docVersions: map[string]int{},
+			closedCh:    make(chan struct{}),
+		}
+
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = c.notify("test/ping", map[string]any{"ok": true})
+				c.sendServerReplyAsync([]byte(`{"jsonrpc":"2.0","id":1,"result":null}`))
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+				_, _ = c.rpc(ctx, "test/echo", map[string]any{"x": 1})
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.Close()
+		}()
+		wg.Wait()
+
+		// Subsequent writeFrame after Close must see nil stdin and return error without panicking.
+		if err := c.writeFrame([]byte(`{}`)); err == nil {
+			t.Fatal("writeFrame after Close should fail")
+		}
+	}
+
+	// Minimal Conn with nil closedCh and nil stdin closes cleanly without panicking.
+	minimal := &Conn{}
+	if err := minimal.Close(); err != nil {
+		t.Fatalf("minimal Close: %v", err)
+	}
+}
+
+func TestRPCCanceledContextDoesNotWrite(t *testing.T) {
+	rec := &recordingWriteCloser{}
+	c := &Conn{
+		stdin:    rec,
+		pending:  map[int64]chan rpcResult{},
+		closedCh: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := c.rpc(ctx, "test/echo", map[string]any{"x": 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rpc(canceled) error = %v, want context.Canceled", err)
+	}
+	rec.mu.Lock()
+	writes := rec.writes
+	rec.mu.Unlock()
+	if writes != 0 {
+		t.Fatalf("rpc(canceled) wrote %d times to stdin, want 0", writes)
+	}
+}
+
+func TestRPCAndNotifyUnmarshalableParamsRejected(t *testing.T) {
+	rec := &recordingWriteCloser{}
+	c := &Conn{
+		stdin:    rec,
+		pending:  map[int64]chan rpcResult{},
+		closedCh: make(chan struct{}),
+	}
+	badParams := map[string]any{"bad": make(chan int)}
+
+	if _, err := c.rpc(context.Background(), "test/bad", badParams); err == nil {
+		t.Fatal("rpc with unmarshalable params should fail")
+	}
+	if err := c.notify("test/bad", badParams); err == nil {
+		t.Fatal("notify with unmarshalable params should fail")
+	}
+	rec.mu.Lock()
+	writes := rec.writes
+	rec.mu.Unlock()
+	if writes != 0 {
+		t.Fatalf("unmarshalable rpc/notify wrote %d times to stdin, want 0", writes)
+	}
+}

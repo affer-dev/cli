@@ -374,7 +374,10 @@ func (c *Conn) dispatch(body []byte) {
 }
 
 func (c *Conn) sendServerReplyAsync(reply []byte) {
-	if c.stdin == nil {
+	c.writeMu.Lock()
+	hasStdin := c.stdin != nil
+	c.writeMu.Unlock()
+	if !hasStdin {
 		return
 	}
 	go func() {
@@ -483,12 +486,18 @@ func (c *Conn) nextID() int64 {
 }
 
 func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	id := c.nextID()
 	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
 		req["params"] = params
 	}
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal rpc %s: %w", method, err)
+	}
 	ch := make(chan rpcResult, 1)
 	c.pendMu.Lock()
 	if c.closed {
@@ -499,6 +508,9 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 		rerr := c.readErr
 		c.pendMu.Unlock()
 		return nil, c.withStderr(rerr, true)
+	}
+	if c.pending == nil {
+		c.pending = map[int64]chan rpcResult{}
 	}
 	c.pending[id] = ch
 	c.pendMu.Unlock()
@@ -517,6 +529,11 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 			return nil, r.err
 		}
 		return r.result, nil
+	case <-c.closedCh:
+		c.pendMu.Lock()
+		delete(c.pending, id)
+		c.pendMu.Unlock()
+		return nil, fmt.Errorf("connection closed")
 	case <-ctx.Done():
 		c.pendMu.Lock()
 		delete(c.pending, id)
@@ -529,6 +546,9 @@ func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMess
 func (c *Conn) writeFrame(body []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.stdin == nil {
+		return fmt.Errorf("connection closed")
+	}
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))
 	if _, err := c.stdin.Write([]byte(header)); err != nil {
 		return err
@@ -549,7 +569,10 @@ func (c *Conn) notify(method string, params any) error {
 		return c.withStderr(rerr, true)
 	}
 	c.pendMu.Unlock()
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	if err != nil {
+		return fmt.Errorf("marshal notify %s: %w", method, err)
+	}
 	if err := c.writeFrame(body); err != nil {
 		return c.withStderr(err, true)
 	}
@@ -733,21 +756,31 @@ func (c *Conn) Close() error {
 		delete(c.pending, id)
 	}
 	c.pendMu.Unlock()
-	close(c.closedCh)
+	if c.closedCh != nil {
+		close(c.closedCh)
+	}
 	// Clear open-document state.
 	c.docMu.Lock()
 	c.openedUris = map[string]bool{}
 	c.docVersions = map[string]int{}
 	c.docMu.Unlock()
 	// Best-effort shutdown/exit handshake (guarded safely against concurrent closes).
-	if c.stdin != nil {
+	c.writeMu.Lock()
+	hasStdin := c.stdin != nil
+	c.writeMu.Unlock()
+	if hasStdin {
 		id := c.nextID()
-		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": nil})
-		_ = c.writeFrame(body)
-		exitBody, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "exit", "params": nil})
-		_ = c.writeFrame(exitBody)
+		if body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": nil}); err == nil {
+			_ = c.writeFrame(body)
+		}
+		if exitBody, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "exit", "params": nil}); err == nil {
+			_ = c.writeFrame(exitBody)
+		}
 		c.writeMu.Lock()
-		_ = c.stdin.Close()
+		if c.stdin != nil {
+			_ = c.stdin.Close()
+			c.stdin = nil
+		}
 		c.writeMu.Unlock()
 	}
 	var err error
