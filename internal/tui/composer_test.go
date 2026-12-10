@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/affer-dev/affer/internal/permissions"
 )
 
 func TestMoveInputVerticalUnicodeSoftWrapAndClamp(t *testing.T) {
@@ -107,5 +109,81 @@ func BenchmarkMoveInputVertical(b *testing.B) {
 		m.verticalInput = false
 		m.moveInputVertical(1)
 		m.moveInputVertical(-1)
+	}
+}
+
+func TestInputRowsAndMoveInputVerticalCRLFAndCR(t *testing.T) {
+	text := "alpha\r\nbeta\rgamma\ndelta"
+	rows := inputRows(text, 40)
+	if len(rows) != 4 {
+		t.Fatalf("inputRows len = %d, want 4: %+v", len(rows), rows)
+	}
+	runes := []rune(text)
+	wantRows := []string{"alpha", "beta", "gamma", "delta"}
+	for i, want := range wantRows {
+		got := string(runes[rows[i].start:rows[i].end])
+		if got != want {
+			t.Fatalf("row[%d] = %q, want %q", i, got, want)
+		}
+	}
+
+	lines := visibleComposerLines(text, 0, 40)
+	if len(lines) != 4 {
+		t.Fatalf("visibleComposerLines len = %d, want 4: %q", len(lines), lines)
+	}
+	for i, ln := range lines {
+		if strings.ContainsAny(ln, "\r\n") {
+			t.Fatalf("visibleComposerLines[%d] leaked CR/LF: %q", i, ln)
+		}
+	}
+
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 40
+	m.app.Input = text
+	m.cursor = 2 // "al|pha"
+	if !m.moveInputVertical(1) {
+		t.Fatal("moveInputVertical(1) from alpha -> beta returned false")
+	}
+	if m.cursor != rows[1].start+2 {
+		t.Fatalf("cursor after down to beta = %d, want %d", m.cursor, rows[1].start+2)
+	}
+	if !m.moveInputVertical(1) {
+		t.Fatal("moveInputVertical(1) from beta -> gamma returned false")
+	}
+	if m.cursor != rows[2].start+2 {
+		t.Fatalf("cursor after down to gamma = %d, want %d", m.cursor, rows[2].start+2)
+	}
+	if !m.moveInputVertical(-1) {
+		t.Fatal("moveInputVertical(-1) from gamma -> beta returned false")
+	}
+	if m.cursor != rows[1].start+2 {
+		t.Fatalf("cursor after up to beta = %d, want %d", m.cursor, rows[1].start+2)
+	}
+}
+
+func TestFileMatchesDeniedDirBlockedBeforeOpen(t *testing.T) {
+	root := t.TempDir()
+	secretDir := filepath.Join(root, "secret")
+	if err := os.MkdirAll(secretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretDir, "keys.txt"), []byte("topsecret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &permissions.Engine{
+		Cfg: permissions.Config{
+			Root:  root,
+			Rules: permissions.Rules{Deny: []string{"Read(secret)", "Read(secret/**)"}},
+		},
+	}
+	app := &App{Root: root, VM: NewViewModel(), Theme: GetTheme("affer"), permEngine: eng}
+	m := newModel(app)
+	m.app.Input = "@secret/"
+	m.cursor = len([]rune(m.app.Input))
+
+	if matches := m.fileMatches(); len(matches) != 0 {
+		t.Fatalf("expected denied directory to return no matches, got %+v", matches)
 	}
 }

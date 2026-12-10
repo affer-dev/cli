@@ -19,7 +19,7 @@ func inputRows(text string, width int) []inputRow {
 	for g.Next() {
 		cluster := g.Str()
 		count := utf8.RuneCountInString(cluster)
-		if cluster == "\n" {
+		if cluster == "\n" || cluster == "\r\n" || cluster == "\r" {
 			rows = append(rows, inputRow{start, i})
 			i += count
 			start, cells = i, 0
@@ -200,6 +200,9 @@ func (m model) fileMatches() []slashMatch {
 	lookup := filepath.FromSlash(dir)
 	if !filepath.IsAbs(lookup) {
 		lookup = filepath.Join(m.app.Root, lookup)
+	}
+	if m.app.permEngine != nil && !m.app.permEngine.ReadPathAllowed(lookup) {
+		return nil
 	}
 	f, err := os.Open(lookup)
 	if err != nil {
