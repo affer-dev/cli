@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/schema"
@@ -321,5 +322,70 @@ func TestRenderWidthClampingAndBlankThinkingGuard(t *testing.T) {
 		if w := ansi.StringWidth(line); w > width {
 			t.Fatalf("footer line exceeds width %d (got %d): %q", width, w, line)
 		}
+	}
+}
+
+func TestApplyPollResultPreservesTailAndValidUTF8AtCap(t *testing.T) {
+	const maxPollBytes = 256 * 1024
+	vm := NewViewModel()
+	// Fill FullResult to exactly maxPollBytes using 3-byte UTF-8 runes + ASCII padding
+	// so the tail boundary lands in the middle of a multi-byte rune.
+	chunk := "日本語" // 9 bytes
+	full := strings.Repeat(chunk, maxPollBytes/len(chunk))
+	full += strings.Repeat("a", maxPollBytes-len(full))
+	if len(full) != maxPollBytes {
+		t.Fatalf("setup len = %d, want %d", len(full), maxPollBytes)
+	}
+
+	row := &ToolRow{FullResult: full}
+	newOut := "shell_1: running\nlatest poll output 日本語"
+	vm.applyPollResult(row, schema.AgentEvent{Output: newOut})
+
+	if row.FullResult == "" {
+		t.Fatal("applyPollResult wiped FullResult at cap")
+	}
+	if len(row.FullResult) > maxPollBytes {
+		t.Fatalf("FullResult len = %d exceeds cap %d", len(row.FullResult), maxPollBytes)
+	}
+	if !utf8.ValidString(row.FullResult) {
+		t.Fatal("FullResult contains invalid UTF-8 after tail truncation")
+	}
+	if !strings.HasSuffix(row.FullResult, newOut) {
+		t.Fatalf("FullResult missing newly appended poll output at tail")
+	}
+	if !strings.Contains(row.FullResult, "── poll ──") {
+		t.Fatalf("FullResult missing poll separator")
+	}
+}
+
+func TestTruncateNonPositiveNoPanic(t *testing.T) {
+	if got := truncate("hello", -1); got != "" {
+		t.Fatalf("truncate(-1) = %q, want empty", got)
+	}
+	if got := truncate("hello", 0); got != "" {
+		t.Fatalf("truncate(0) = %q, want empty", got)
+	}
+}
+
+func TestShortenPathMixedSlashesAndWindowsDriveCase(t *testing.T) {
+	if got := shortenPath(`c:/Users/Dev/proj/src\main.go`, `C:\Users\Dev\proj`); got != "src/main.go" {
+		t.Fatalf("shortenPath mixed Windows = %q, want src/main.go", got)
+	}
+	if got := shortenPath(`C:\Users\Dev\proj`, `c:/Users/Dev/proj/`); got != "." {
+		t.Fatalf("shortenPath exact root = %q, want .", got)
+	}
+	if got := shortenPath(`/home/dev/proj\pkg/a.go`, `/home/dev/proj`); got != "pkg/a.go" {
+		t.Fatalf("shortenPath mixed POSIX = %q, want pkg/a.go", got)
+	}
+}
+
+func TestPreviewLinesNormalizesCRLF(t *testing.T) {
+	got := previewLines("a\r\nb\r\n", 10)
+	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("previewLines(CRLF) = %#v, want [a b]", got)
+	}
+	gotCR := previewLines("x\ry\r", 10)
+	if len(gotCR) != 2 || gotCR[0] != "x" || gotCR[1] != "y" {
+		t.Fatalf("previewLines(CR) = %#v, want [x y]", gotCR)
 	}
 }

@@ -3,9 +3,11 @@ package tui
 import (
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -440,6 +442,9 @@ func previewLine(s string, max int) string {
 }
 
 func truncate(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	r := []rune(s)
 	if len(r) <= n {
 		return s
@@ -459,26 +464,18 @@ func (vm *ViewModel) applyPollResult(row *ToolRow, ev schema.AgentEvent) {
 		return
 	}
 	const maxPollBytes = 256 * 1024
-	add := ev.Output
-	if len(row.FullResult)+len(add) > maxPollBytes {
-		// Keep the tail: recent output matters most.
-		keep := maxPollBytes - len(row.FullResult)
-		if keep < 0 {
-			keep = 0
-		}
-		if keep > len(add) {
-			keep = len(add)
-		}
-		add = add[len(add)-keep:]
-		row.FullResult = ""
-	}
+	combined := ev.Output
 	if row.FullResult != "" {
-		row.FullResult += "\n── poll ──\n"
+		combined = row.FullResult + "\n── poll ──\n" + ev.Output
 	}
-	row.FullResult += add
-	if len(row.FullResult) > maxPollBytes {
-		row.FullResult = row.FullResult[len(row.FullResult)-maxPollBytes:]
+	if len(combined) > maxPollBytes {
+		start := len(combined) - maxPollBytes
+		for start < len(combined) && !utf8.RuneStart(combined[start]) {
+			start++
+		}
+		combined = combined[start:]
 	}
+	row.FullResult = combined
 	// Reflect the shell's liveness on the row glyph: "shell_N: running" keeps
 	// the spinner alive, "exited" settles it back to done.
 	if first := strings.TrimSpace(firstLine(ev.Output)); strings.HasSuffix(first, ": running") {
@@ -639,6 +636,10 @@ func toolSummary(tool string, args map[string]any, raw any, root string) string 
 	return shortArgs(raw)
 }
 
+func hasWinDrivePrefix(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
 // shortenPath makes an absolute tool path relative to the project root when
 // possible, strips quotes, and truncates overlong results.
 func shortenPath(p, root string) string {
@@ -646,19 +647,27 @@ func shortenPath(p, root string) string {
 	if p == "" {
 		return ""
 	}
+	p = strings.ReplaceAll(p, `\`, "/")
 	if root != "" {
-		r := strings.TrimRight(root, `/\`)
-		for _, sep := range []string{`\`, "/"} {
-			if strings.HasPrefix(p, r+sep) {
-				p = p[len(r)+1:]
-				break
+		r := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(root), `\`, "/"), "/")
+		if r != "" {
+			caseFold := runtime.GOOS == "windows" || (hasWinDrivePrefix(p) && hasWinDrivePrefix(r))
+			prefix := r + "/"
+			if caseFold {
+				if len(p) >= len(prefix) && strings.EqualFold(p[:len(prefix)], prefix) {
+					p = p[len(prefix):]
+				} else if strings.EqualFold(p, r) {
+					p = "."
+				}
+			} else {
+				if strings.HasPrefix(p, prefix) {
+					p = p[len(prefix):]
+				} else if p == r {
+					p = "."
+				}
 			}
 		}
-		if p == r {
-			p = "."
-		}
 	}
-	p = strings.ReplaceAll(p, `\`, "/")
 	return truncate(p, 80)
 }
 
@@ -667,6 +676,7 @@ func previewLines(s string, max int) []string {
 	if s == "" {
 		return nil
 	}
+	s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 	if len(lines) > max {
 		lines = lines[:max]
