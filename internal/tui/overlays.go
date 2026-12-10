@@ -1074,11 +1074,20 @@ func (m *model) moveModalIdx(delta int) {
 		curPos = 0
 	}
 	nextPos := curPos + delta
-	if nextPos < 0 {
-		nextPos = len(selectable) - 1
-	}
-	if nextPos >= len(selectable) {
-		nextPos = 0
+	if delta < -1 || delta > 1 {
+		if nextPos < 0 {
+			nextPos = 0
+		}
+		if nextPos >= len(selectable) {
+			nextPos = len(selectable) - 1
+		}
+	} else {
+		if nextPos < 0 {
+			nextPos = len(selectable) - 1
+		}
+		if nextPos >= len(selectable) {
+			nextPos = 0
+		}
 	}
 	m.modalIdx = selectable[nextPos]
 
@@ -1112,7 +1121,8 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "backspace":
 			if r := []rune(m.renameBuf); len(r) > 0 {
-				m.renameBuf = string(r[:len(r)-1])
+				prev := stepInputCursor(m.renameBuf, len(r), -1)
+				m.renameBuf = string(r[:prev])
 			}
 			return m, nil
 		default:
@@ -1125,13 +1135,16 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.modal == modalConnectKey {
 		switch msg.String() {
 		case "esc":
+			m.connectKeyBuf = ""
 			m.openModal(modalConnect)
 			return m, nil
 		case "ctrl+c":
+			m.connectKeyBuf = ""
 			m.closeModal(false)
 			return m, nil
 		case "enter":
 			key := strings.TrimSpace(m.connectKeyBuf)
+			m.connectKeyBuf = ""
 			prov := m.connectTarget
 			if key == "" {
 				m.app.Print("cancelled: empty API key")
@@ -1153,7 +1166,8 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, refreshCatalogCmd(m.app)
 		case "backspace":
 			if r := []rune(m.connectKeyBuf); len(r) > 0 {
-				m.connectKeyBuf = string(r[:len(r)-1])
+				prev := stepInputCursor(m.connectKeyBuf, len(r), -1)
+				m.connectKeyBuf = string(r[:prev])
 			}
 			return m, nil
 		default:
