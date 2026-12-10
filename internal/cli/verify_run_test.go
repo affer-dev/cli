@@ -63,7 +63,7 @@ func TestRunVerifyCmdPassAndFail(t *testing.T) {
 	}
 
 	code, stdout, stderr = run("echo bad >&2; exit 3")
-	if code != ExitError || !strings.Contains(stderr, "affer verify FAIL") || !strings.Contains(stderr, "bad") {
+	if code != ExitError || !strings.Contains(stderr, "afference verify FAIL") || !strings.Contains(stderr, "bad") {
 		t.Fatalf("expected FAIL + ExitError, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

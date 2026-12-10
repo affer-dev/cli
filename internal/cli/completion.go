@@ -5,11 +5,11 @@ import "fmt"
 // cmdCompletion emits shell completion scripts.
 func (c *CLI) cmdCompletion(args []string) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(c.out(), "usage: affer completion <bash|zsh|fish>")
+		fmt.Fprintln(c.out(), "usage: afference completion <bash|zsh|fish>")
 		return ExitOK
 	}
 	if len(args) != 1 {
-		fmt.Fprintln(c.err(), "usage: affer completion <bash|zsh|fish>")
+		fmt.Fprintln(c.err(), "usage: afference completion <bash|zsh|fish>")
 		return ExitUsage
 	}
 	switch args[0] {
@@ -20,20 +20,20 @@ func (c *CLI) cmdCompletion(args []string) int {
 	case "fish":
 		fmt.Fprint(c.out(), fishCompletion)
 	default:
-		fmt.Fprintf(c.err(), "affer completion: unknown shell %q (want bash|zsh|fish)\n", args[0])
+		fmt.Fprintf(c.err(), "afference completion: unknown shell %q (want bash|zsh|fish)\n", args[0])
 		return ExitUsage
 	}
 	return ExitOK
 }
 
-const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions models mcp auth config trust untrust telemetry doctor serve upgrade completion version help"
+const afferenceCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions models mcp auth config trust untrust telemetry doctor serve upgrade completion version help"
 
-const bashCompletion = `# affer bash completion
-_affer_completions() {
+const bashCompletion = `# afference bash completion
+_afference_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local prev="${COMP_WORDS[COMP_CWORD-1]}"
   if [[ $COMP_CWORD -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "` + afferCommands + `" -- "$cur") )
+    COMPREPLY=( $(compgen -W "` + afferenceCommands + `" -- "$cur") )
     return 0
   fi
   case "$prev" in
@@ -75,12 +75,12 @@ _affer_completions() {
       COMPREPLY=( $(compgen -W "--config --data-dir --offline --version --help" -- "$cur") ) ;;
   esac
 }
-complete -o default -F _affer_completions affer
+complete -o default -F _afference_completions affer
 `
 
-const zshCompletion = `#compdef affer
-# affer zsh completion
-_affer() {
+const zshCompletion = `#compdef afference
+# afference zsh completion
+_afference() {
   local -a commands
   commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions models mcp auth config trust untrust telemetry doctor serve upgrade completion version help)
   _arguments -C \
@@ -113,42 +113,42 @@ _affer() {
       esac ;;
   esac
 }
-compdef _affer affer
+compdef _afference affer
 `
 
-const fishCompletion = `# affer fish completion
-complete -c affer -n "__fish_use_subcommand" -a "` + afferCommands + `"
-complete -c affer -l config -d 'extra config path' -r
-complete -c affer -l data-dir -d 'override data directory' -r
-complete -c affer -l sandbox -d 'OS command sandbox mode' -r
-complete -c affer -l map-budget -d 'repo-map prompt token budget' -r
-complete -c affer -l offline -d 'strict offline mode (local runtimes only)'
-complete -c affer -l version -d 'print version'
-complete -c affer -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"
-complete -c affer -n "__fish_seen_subcommand_from models" -l provider -r
-complete -c affer -n "__fish_seen_subcommand_from models" -l all
-complete -c affer -n "__fish_seen_subcommand_from models" -l json
-complete -c affer -n "__fish_seen_subcommand_from models" -l refresh
-complete -c affer -n "__fish_seen_subcommand_from models" -l offline
-complete -c affer -n "__fish_seen_subcommand_from auth" -a "login logout status list"
-complete -c affer -n "__fish_seen_subcommand_from config" -a "get set list show schema"
-complete -c affer -n "__fish_seen_subcommand_from trust untrust" -l dir -r
-complete -c affer -n "__fish_seen_subcommand_from telemetry" -a "status enable disable stats inspect clear flush"
-complete -c affer -n "__fish_seen_subcommand_from doctor" -l json
-complete -c affer -n "__fish_seen_subcommand_from doctor" -l offline
-complete -c affer -n "__fish_seen_subcommand_from serve" -l port -r
-complete -c affer -n "__fish_seen_subcommand_from serve" -l sandbox -r
-complete -c affer -n "__fish_seen_subcommand_from serve" -l map-budget -r
-complete -c affer -n "__fish_seen_subcommand_from serve" -l offline
-complete -c affer -n "__fish_seen_subcommand_from upgrade" -l check
-complete -c affer -n "__fish_seen_subcommand_from upgrade" -l offline
-complete -c affer -n "__fish_seen_subcommand_from mcp" -a "list add remove get serve-proxy"
-complete -c affer -n "__fish_seen_subcommand_from mcp" -l header -r
-complete -c affer -n "__fish_seen_subcommand_from run" -l verify -r
-complete -c affer -n "__fish_seen_subcommand_from run" -l loop
-complete -c affer -n "__fish_seen_subcommand_from run" -l loop-max -r
-complete -c affer -n "__fish_seen_subcommand_from run" -l allowed-tools -r
-complete -c affer -n "__fish_seen_subcommand_from run" -l disallowed-tools -r
-complete -c affer -n "__fish_seen_subcommand_from run" -l add-dir -r
+const fishCompletion = `# afference fish completion
+complete -c afference -n "__fish_use_subcommand" -a "` + afferenceCommands + `"
+complete -c afference -l config -d 'extra config path' -r
+complete -c afference -l data-dir -d 'override data directory' -r
+complete -c afference -l sandbox -d 'OS command sandbox mode' -r
+complete -c afference -l map-budget -d 'repo-map prompt token budget' -r
+complete -c afference -l offline -d 'strict offline mode (local runtimes only)'
+complete -c afference -l version -d 'print version'
+complete -c afference -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
+complete -c afference -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"
+complete -c afference -n "__fish_seen_subcommand_from models" -l provider -r
+complete -c afference -n "__fish_seen_subcommand_from models" -l all
+complete -c afference -n "__fish_seen_subcommand_from models" -l json
+complete -c afference -n "__fish_seen_subcommand_from models" -l refresh
+complete -c afference -n "__fish_seen_subcommand_from models" -l offline
+complete -c afference -n "__fish_seen_subcommand_from auth" -a "login logout status list"
+complete -c afference -n "__fish_seen_subcommand_from config" -a "get set list show schema"
+complete -c afference -n "__fish_seen_subcommand_from trust untrust" -l dir -r
+complete -c afference -n "__fish_seen_subcommand_from telemetry" -a "status enable disable stats inspect clear flush"
+complete -c afference -n "__fish_seen_subcommand_from doctor" -l json
+complete -c afference -n "__fish_seen_subcommand_from doctor" -l offline
+complete -c afference -n "__fish_seen_subcommand_from serve" -l port -r
+complete -c afference -n "__fish_seen_subcommand_from serve" -l sandbox -r
+complete -c afference -n "__fish_seen_subcommand_from serve" -l map-budget -r
+complete -c afference -n "__fish_seen_subcommand_from serve" -l offline
+complete -c afference -n "__fish_seen_subcommand_from upgrade" -l check
+complete -c afference -n "__fish_seen_subcommand_from upgrade" -l offline
+complete -c afference -n "__fish_seen_subcommand_from mcp" -a "list add remove get serve-proxy"
+complete -c afference -n "__fish_seen_subcommand_from mcp" -l header -r
+complete -c afference -n "__fish_seen_subcommand_from run" -l verify -r
+complete -c afference -n "__fish_seen_subcommand_from run" -l loop
+complete -c afference -n "__fish_seen_subcommand_from run" -l loop-max -r
+complete -c afference -n "__fish_seen_subcommand_from run" -l allowed-tools -r
+complete -c afference -n "__fish_seen_subcommand_from run" -l disallowed-tools -r
+complete -c afference -n "__fish_seen_subcommand_from run" -l add-dir -r
 `

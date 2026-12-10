@@ -33,7 +33,7 @@ func currentUserName() string {
 // renderBanner assembles the welcome banner info from app state.
 func (m model) renderBanner(t Theme) string {
 	in := BannerInfo{
-		AppName: "affer",
+		AppName: "afference",
 		Version: appVersion,
 		User:    currentUserName(),
 		Model:   m.app.ModelRef(),

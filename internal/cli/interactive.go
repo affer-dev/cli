@@ -33,7 +33,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 		key, after, hasEq := strings.Cut(a, "=")
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(out, "usage: affer tui [--session|-s|--resume <id>] [--continue|-c|--last] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline] [--] [prompt]")
+			fmt.Fprintln(out, "usage: afference tui [--session|-s|--resume <id>] [--continue|-c|--last] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline] [--] [prompt]")
 			return nil, ExitOK
 		case a == "--ephemeral":
 			f.Ephemeral = true
@@ -43,14 +43,14 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintf(errOut, "affer tui: %s requires a value\n", key)
+					fmt.Fprintf(errOut, "afference tui: %s requires a value\n", key)
 					return nil, ExitUsage
 				}
 				i++
 				val = args[i]
 			}
 			if strings.TrimSpace(val) == "" {
-				fmt.Fprintf(errOut, "affer tui: %s requires a value\n", key)
+				fmt.Fprintf(errOut, "afference tui: %s requires a value\n", key)
 				return nil, ExitUsage
 			}
 			f.SessionID = val
@@ -58,7 +58,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(errOut, "affer tui: --sandbox requires a value")
+					fmt.Fprintln(errOut, "afference tui: --sandbox requires a value")
 					return nil, ExitUsage
 				}
 				i++
@@ -66,7 +66,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			}
 			mode, err := sandbox.ParseMode(val)
 			if err != nil {
-				fmt.Fprintf(errOut, "affer tui: %v\n", err)
+				fmt.Fprintf(errOut, "afference tui: %v\n", err)
 				return nil, ExitUsage
 			}
 			f.SandboxMode = string(mode)
@@ -74,7 +74,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(errOut, "affer tui: --map-budget requires a value")
+					fmt.Fprintln(errOut, "afference tui: --map-budget requires a value")
 					return nil, ExitUsage
 				}
 				i++
@@ -82,7 +82,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			}
 			n, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || n < 0 {
-				fmt.Fprintf(errOut, "affer tui: invalid --map-budget %q\n", val)
+				fmt.Fprintf(errOut, "afference tui: invalid --map-budget %q\n", val)
 				return nil, ExitUsage
 			}
 			f.MapBudget = n
@@ -91,7 +91,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 			f.Offline = true
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(errOut, "affer tui: unknown flag %q\n", a)
+				fmt.Fprintf(errOut, "afference tui: unknown flag %q\n", a)
 				return nil, ExitUsage
 			}
 			f.Prompt = append(f.Prompt, a)
@@ -100,7 +100,7 @@ func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
 	return f, -1
 }
 
-// cmdTUI implements the bare `affer tui` command; it wires the loaded
+// cmdTUI implements the bare `afference tui` command; it wires the loaded
 // config into internal/tui.RunInteractive.
 func (c *CLI) cmdTUI(args []string) int {
 	flags, code := parseTUIFlags(args, c.out(), c.err())
@@ -113,7 +113,7 @@ func (c *CLI) cmdTUI(args []string) int {
 	sessionID := flags.SessionID
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	cfg, ok := c.ensureFolderTrust(cfg)
@@ -157,7 +157,7 @@ func (c *CLI) cmdTUI(args []string) int {
 		PipedMode: !isTTY(stdinOrNil()),
 	}
 	if err := tui.RunInteractive(opts); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	return ExitOK

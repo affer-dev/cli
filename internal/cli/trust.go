@@ -11,13 +11,13 @@ import (
 	"github.com/affer-dev/affer/internal/tui"
 )
 
-// cmdTrust implements `affer trust`: approve the project affer.json so its
+// cmdTrust implements `afference trust`: approve the project affer.json so its
 // providers, hooks, MCP servers, and permission rules take effect.
 func (c *CLI) cmdTrust(args []string) int {
 	return c.trustProject(args, true)
 }
 
-// cmdUntrust implements `affer untrust`: revoke approval and return the
+// cmdUntrust implements `afference untrust`: revoke approval and return the
 // project to the stripped, safe-by-default configuration.
 func (c *CLI) cmdUntrust(args []string) int {
 	return c.trustProject(args, false)
@@ -34,26 +34,26 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 		switch {
 		case a == "--dir":
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer %s: --dir requires a value\n", cmd)
+				fmt.Fprintf(c.err(), "afference %s: --dir requires a value\n", cmd)
 				return ExitUsage
 			}
 			i++
 			dir = strings.TrimSpace(args[i])
 			if dir == "" {
-				fmt.Fprintf(c.err(), "affer %s: --dir requires a non-empty value\n", cmd)
+				fmt.Fprintf(c.err(), "afference %s: --dir requires a non-empty value\n", cmd)
 				return ExitUsage
 			}
 		case strings.HasPrefix(a, "--dir="):
 			dir = strings.TrimSpace(strings.TrimPrefix(a, "--dir="))
 			if dir == "" {
-				fmt.Fprintf(c.err(), "affer %s: --dir requires a non-empty value\n", cmd)
+				fmt.Fprintf(c.err(), "afference %s: --dir requires a non-empty value\n", cmd)
 				return ExitUsage
 			}
 		case a == "-h" || a == "--help":
-			fmt.Fprintf(c.out(), "usage: affer %s [--dir <project>]\n", cmd)
+			fmt.Fprintf(c.out(), "usage: afference %s [--dir <project>]\n", cmd)
 			return ExitOK
 		default:
-			fmt.Fprintf(c.err(), "affer %s: unknown argument %q\n", cmd, a)
+			fmt.Fprintf(c.err(), "afference %s: unknown argument %q\n", cmd, a)
 			return ExitUsage
 		}
 	}
@@ -62,7 +62,7 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer %s: %v\n", cmd, err)
+		fmt.Fprintf(c.err(), "afference %s: %v\n", cmd, err)
 		return ExitError
 	}
 	cfgPath := paths.FindProjectConfig(abs)
@@ -73,15 +73,15 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 	if approve {
 		info, err := os.Stat(abs)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer trust: %v\n", err)
+			fmt.Fprintf(c.err(), "afference trust: %v\n", err)
 			return ExitError
 		}
 		if !info.IsDir() {
-			fmt.Fprintf(c.err(), "affer trust: %s is not a directory\n", abs)
+			fmt.Fprintf(c.err(), "afference trust: %s is not a directory\n", abs)
 			return ExitError
 		}
 		if err := config.TrustProjectDir(abs); err != nil {
-			fmt.Fprintf(c.err(), "affer trust: %v\n", err)
+			fmt.Fprintf(c.err(), "afference trust: %v\n", err)
 			return ExitError
 		}
 		fmt.Fprintf(c.out(), "trusted %s\n", target)
@@ -89,7 +89,7 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 		return ExitOK
 	}
 	if err := config.UntrustProjectDir(abs); err != nil {
-		fmt.Fprintf(c.err(), "affer untrust: %v\n", err)
+		fmt.Fprintf(c.err(), "afference untrust: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "untrusted %s\n", target)
@@ -102,8 +102,8 @@ func warnUntrustedProject(c *CLI, cfg *config.Config) {
 	if cfg == nil || len(cfg.ProjectConfigIgnored) == 0 {
 		return
 	}
-	fmt.Fprintf(c.err(), "affer: project affer.json is not trusted; ignored: %s\n", strings.Join(cfg.ProjectConfigIgnored, ", "))
-	fmt.Fprintln(c.err(), "affer: review it and run `affer trust` to enable those settings")
+	fmt.Fprintf(c.err(), "afference: project affer.json is not trusted; ignored: %s\n", strings.Join(cfg.ProjectConfigIgnored, ", "))
+	fmt.Fprintln(c.err(), "afference: review it and run `afference trust` to enable those settings")
 }
 
 // ensureFolderTrust shows the first-run trust prompt before the TUI starts.
@@ -128,15 +128,15 @@ func (c *CLI) ensureFolderTrust(cfg *config.Config) (*config.Config, bool) {
 	}
 	ok, err := prompt(root)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return cfg, false
 	}
 	if !ok {
-		fmt.Fprintln(c.err(), "affer: folder not trusted; exiting (run `affer trust` to approve)")
+		fmt.Fprintln(c.err(), "afference: folder not trusted; exiting (run `afference trust` to approve)")
 		return cfg, false
 	}
 	if err := config.TrustProjectDir(root); err != nil {
-		fmt.Fprintf(c.err(), "affer: could not record trust: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: could not record trust: %v\n", err)
 		return cfg, false
 	}
 	if reloaded, err := c.loadConfig(); err == nil {

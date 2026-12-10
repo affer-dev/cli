@@ -12,7 +12,7 @@ import (
 	"github.com/affer-dev/affer/internal/server"
 )
 
-// cmdServe implements `affer serve [--port N] [--sandbox <mode>] [--map-budget <n>]`.
+// cmdServe implements `afference serve [--port N] [--sandbox <mode>] [--map-budget <n>]`.
 func (c *CLI) cmdServe(args []string) int {
 	port := 3457
 	sandboxMode := ""
@@ -26,7 +26,7 @@ func (c *CLI) cmdServe(args []string) int {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(c.err(), "affer serve: --port requires a value")
+					fmt.Fprintln(c.err(), "afference serve: --port requires a value")
 					return ExitUsage
 				}
 				i++
@@ -34,7 +34,7 @@ func (c *CLI) cmdServe(args []string) int {
 			}
 			n, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || n <= 0 || n > 65535 {
-				fmt.Fprintf(c.err(), "affer serve: invalid --port %q\n", val)
+				fmt.Fprintf(c.err(), "afference serve: invalid --port %q\n", val)
 				return ExitUsage
 			}
 			port = n
@@ -42,7 +42,7 @@ func (c *CLI) cmdServe(args []string) int {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(c.err(), "affer serve: --sandbox requires a value")
+					fmt.Fprintln(c.err(), "afference serve: --sandbox requires a value")
 					return ExitUsage
 				}
 				i++
@@ -50,7 +50,7 @@ func (c *CLI) cmdServe(args []string) int {
 			}
 			mode, err := sandbox.ParseMode(val)
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer serve: %v\n", err)
+				fmt.Fprintf(c.err(), "afference serve: %v\n", err)
 				return ExitUsage
 			}
 			sandboxMode = string(mode)
@@ -58,7 +58,7 @@ func (c *CLI) cmdServe(args []string) int {
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(c.err(), "affer serve: --map-budget requires a value")
+					fmt.Fprintln(c.err(), "afference serve: --map-budget requires a value")
 					return ExitUsage
 				}
 				i++
@@ -66,7 +66,7 @@ func (c *CLI) cmdServe(args []string) int {
 			}
 			n, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || n < 0 {
-				fmt.Fprintf(c.err(), "affer serve: invalid --map-budget %q\n", val)
+				fmt.Fprintf(c.err(), "afference serve: invalid --map-budget %q\n", val)
 				return ExitUsage
 			}
 			mapBudget = n
@@ -74,16 +74,16 @@ func (c *CLI) cmdServe(args []string) int {
 		case a == "--offline":
 			c.Offline = true
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer serve [--port N] [--sandbox <mode>] [--map-budget <n>] [--offline]")
+			fmt.Fprintln(c.out(), "usage: afference serve [--port N] [--sandbox <mode>] [--map-budget <n>] [--offline]")
 			return ExitOK
 		default:
-			fmt.Fprintf(c.err(), "affer serve: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference serve: unknown flag %q\n", a)
 			return ExitUsage
 		}
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	if sandboxMode != "" {
@@ -122,7 +122,7 @@ func (c *CLI) cmdServe(args []string) int {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	defer rt.Close()
@@ -134,7 +134,7 @@ func (c *CLI) cmdServe(args []string) int {
 	})
 	fmt.Fprintf(c.out(), "affer server listening on 127.0.0.1:%d\n", port)
 	if err := srv.Serve(port); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	return ExitOK

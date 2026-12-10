@@ -1,5 +1,5 @@
-// Package version defines the single released affer version shared across packages.
+// Package version defines the single released afference version shared across packages.
 package version
 
-// Version is the semantic version of the affer binary.
-const Version = "0.0.3-beta"
+// Version is the version of the afference binary.
+const Version = "beta"

@@ -1,6 +1,6 @@
 {
   "name": "@affer-dev/cli",
-  "version": "0.0.3-beta",
+  "version": "beta",
   "description": "affer coding agent CLI and interactive terminal UI",
   "homepage": "https://github.com/affer-dev/affer-cli#readme",
   "repository": {

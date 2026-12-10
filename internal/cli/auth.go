@@ -12,15 +12,15 @@ import (
 	"github.com/affer-dev/affer/internal/paths"
 )
 
-// cmdAuth implements `affer auth` (login/logout/status).
+// cmdAuth implements `afference auth` (login/logout/status).
 func (c *CLI) cmdAuth(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(c.err(), "usage: affer auth <login|logout|status|list> [provider] [key]")
+		fmt.Fprintln(c.err(), "usage: afference auth <login|logout|status|list> [provider] [key]")
 		return ExitUsage
 	}
 	switch args[0] {
 	case "-h", "--help":
-		fmt.Fprintln(c.out(), "usage: affer auth <login|logout|status|list> [provider] [key]")
+		fmt.Fprintln(c.out(), "usage: afference auth <login|logout|status|list> [provider] [key]")
 		return ExitOK
 	case "login":
 		return c.authLogin(args[1:])
@@ -31,7 +31,7 @@ func (c *CLI) cmdAuth(args []string) int {
 	case "list":
 		return c.authStatus(args[1:])
 	default:
-		fmt.Fprintf(c.err(), "affer auth: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(c.err(), "afference auth: unknown subcommand %q\n", args[0])
 		return ExitUsage
 	}
 }
@@ -44,7 +44,7 @@ flagLoop:
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "-h" || a == "--help" {
-			fmt.Fprintln(c.out(), "usage: affer auth login <provider> [key]")
+			fmt.Fprintln(c.out(), "usage: afference auth login <provider> [key]")
 			return ExitOK
 		}
 		if a == "--" {
@@ -52,7 +52,7 @@ flagLoop:
 			break flagLoop
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			fmt.Fprintf(c.err(), "affer auth login: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference auth login: unknown flag %q\n", a)
 			return ExitUsage
 		}
 		positional = append(positional, a)
@@ -64,7 +64,7 @@ flagLoop:
 		key = positional[1]
 	}
 	if provider == "" {
-		fmt.Fprintln(c.err(), "affer auth login: provider required (e.g. anthropic, openai, gemini)")
+		fmt.Fprintln(c.err(), "afference auth login: provider required (e.g. anthropic, openai, gemini)")
 		return ExitUsage
 	}
 	// CI: key may be piped on stdin.
@@ -79,13 +79,13 @@ flagLoop:
 		}
 	}
 	if key == "" {
-		fmt.Fprintln(c.err(), "affer auth login: API key required (argument or piped stdin)")
+		fmt.Fprintln(c.err(), "afference auth login: API key required (argument or piped stdin)")
 		return ExitUsage
 	}
 	path := paths.AuthPath()
 	if dir := filepath.Dir(path); dir != "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 	}
@@ -94,12 +94,12 @@ flagLoop:
 		// LoadAuth already maps a missing file to an empty store; any other
 		// error (corrupt JSON, unreadable file) must not be "fixed" by
 		// overwriting auth.json and discarding every other saved key.
-		fmt.Fprintf(c.err(), "affer: cannot read %s: %v (fix or remove it, then retry)\n", path, err)
+		fmt.Fprintf(c.err(), "afference: cannot read %s: %v (fix or remove it, then retry)\n", path, err)
 		return ExitError
 	}
 	store_[provider] = key
 	if err := config.SaveAuth(path, store_); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "saved API key for %q in %s\n", provider, path)
@@ -113,36 +113,36 @@ flagLoop:
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer auth logout <provider>")
+			fmt.Fprintln(c.out(), "usage: afference auth logout <provider>")
 			return ExitOK
 		case a == "--":
 			positional = append(positional, args[i+1:]...)
 			break flagLoop
 		case strings.HasPrefix(a, "-") && len(a) > 1:
-			fmt.Fprintf(c.err(), "affer auth logout: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference auth logout: unknown flag %q\n", a)
 			return ExitUsage
 		default:
 			positional = append(positional, a)
 		}
 	}
 	if len(positional) == 0 {
-		fmt.Fprintln(c.err(), "affer auth logout: provider required")
+		fmt.Fprintln(c.err(), "afference auth logout: provider required")
 		return ExitUsage
 	}
 	provider := positional[0]
 	path := paths.AuthPath()
 	store_, err := config.LoadAuth(path)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot read %s: %v\n", path, err)
+		fmt.Fprintf(c.err(), "afference: cannot read %s: %v\n", path, err)
 		return ExitError
 	}
 	if _, ok := store_[provider]; !ok {
-		fmt.Fprintf(c.err(), "affer auth logout: no saved key for %q\n", provider)
+		fmt.Fprintf(c.err(), "afference auth logout: no saved key for %q\n", provider)
 		return ExitError
 	}
 	delete(store_, provider)
 	if err := config.SaveAuth(path, store_); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "removed API key for %q\n", provider)
@@ -153,19 +153,19 @@ func (c *CLI) authStatus(args []string) int {
 	for _, a := range args {
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer auth status")
+			fmt.Fprintln(c.out(), "usage: afference auth status")
 			return ExitOK
 		case strings.HasPrefix(a, "-") && len(a) > 1:
-			fmt.Fprintf(c.err(), "affer auth status: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference auth status: unknown flag %q\n", a)
 			return ExitUsage
 		default:
-			fmt.Fprintf(c.err(), "affer auth status: unexpected argument %q\n", a)
+			fmt.Fprintf(c.err(), "afference auth status: unexpected argument %q\n", a)
 			return ExitUsage
 		}
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	authPath := paths.AuthPath()
@@ -202,7 +202,7 @@ func (c *CLI) authStatus(args []string) int {
 		rr := config.ResolveKey(name, cfg, auth, authPath)
 		switch {
 		case rr.Key == "":
-			fmt.Fprintf(c.out(), "%-12s MISSING (set %s or `affer auth login %s`)\n", name, envHint(cfg, name), name)
+			fmt.Fprintf(c.out(), "%-12s MISSING (set %s or `afference auth login %s`)\n", name, envHint(cfg, name), name)
 		case rr.Literal:
 			fmt.Fprintf(c.out(), "%-12s config-literal (warning: prefer env or auth.json)\n", name)
 		default:

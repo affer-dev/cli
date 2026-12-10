@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// cmdUpgrade implements `affer upgrade` with prerelease-aware semver.
+// cmdUpgrade implements `afference upgrade` with prerelease-aware semver.
 func (c *CLI) cmdUpgrade(args []string) int {
 	checkOnly := false
 	for _, a := range args {
@@ -20,29 +20,35 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		case "--offline":
 			c.Offline = true
 		case "-h", "--help":
-			fmt.Fprintln(c.out(), "usage: affer upgrade [--check] [--offline]")
+			fmt.Fprintln(c.out(), "usage: afference upgrade [--check] [--offline]")
 			return ExitOK
 		default:
-			fmt.Fprintf(c.err(), "affer upgrade: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference upgrade: unknown flag %q\n", a)
 			return ExitUsage
 		}
 	}
 	if cfg, err := c.loadConfig(); c.Offline || (err == nil && cfg != nil && cfg.Offline) {
-		fmt.Fprintln(c.err(), "affer upgrade: remote release check blocked in offline mode")
+		fmt.Fprintln(c.err(), "afference upgrade: remote release check blocked in offline mode")
 		return ExitError
 	}
 	latest := fetchLatestRelease()
 	if latest == "" {
-		fmt.Fprintln(c.err(), "affer upgrade: unable to determine the latest release (offline?)")
+		fmt.Fprintln(c.err(), "afference upgrade: unable to determine the latest release (offline?)")
 		return ExitError
 	}
 	cmp := semverCompare(latest, Version)
 	if cmp == -2 {
-		fmt.Fprintf(c.err(), "affer upgrade: unable to compare versions (%q vs %q)\n", latest, Version)
-		return ExitError
+		_, latestOK := parseSemver(latest)
+		_, curOK := parseSemver(Version)
+		if latestOK && !curOK {
+			cmp = 1
+		} else {
+			fmt.Fprintf(c.err(), "afference upgrade: unable to compare versions (%q vs %q)\n", latest, Version)
+			return ExitError
+		}
 	}
 	if cmp <= 0 {
-		fmt.Fprintf(c.out(), "affer %s is up to date (latest %s)\n", Version, latest)
+		fmt.Fprintf(c.out(), "afference %s is up to date (latest %s)\n", Version, latest)
 		return ExitOK
 	}
 	if checkOnly {
@@ -65,7 +71,7 @@ func fetchLatestRelease() string {
 		return ""
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "affer/"+Version)
+	req.Header.Set("User-Agent", "afference/"+Version)
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

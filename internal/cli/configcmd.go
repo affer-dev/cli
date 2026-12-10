@@ -13,7 +13,7 @@ import (
 	"github.com/affer-dev/affer/internal/paths"
 )
 
-// cmdConfig implements `affer config` (get/set/list).
+// cmdConfig implements `afference config` (get/set/list).
 func (c *CLI) cmdConfig(args []string) int {
 	sub := ""
 	global := false
@@ -23,7 +23,7 @@ flagLoop:
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer config [list|show|get <dot.path>|set <dot.path> <value>|schema] [--global]")
+			fmt.Fprintln(c.out(), "usage: afference config [list|show|get <dot.path>|set <dot.path> <value>|schema] [--global]")
 			return ExitOK
 		case a == "--":
 			rest := args[i+1:]
@@ -36,7 +36,7 @@ flagLoop:
 		case a == "--global":
 			global = true
 		case strings.HasPrefix(a, "-") && len(a) > 1:
-			fmt.Fprintf(c.err(), "affer config: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference config: unknown flag %q\n", a)
 			return ExitUsage
 		default:
 			if sub == "" {
@@ -52,7 +52,7 @@ flagLoop:
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 
@@ -60,7 +60,7 @@ flagLoop:
 	case "list", "show":
 		data, err := json.MarshalIndent(cfg, "", "  ")
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		fmt.Fprintf(c.out(), "%s\n\ndata dir:  %s\ndb path:   %s\n",
@@ -68,12 +68,12 @@ flagLoop:
 		return ExitOK
 	case "get":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "usage: affer config get <dot.path>")
+			fmt.Fprintln(c.err(), "usage: afference config get <dot.path>")
 			return ExitUsage
 		}
 		v, ok := config.Get(cfg, positional[0])
 		if !ok {
-			fmt.Fprintf(c.err(), "affer config: no such key %q\n", positional[0])
+			fmt.Fprintf(c.err(), "afference config: no such key %q\n", positional[0])
 			return ExitError
 		}
 		switch vv := v.(type) {
@@ -86,7 +86,7 @@ flagLoop:
 		return ExitOK
 	case "set":
 		if len(positional) < 2 {
-			fmt.Fprintln(c.err(), "usage: affer config set <dot.path> <value> [--global]")
+			fmt.Fprintln(c.err(), "usage: afference config set <dot.path> <value> [--global]")
 			return ExitUsage
 		}
 		dotPath := positional[0]
@@ -96,7 +96,7 @@ flagLoop:
 		// keys in the target file are preserved verbatim.
 		path := c.resolveWritableConfigPath(global)
 		if err := c.writeConfigKey(path, dotPath, value); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		fmt.Fprintf(c.out(), "set %s = %s in %s\n", dotPath, raw, path)
@@ -126,7 +126,7 @@ flagLoop:
 		fmt.Fprintln(c.out(), string(data))
 		return ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer config: unknown subcommand %q (want get|set|list|show|schema)\n", sub)
+		fmt.Fprintf(c.err(), "afference config: unknown subcommand %q (want get|set|list|show|schema)\n", sub)
 		return ExitUsage
 	}
 }

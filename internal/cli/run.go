@@ -28,7 +28,7 @@ import (
 	"github.com/affer-dev/affer/internal/tui"
 )
 
-// RunFlags holds the parsed flags for `affer run`.
+// RunFlags holds the parsed flags for `afference run`.
 type RunFlags struct {
 	Prompt             string
 	Resume             string
@@ -67,15 +67,15 @@ type RunFlags struct {
 	LoopMax            int
 }
 
-// parseRunFlags parses `affer run` arguments. Unknown flags are usage errors.
+// parseRunFlags parses `afference run` arguments. Unknown flags are usage errors.
 func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 	f := &RunFlags{OutputFormat: "text", InputFormat: "text"}
 	var positional []string
 	bad := func(format string, a any) int {
 		if a == nil {
-			fmt.Fprintln(stderr, "affer run: "+format)
+			fmt.Fprintln(stderr, "afference run: "+format)
 		} else {
-			fmt.Fprintf(stderr, "affer run: "+format+"\n", a)
+			fmt.Fprintf(stderr, "afference run: "+format+"\n", a)
 		}
 		return ExitUsage
 	}
@@ -302,7 +302,7 @@ func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 			}
 			f.ConfigPath = v
 		case a == "--help" || a == "-h":
-			fmt.Fprint(stdout, "usage: affer run [flags] [prompt]\n")
+			fmt.Fprint(stdout, "usage: afference run [flags] [prompt]\n")
 			return nil, ExitOK
 		case a == "--":
 			positional = append(positional, args[i+1:]...)
@@ -381,7 +381,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		Telemetry:       c.telemetry,
 	})
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return RunResult{}, ExitError
 	}
 	defer rt.Close()
@@ -393,13 +393,13 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	ag := rt.Agent
 
 	if model == "" {
-		fmt.Fprintln(c.err(), "affer: no model configured and no connected provider found; pass --model <provider/id>, set \"model\" in affer.json, or run `affer auth login <provider>`")
+		fmt.Fprintln(c.err(), "afference: no model configured and no connected provider found; pass --model <provider/id>, set \"model\" in affer.json, or run `afference auth login <provider>`")
 		return RunResult{}, ExitError
 	}
 	// Fail fast if the resolved primary provider/key cannot be resolved.
 	initProv, _, err := rt.ResolveProv(model)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return RunResult{}, ExitError
 	}
 	_ = initProv.Close()
@@ -415,7 +415,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	if flags.Resume != "" && flags.Resume != "latest" {
 		resolved, gerr := st.ResolveSession(flags.Resume, root, true)
 		if gerr != nil {
-			fmt.Fprintf(c.err(), "affer: session %q not found: %v\n", flags.Resume, gerr)
+			fmt.Fprintf(c.err(), "afference: session %q not found: %v\n", flags.Resume, gerr)
 			return RunResult{}, ExitError
 		}
 		if resolved.Archived {
@@ -439,12 +439,12 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 			}
 		}
 		if srcID == "" {
-			fmt.Fprintln(c.err(), "affer: --fork requires a source session or prior session history")
+			fmt.Fprintln(c.err(), "afference: --fork requires a source session or prior session history")
 			return RunResult{}, ExitError
 		}
 		srcSess, gerr := st.ResolveSession(srcID, root, true)
 		if gerr != nil {
-			fmt.Fprintf(c.err(), "affer: fork source %q not found: %v\n", srcID, gerr)
+			fmt.Fprintf(c.err(), "afference: fork source %q not found: %v\n", srcID, gerr)
 			return RunResult{}, ExitError
 		}
 		forkID := newSessionID()
@@ -456,7 +456,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 			forkTitle = store.SuggestForkTitle(srcSess.Title)
 		}
 		if ferr := st.ForkSession(srcSess.ID, forkID, forkTitle); ferr != nil {
-			fmt.Fprintf(c.err(), "affer: fork failed: %v\n", ferr)
+			fmt.Fprintf(c.err(), "afference: fork failed: %v\n", ferr)
 			return RunResult{}, ExitError
 		}
 		sessionID = forkID
@@ -486,7 +486,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 			TimeUpdated:         now,
 			RecencyAt:           now,
 		}); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return RunResult{}, ExitError
 		}
 		if flags.Ephemeral {
@@ -500,11 +500,11 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	// through unchanged.
 	prompt, reject, xerr := expandRunPrompt(root, flags.Prompt)
 	if xerr != nil {
-		fmt.Fprintf(c.err(), "affer: command failed: %v\n", xerr)
+		fmt.Fprintf(c.err(), "afference: command failed: %v\n", xerr)
 		return RunResult{SessionID: sessionID}, ExitUsage
 	}
 	if reject != "" {
-		fmt.Fprintf(c.err(), "affer: /%s is an interactive TUI command; pipe it to `affer tui` instead\n", reject)
+		fmt.Fprintf(c.err(), "afference: /%s is an interactive TUI command; pipe it to `afference tui` instead\n", reject)
 		return RunResult{SessionID: sessionID}, ExitUsage
 	}
 
@@ -525,13 +525,13 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 
 	attachments, aerr := tools.ResolveAttachmentsWithOptions(root, prompt, flags.Images, tools.ResolveAttachmentOptions{CanRead: perm.ReadPathAllowed, AllowOutside: perm.PathWithinWorkspace, BlobDir: filepath.Join(c.effectiveDataDir(cfg), "attachments")})
 	if aerr != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
+		fmt.Fprintf(c.err(), "afference: %v\n", aerr)
 		return RunResult{SessionID: sessionID}, ExitUsage
 	}
 	runOnce := func() (RunResult, int) {
 		evs, err := ag.RunSession(ctx, sessionID, prompt, attachments)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return RunResult{SessionID: sessionID}, ExitError
 		}
 
@@ -552,14 +552,14 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 				Timeout:   runtime.EffectiveVerifyTimeout(cfg.Verify.TimeoutMs),
 			})
 			if verr != nil {
-				fmt.Fprintf(c.err(), "affer verify: %v\n", verr)
+				fmt.Fprintf(c.err(), "afference verify: %v\n", verr)
 				return res, ExitError
 			}
 			if !vres.Passed {
 				if vres.TimedOut {
-					fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (timed out after %s)\n%s\n", vres.Command, vres.Duration.Round(time.Millisecond), vres.Output)
+					fmt.Fprintf(c.err(), "afference verify FAIL: `%s` (timed out after %s)\n%s\n", vres.Command, vres.Duration.Round(time.Millisecond), vres.Output)
 				} else {
-					fmt.Fprintf(c.err(), "affer verify FAIL: `%s` (exit %d, %s)\n%s\n", vres.Command, vres.ExitCode, vres.Duration.Round(time.Millisecond), vres.Output)
+					fmt.Fprintf(c.err(), "afference verify FAIL: `%s` (exit %d, %s)\n%s\n", vres.Command, vres.ExitCode, vres.Duration.Round(time.Millisecond), vres.Output)
 				}
 				return res, ExitError
 			}
@@ -590,7 +590,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 }
 
-// expandRunPrompt applies slash-command semantics for `affer run`: custom
+// expandRunPrompt applies slash-command semantics for `afference run`: custom
 // .md commands expand to their prompt body; builtin interactive commands
 // return their name as the reject reason; anything else passes through
 // unchanged. Shell directives inside custom commands are refused (no
@@ -651,7 +651,7 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 			if format == "stream-json" {
 				_ = enc.Encode(ev)
 			} else if !flags.Quiet {
-				fmt.Fprintf(errW, "affer: %s\n", ev.Message)
+				fmt.Fprintf(errW, "afference: %s\n", ev.Message)
 			}
 		default:
 			if format == "stream-json" {

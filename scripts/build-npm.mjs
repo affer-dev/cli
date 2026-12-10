@@ -8,12 +8,12 @@ const rootDir = path.resolve(__dirname, "..");
 const outRoot = path.join(rootDir, "dist");
 
 const targets = [
-  { platform: "win32", arch: "x64", goos: "windows", goarch: "amd64", bin: "affer.exe" },
-  { platform: "win32", arch: "arm64", goos: "windows", goarch: "arm64", bin: "affer.exe" },
-  { platform: "linux", arch: "x64", goos: "linux", goarch: "amd64", bin: "affer" },
-  { platform: "linux", arch: "arm64", goos: "linux", goarch: "arm64", bin: "affer" },
-  { platform: "darwin", arch: "x64", goos: "darwin", goarch: "amd64", bin: "affer" },
-  { platform: "darwin", arch: "arm64", goos: "darwin", goarch: "arm64", bin: "affer" },
+  { platform: "win32", arch: "x64", goos: "windows", goarch: "amd64", bin: "afference.exe" },
+  { platform: "win32", arch: "arm64", goos: "windows", goarch: "arm64", bin: "afference.exe" },
+  { platform: "linux", arch: "x64", goos: "linux", goarch: "amd64", bin: "afference" },
+  { platform: "linux", arch: "arm64", goos: "linux", goarch: "arm64", bin: "afference" },
+  { platform: "darwin", arch: "x64", goos: "darwin", goarch: "amd64", bin: "afference" },
+  { platform: "darwin", arch: "arm64", goos: "darwin", goarch: "arm64", bin: "afference" },
 ];
 
 fs.rmSync(path.join(rootDir, "vendor"), { recursive: true, force: true });
@@ -24,7 +24,7 @@ for (const t of targets) {
   fs.mkdirSync(outDir, { recursive: true });
   const outPath = path.join(outDir, t.bin);
   console.log(`Building ${t.platform}-${t.arch} -> ${path.relative(rootDir, outPath)}`);
-  execFileSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", outPath, "./cmd/affer"], {
+  execFileSync("go", ["build", "-trimpath", "-ldflags=-s -w", "-o", outPath, "./cmd/afference"], {
     cwd: rootDir,
     stdio: "inherit",
     env: {

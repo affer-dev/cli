@@ -175,7 +175,7 @@ func TestStitchParallelToolGroupingAndMessageID(t *testing.T) {
 func TestBannerBorderAlignment(t *testing.T) {
 	th := NewTheme(builtinPalettes["affer"], true)
 	out := RenderBanner(BannerInfo{
-		AppName: "affer",
+		AppName: "afference",
 		Version: "0.2.0",
 		User:    "dev",
 		Model:   "anthropic/claude",

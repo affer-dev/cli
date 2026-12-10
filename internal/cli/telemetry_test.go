@@ -28,7 +28,7 @@ func TestCmdTelemetryHelpAndUnexpectedPositional(t *testing.T) {
 			if code != ExitOK {
 				t.Fatalf("flag %q: exit=%d, want %d (stderr=%q)", flag, code, ExitOK, errBuf.String())
 			}
-			if !strings.Contains(out.String(), "usage: affer telemetry") {
+			if !strings.Contains(out.String(), "usage: afference telemetry") {
 				t.Fatalf("flag %q: expected usage on stdout, got %q", flag, out.String())
 			}
 		})

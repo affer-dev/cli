@@ -11,7 +11,7 @@ import (
 	"github.com/affer-dev/affer/internal/store"
 )
 
-// cmdSessions implements `affer sessions` (list/show/fork/archive/unarchive/pin/delete/rename/revert/turns/items/queue/backfill/migrate).
+// cmdSessions implements `afference sessions` (list/show/fork/archive/unarchive/pin/delete/rename/revert/turns/items/queue/backfill/migrate).
 func (c *CLI) cmdSessions(args []string) int {
 	var sub string
 	var all, archivedOnly, includeArchived, pinnedOnly, force, asJSON, apply, showTurns, showItems, clearQ, listQ bool
@@ -27,7 +27,7 @@ flagLoop:
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer sessions: %s requires a value\n", flag)
+				fmt.Fprintf(c.err(), "afference sessions: %s requires a value\n", flag)
 				return "", false
 			}
 			i++
@@ -39,7 +39,7 @@ flagLoop:
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer sessions [list|show|search|rename|archive|unarchive|pin|unpin|fork|delete|queue|backfill|migrate] [flags]")
+			fmt.Fprintln(c.out(), "usage: afference sessions [list|show|search|rename|archive|unarchive|pin|unpin|fork|delete|queue|backfill|migrate] [flags]")
 			fmt.Fprintln(c.out(), "Flags: --all, --archived, --pinned, --limit <n>, --offset <n>, --turns, --items, --turn <id>, --before-turn <id>, --name <title>, --message/-m <text>, --mode <m>, --list, --clear, --thread <id>, --apply, --force, --json")
 			return ExitOK
 		case a == "--":
@@ -75,7 +75,7 @@ flagLoop:
 			}
 			n, err := strconv.Atoi(v)
 			if err != nil || n <= 0 {
-				fmt.Fprintf(c.err(), "affer sessions: invalid --limit %q\n", v)
+				fmt.Fprintf(c.err(), "afference sessions: invalid --limit %q\n", v)
 				return ExitUsage
 			}
 			limit = n
@@ -86,7 +86,7 @@ flagLoop:
 			}
 			n, err := strconv.Atoi(v)
 			if err != nil || n < 0 {
-				fmt.Fprintf(c.err(), "affer sessions: invalid --offset %q\n", v)
+				fmt.Fprintf(c.err(), "afference sessions: invalid --offset %q\n", v)
 				return ExitUsage
 			}
 			offset = n
@@ -132,7 +132,7 @@ flagLoop:
 			asJSON = true
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer sessions: unknown flag %q\n", a)
+				fmt.Fprintf(c.err(), "afference sessions: unknown flag %q\n", a)
 				return ExitUsage
 			}
 			if sub == "" {
@@ -148,12 +148,12 @@ flagLoop:
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 	defer st.Close()
@@ -170,7 +170,7 @@ flagLoop:
 			Limit:           limit,
 		})
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -217,17 +217,17 @@ flagLoop:
 		return ExitOK
 	case "show":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions show: session id required")
+			fmt.Fprintln(c.err(), "afference sessions show: session id required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		history, err := st.History(sess.ID, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		payload := map[string]any{"session": sess, "messages": history}
@@ -253,17 +253,17 @@ flagLoop:
 		return ExitOK
 	case "fork":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions fork: session id required")
+			fmt.Fprintln(c.err(), "afference sessions fork: session id required")
 			return ExitUsage
 		}
 		src, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		forked, err := st.ForkSessionAt(src.ID, store.NewUUIDv7(), beforeTurn, name)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -276,85 +276,85 @@ flagLoop:
 		return ExitOK
 	case "archive":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions archive: session id or name required")
+			fmt.Fprintln(c.err(), "afference sessions archive: session id or name required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		arch, err := st.ArchiveSession(sess.ID)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return c.printSessionJSONOrID(arch, asJSON)
 	case "unarchive":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions unarchive: session id or name required")
+			fmt.Fprintln(c.err(), "afference sessions unarchive: session id or name required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		restored, err := st.UnarchiveSession(sess.ID)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return c.printSessionJSONOrID(restored, asJSON)
 	case "pin", "unpin":
 		if len(positional) == 0 {
-			fmt.Fprintf(c.err(), "affer sessions %s: session id or name required\n", sub)
+			fmt.Fprintf(c.err(), "afference sessions %s: session id or name required\n", sub)
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		updated, err := st.PinSession(sess.ID, sub == "pin")
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return c.printSessionJSONOrID(updated, asJSON)
 	case "rename":
 		if len(positional) < 2 {
-			fmt.Fprintln(c.err(), "affer sessions rename: usage: affer sessions rename <id|name> <title>")
+			fmt.Fprintln(c.err(), "afference sessions rename: usage: afference sessions rename <id|name> <title>")
 			return ExitUsage
 		}
 		title := strings.TrimSpace(strings.Join(positional[1:], " "))
 		if title == "" {
-			fmt.Fprintln(c.err(), "affer sessions rename: title cannot be empty")
+			fmt.Fprintln(c.err(), "afference sessions rename: title cannot be empty")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if err := st.SetTitle(sess.ID, title, time.Now().UnixMilli()); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return ExitOK
 	case "revert":
 		if len(positional) == 0 || beforeTurn == "" {
-			fmt.Fprintln(c.err(), "affer sessions revert: usage: affer sessions revert <id|name> --before-turn <turn_id>")
+			fmt.Fprintln(c.err(), "afference sessions revert: usage: afference sessions revert <id|name> --before-turn <turn_id>")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		n, err := st.RevertSession(sess.ID, beforeTurn)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -365,17 +365,17 @@ flagLoop:
 		return ExitOK
 	case "turns":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions turns: session id or name required")
+			fmt.Fprintln(c.err(), "afference sessions turns: session id or name required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		page, err := st.ListTurns(sess.ID, limit, offset)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -390,17 +390,17 @@ flagLoop:
 		return ExitOK
 	case "items":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions items: session id or name required")
+			fmt.Fprintln(c.err(), "afference sessions items: session id or name required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		page, err := st.ListItems(sess.ID, turnID, limit, offset)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -415,18 +415,18 @@ flagLoop:
 		return ExitOK
 	case "queue":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions queue: session id or name required")
+			fmt.Fprintln(c.err(), "afference sessions queue: session id or name required")
 			return ExitUsage
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if clearQ {
 			n, err := st.ClearQueue(sess.ID)
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "afference: %v\n", err)
 				return ExitError
 			}
 			if asJSON {
@@ -442,7 +442,7 @@ flagLoop:
 		if msgText != "" && !listQ {
 			qi, err := st.EnqueueItem(sess.ID, msgText, mode)
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "afference: %v\n", err)
 				return ExitError
 			}
 			if asJSON {
@@ -454,7 +454,7 @@ flagLoop:
 		}
 		items, err := st.ListQueue(sess.ID, "")
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -472,7 +472,7 @@ flagLoop:
 	case "backfill":
 		rep, err := st.BackfillFromRollouts()
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -492,7 +492,7 @@ flagLoop:
 		ids = append(ids, positional...)
 		rep, err := st.MigrateRollouts(apply, ids)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -506,25 +506,25 @@ flagLoop:
 		return ExitOK
 	case "delete":
 		if len(positional) == 0 {
-			fmt.Fprintln(c.err(), "affer sessions delete: session id required")
+			fmt.Fprintln(c.err(), "afference sessions delete: session id required")
 			return ExitUsage
 		}
 		if !force {
-			fmt.Fprintln(c.err(), "affer sessions delete: refusing to delete without --force")
+			fmt.Fprintln(c.err(), "afference sessions delete: refusing to delete without --force")
 			return ExitError
 		}
 		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		if err := st.DeleteSession(sess.ID); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer sessions: unknown subcommand %q\n", sub)
+		fmt.Fprintf(c.err(), "afference sessions: unknown subcommand %q\n", sub)
 		return ExitUsage
 	}
 }

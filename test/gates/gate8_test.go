@@ -18,7 +18,7 @@ import (
 	"github.com/affer-dev/affer/internal/tools"
 )
 
-// TestGate8WindowsCrossCompile builds ./cmd/affer for windows/amd64.
+// TestGate8WindowsCrossCompile builds ./cmd/afference for windows/amd64.
 func TestGate8WindowsCrossCompile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("already on windows")
@@ -26,12 +26,12 @@ func TestGate8WindowsCrossCompile(t *testing.T) {
 	if goMissing {
 		t.Skip("go toolchain unavailable")
 	}
-	out := filepath.Join(t.TempDir(), "affer.exe")
-	cmd := exec.Command(goTool(), "build", "-o", out, "./cmd/affer")
+	out := filepath.Join(t.TempDir(), "afference.exe")
+	cmd := exec.Command(goTool(), "build", "-o", out, "./cmd/afference")
 	cmd.Dir = repoRoot(t)
 	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
 	if o, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("GOOS=windows go build ./cmd/affer: %v\n%s", err, o)
+		t.Fatalf("GOOS=windows go build ./cmd/afference: %v\n%s", err, o)
 	}
 	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
 		t.Fatalf("windows binary missing: %v", err)

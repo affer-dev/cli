@@ -18,20 +18,20 @@ import (
 	"github.com/affer-dev/affer/internal/store"
 )
 
-// cmdDoctor implements `affer doctor`: PASS/FAIL/WARN checks.
+// cmdDoctor implements `afference doctor`: PASS/FAIL/WARN checks.
 func (c *CLI) cmdDoctor(args []string) int {
 	asJSON := false
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(c.out(), "usage: affer doctor [--json] [--offline]")
+			fmt.Fprintln(c.out(), "usage: afference doctor [--json] [--offline]")
 			return ExitOK
 		case "--json":
 			asJSON = true
 		case "--offline":
 			c.Offline = true
 		default:
-			fmt.Fprintf(c.err(), "affer doctor: unknown flag or argument %q\n", a)
+			fmt.Fprintf(c.err(), "afference doctor: unknown flag or argument %q\n", a)
 			return ExitUsage
 		}
 	}
@@ -90,7 +90,7 @@ func (c *CLI) cmdDoctor(args []string) int {
 				emit("provider."+name, "PASS", aiCfg.Type)
 				continue
 			}
-			emit("provider."+name, "FAIL", "no API key; set "+envHint(cfg, name)+" or run `affer auth login "+name+"`")
+			emit("provider."+name, "FAIL", "no API key; set "+envHint(cfg, name)+" or run `afference auth login "+name+"`")
 		}
 	}
 

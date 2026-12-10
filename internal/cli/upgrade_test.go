@@ -54,9 +54,9 @@ func TestFetchLatestReleaseSendsUserAgent(t *testing.T) {
 	if got := fetchLatestRelease(); got != "2.0.0" {
 		t.Fatalf("latest = %q, want 2.0.0", got)
 	}
-	wantPrefix := "affer/"
-	if !strings.HasPrefix(gotUA, wantPrefix) || gotUA != "affer/"+Version {
-		t.Fatalf("User-Agent = %q, want %q", gotUA, "affer/"+Version)
+	wantPrefix := "afference/"
+	if !strings.HasPrefix(gotUA, wantPrefix) || gotUA != "afference/"+Version {
+		t.Fatalf("User-Agent = %q, want %q", gotUA, "afference/"+Version)
 	}
 }
 
@@ -86,7 +86,7 @@ func TestCmdUpgradeHelpFlags(t *testing.T) {
 		if code != ExitOK {
 			t.Fatalf("cmdUpgrade(%q) = %d, want ExitOK (%d); stderr=%q", flag, code, ExitOK, errBuf.String())
 		}
-		if !strings.Contains(out.String(), "affer upgrade [--check] [--offline]") {
+		if !strings.Contains(out.String(), "afference upgrade [--check] [--offline]") {
 			t.Fatalf("cmdUpgrade(%q) stdout = %q, missing usage", flag, out.String())
 		}
 		if errBuf.Len() != 0 {
@@ -128,5 +128,25 @@ func TestParseSemverAndCompareStrictPrereleaseAndBuild(t *testing.T) {
 		if got := semverCompare(tc.a, tc.b); got != tc.want {
 			t.Errorf("semverCompare(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+func TestCmdUpgradeHandlesBetaVersion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"tag_name":"v1.2.3"}`))
+	}))
+	defer srv.Close()
+	old := githubAPIBase
+	githubAPIBase = srv.URL
+	defer func() { githubAPIBase = old }()
+
+	var out, errBuf bytes.Buffer
+	c := &CLI{Stdout: &out, Stderr: &errBuf}
+	code := c.cmdUpgrade([]string{"--check"})
+	if code != ExitOK {
+		t.Fatalf("cmdUpgrade(--check) = %d, want ExitOK; stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "update available: beta -> 1.2.3") {
+		t.Fatalf("cmdUpgrade(--check) stdout = %q, want update available: beta -> 1.2.3", out.String())
 	}
 }

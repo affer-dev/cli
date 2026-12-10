@@ -10,7 +10,7 @@ import (
 	"github.com/affer-dev/affer/internal/tui"
 )
 
-// cmdResume implements `affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--json]`.
+// cmdResume implements `afference resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--json]`.
 func (c *CLI) cmdResume(args []string) int {
 	var target, prompt, model string
 	var last, allProjects, includeArchived, asJSON bool
@@ -23,7 +23,7 @@ func (c *CLI) cmdResume(args []string) int {
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer resume: %s requires a value\n", key)
+				fmt.Fprintf(c.err(), "afference resume: %s requires a value\n", key)
 				return "", false
 			}
 			i++
@@ -31,7 +31,7 @@ func (c *CLI) cmdResume(args []string) int {
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--offline] [--no-telemetry] [--json]")
+			fmt.Fprintln(c.out(), "usage: afference resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--offline] [--no-telemetry] [--json]")
 			return ExitOK
 		case a == "--no-telemetry":
 			c.NoTelemetry = true
@@ -59,7 +59,7 @@ func (c *CLI) cmdResume(args []string) int {
 			model = v
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer resume: unknown flag %q\n", a)
+				fmt.Fprintf(c.err(), "afference resume: unknown flag %q\n", a)
 				return ExitUsage
 			}
 			if target == "" {
@@ -74,7 +74,7 @@ func (c *CLI) cmdResume(args []string) int {
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	if c.NoTelemetry {
@@ -90,14 +90,14 @@ func (c *CLI) cmdResume(args []string) int {
 		}
 		if err := tui.RunInteractive(tui.Options{Config: trusted, DataDir: c.DataDir,
 			ShowSessionPicker: true, ModelOverride: model}); err != nil {
-			fmt.Fprintln(c.err(), "affer:", err)
+			fmt.Fprintln(c.err(), "afference:", err)
 			return ExitError
 		}
 		return ExitOK
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 
@@ -107,7 +107,7 @@ func (c *CLI) cmdResume(args []string) int {
 		sess, err := st.ResolveSession(target, root, true)
 		if err != nil {
 			st.Close()
-			fmt.Fprintf(c.err(), "affer resume: %v\n", err)
+			fmt.Fprintf(c.err(), "afference resume: %v\n", err)
 			return ExitError
 		}
 		if sess.Archived {
@@ -123,13 +123,13 @@ func (c *CLI) cmdResume(args []string) int {
 		})
 		if err != nil {
 			st.Close()
-			fmt.Fprintf(c.err(), "affer resume: list sessions: %v\n", err)
+			fmt.Fprintf(c.err(), "afference resume: list sessions: %v\n", err)
 			return ExitError
 		}
 		if len(list) == 0 {
 			st.Close()
 			if last || prompt != "" {
-				fmt.Fprintln(c.err(), "affer resume: no matching session found")
+				fmt.Fprintln(c.err(), "afference resume: no matching session found")
 				return ExitError
 			}
 			// No prior session and no target: fall back to TUI with sessions modal or fresh session.
@@ -138,7 +138,7 @@ func (c *CLI) cmdResume(args []string) int {
 				return ExitError
 			}
 			if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir}); err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "afference: %v\n", err)
 				return ExitError
 			}
 			return ExitOK
@@ -175,13 +175,13 @@ func (c *CLI) cmdResume(args []string) int {
 		SessionID:     sessID,
 		ModelOverride: model,
 	}); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	return ExitOK
 }
 
-// cmdFork implements `affer fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]`.
+// cmdFork implements `afference fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]`.
 func (c *CLI) cmdFork(args []string) int {
 	var target, beforeTurn, title, prompt string
 	var last, openTUI, asJSON bool
@@ -194,7 +194,7 @@ func (c *CLI) cmdFork(args []string) int {
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer fork: %s requires a value\n", key)
+				fmt.Fprintf(c.err(), "afference fork: %s requires a value\n", key)
 				return "", false
 			}
 			i++
@@ -202,7 +202,7 @@ func (c *CLI) cmdFork(args []string) int {
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]")
+			fmt.Fprintln(c.out(), "usage: afference fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]")
 			return ExitOK
 		case a == "--last":
 			last = true
@@ -230,7 +230,7 @@ func (c *CLI) cmdFork(args []string) int {
 			prompt = v
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer fork: unknown flag %q\n", a)
+				fmt.Fprintf(c.err(), "afference fork: unknown flag %q\n", a)
 				return ExitUsage
 			}
 			if target == "" {
@@ -241,12 +241,12 @@ func (c *CLI) cmdFork(args []string) int {
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 
@@ -256,7 +256,7 @@ func (c *CLI) cmdFork(args []string) int {
 		src, err := st.ResolveSession(target, root, true)
 		if err != nil {
 			st.Close()
-			fmt.Fprintf(c.err(), "affer fork: %v\n", err)
+			fmt.Fprintf(c.err(), "afference fork: %v\n", err)
 			return ExitError
 		}
 		srcID = src.ID
@@ -265,7 +265,7 @@ func (c *CLI) cmdFork(args []string) int {
 		srcID = latestSessionID(st, root)
 		if srcID == "" {
 			st.Close()
-			fmt.Fprintln(c.err(), "affer fork: no prior session found")
+			fmt.Fprintln(c.err(), "afference fork: no prior session found")
 			return ExitError
 		}
 	}
@@ -273,7 +273,7 @@ func (c *CLI) cmdFork(args []string) int {
 	forked, err := st.ForkSessionAt(srcID, store.NewUUIDv7(), beforeTurn, title)
 	st.Close()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer fork: %v\n", err)
+		fmt.Fprintf(c.err(), "afference fork: %v\n", err)
 		return ExitError
 	}
 
@@ -295,7 +295,7 @@ func (c *CLI) cmdFork(args []string) int {
 			return ExitError
 		}
 		if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir, SessionID: forked.ID}); err != nil {
-			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			fmt.Fprintf(c.err(), "afference: %v\n", err)
 			return ExitError
 		}
 		return ExitOK
@@ -310,12 +310,12 @@ func (c *CLI) cmdFork(args []string) int {
 	return ExitOK
 }
 
-// cmdArchive implements `affer archive <id|name> [--json]`.
+// cmdArchive implements `afference archive <id|name> [--json]`.
 func (c *CLI) cmdArchive(args []string) int {
 	return c.cmdArchiveToggle(args, true)
 }
 
-// cmdUnarchive implements `affer unarchive <id|name> [--json]`.
+// cmdUnarchive implements `afference unarchive <id|name> [--json]`.
 func (c *CLI) cmdUnarchive(args []string) int {
 	return c.cmdArchiveToggle(args, false)
 }
@@ -330,36 +330,36 @@ func (c *CLI) cmdArchiveToggle(args []string, archive bool) int {
 	for _, a := range args {
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintf(c.out(), "usage: affer %s <id|name> [--json]\n", verb)
+			fmt.Fprintf(c.out(), "usage: afference %s <id|name> [--json]\n", verb)
 			return ExitOK
 		case a == "--json":
 			asJSON = true
 		case strings.HasPrefix(a, "-") && len(a) > 1:
-			fmt.Fprintf(c.err(), "affer %s: unknown flag %q\n", verb, a)
+			fmt.Fprintf(c.err(), "afference %s: unknown flag %q\n", verb, a)
 			return ExitUsage
 		case target == "":
 			target = a
 		}
 	}
 	if target == "" {
-		fmt.Fprintf(c.err(), "affer %s: session id or name required\n", verb)
+		fmt.Fprintf(c.err(), "afference %s: session id or name required\n", verb)
 		return ExitUsage
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 	defer st.Close()
 
 	sess, err := st.ResolveSession(target, projectDir(), true)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer %s: %v\n", verb, err)
+		fmt.Fprintf(c.err(), "afference %s: %v\n", verb, err)
 		return ExitError
 	}
 	var res any
@@ -369,7 +369,7 @@ func (c *CLI) cmdArchiveToggle(args []string, archive bool) int {
 		res, err = st.UnarchiveSession(sess.ID)
 	}
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer %s: %v\n", verb, err)
+		fmt.Fprintf(c.err(), "afference %s: %v\n", verb, err)
 		return ExitError
 	}
 	if asJSON {
@@ -382,7 +382,7 @@ func (c *CLI) cmdArchiveToggle(args []string, archive bool) int {
 	return ExitOK
 }
 
-// cmdDeleteSession implements top-level `affer delete <id|name> [--force] [--json]`.
+// cmdDeleteSession implements top-level `afference delete <id|name> [--force] [--json]`.
 func (c *CLI) cmdDeleteSession(args []string) int {
 	var target string
 	force := false
@@ -390,46 +390,46 @@ func (c *CLI) cmdDeleteSession(args []string) int {
 	for _, a := range args {
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer delete <id|name> --force [--json]")
+			fmt.Fprintln(c.out(), "usage: afference delete <id|name> --force [--json]")
 			return ExitOK
 		case a == "--force":
 			force = true
 		case a == "--json":
 			asJSON = true
 		case strings.HasPrefix(a, "-") && len(a) > 1:
-			fmt.Fprintf(c.err(), "affer delete: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference delete: unknown flag %q\n", a)
 			return ExitUsage
 		case target == "":
 			target = a
 		}
 	}
 	if target == "" {
-		fmt.Fprintln(c.err(), "affer delete: session id or name required")
+		fmt.Fprintln(c.err(), "afference delete: session id or name required")
 		return ExitUsage
 	}
 	if !force {
-		fmt.Fprintln(c.err(), "affer delete: refusing to delete without --force")
+		fmt.Fprintln(c.err(), "afference delete: refusing to delete without --force")
 		return ExitError
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 	defer st.Close()
 
 	sess, err := st.ResolveSession(target, projectDir(), true)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer delete: %v\n", err)
+		fmt.Fprintf(c.err(), "afference delete: %v\n", err)
 		return ExitError
 	}
 	if err := st.DeleteSession(sess.ID); err != nil {
-		fmt.Fprintf(c.err(), "affer delete: %v\n", err)
+		fmt.Fprintf(c.err(), "afference delete: %v\n", err)
 		return ExitError
 	}
 	if asJSON {
@@ -440,7 +440,7 @@ func (c *CLI) cmdDeleteSession(args []string) int {
 	return ExitOK
 }
 
-// cmdQueue implements `affer queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]`.
+// cmdQueue implements `afference queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]`.
 func (c *CLI) cmdQueue(args []string) int {
 	var threadRef, msgText, mode string
 	var resumeAfter, listOnly, clearAll, asJSON bool
@@ -454,7 +454,7 @@ func (c *CLI) cmdQueue(args []string) int {
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer queue: %s requires a value\n", key)
+				fmt.Fprintf(c.err(), "afference queue: %s requires a value\n", key)
 				return "", false
 			}
 			i++
@@ -462,7 +462,7 @@ func (c *CLI) cmdQueue(args []string) int {
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]")
+			fmt.Fprintln(c.out(), "usage: afference queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]")
 			return ExitOK
 		case a == "--resume":
 			resumeAfter = true
@@ -492,7 +492,7 @@ func (c *CLI) cmdQueue(args []string) int {
 			mode = v
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer queue: unknown flag %q\n", a)
+				fmt.Fprintf(c.err(), "afference queue: unknown flag %q\n", a)
 				return ExitUsage
 			}
 			positional = append(positional, a)
@@ -506,32 +506,32 @@ func (c *CLI) cmdQueue(args []string) int {
 		msgText = strings.Join(positional, " ")
 	}
 	if threadRef == "" {
-		fmt.Fprintln(c.err(), "affer queue: --thread <id|name> required")
+		fmt.Fprintln(c.err(), "afference queue: --thread <id|name> required")
 		return ExitUsage
 	}
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 
 	sess, err := st.ResolveSession(threadRef, projectDir(), true)
 	if err != nil {
 		st.Close()
-		fmt.Fprintf(c.err(), "affer queue: %v\n", err)
+		fmt.Fprintf(c.err(), "afference queue: %v\n", err)
 		return ExitError
 	}
 	if clearAll {
 		n, err := st.ClearQueue(sess.ID)
 		st.Close()
 		if err != nil {
-			fmt.Fprintf(c.err(), "affer queue: %v\n", err)
+			fmt.Fprintf(c.err(), "afference queue: %v\n", err)
 			return ExitError
 		}
 		if asJSON {
@@ -546,7 +546,7 @@ func (c *CLI) cmdQueue(args []string) int {
 		qi, err := st.EnqueueItem(sess.ID, msgText, mode)
 		if err != nil {
 			st.Close()
-			fmt.Fprintf(c.err(), "affer queue: %v\n", err)
+			fmt.Fprintf(c.err(), "afference queue: %v\n", err)
 			return ExitError
 		}
 		if !resumeAfter {
@@ -568,7 +568,7 @@ func (c *CLI) cmdQueue(args []string) int {
 			qi, err := st.PopQueuedItem(sess.ID)
 			if err != nil {
 				st.Close()
-				fmt.Fprintf(c.err(), "affer queue: %v\n", err)
+				fmt.Fprintf(c.err(), "afference queue: %v\n", err)
 				return ExitError
 			}
 			if qi == nil {
@@ -588,11 +588,11 @@ func (c *CLI) cmdQueue(args []string) int {
 			if err != nil {
 				// Without a store the item cannot be marked done and the
 				// next PopQueuedItem would dereference a nil store.
-				fmt.Fprintf(c.err(), "affer queue: reopen store: %v\n", err)
+				fmt.Fprintf(c.err(), "afference queue: reopen store: %v\n", err)
 				return ExitError
 			}
 			if err := st.MarkQueuedDone(qi.ID); err != nil {
-				fmt.Fprintf(c.err(), "affer queue: mark %s done: %v\n", qi.ID, err)
+				fmt.Fprintf(c.err(), "afference queue: mark %s done: %v\n", qi.ID, err)
 			}
 			if code != ExitOK {
 				st.Close()
@@ -606,7 +606,7 @@ func (c *CLI) cmdQueue(args []string) int {
 	items, err := st.ListQueue(sess.ID, "")
 	st.Close()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer queue: %v\n", err)
+		fmt.Fprintf(c.err(), "afference queue: %v\n", err)
 		return ExitError
 	}
 	if asJSON {
@@ -623,7 +623,7 @@ func (c *CLI) cmdQueue(args []string) int {
 	return ExitOK
 }
 
-// cmdMigrateRollouts implements `affer migrate-rollouts [--apply] [--thread <id>] [--json]`.
+// cmdMigrateRollouts implements `afference migrate-rollouts [--apply] [--thread <id>] [--json]`.
 func (c *CLI) cmdMigrateRollouts(args []string) int {
 	apply := false
 	asJSON := false
@@ -637,7 +637,7 @@ func (c *CLI) cmdMigrateRollouts(args []string) int {
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer migrate-rollouts: %s requires a value\n", key)
+				fmt.Fprintf(c.err(), "afference migrate-rollouts: %s requires a value\n", key)
 				return "", false
 			}
 			i++
@@ -645,7 +645,7 @@ func (c *CLI) cmdMigrateRollouts(args []string) int {
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer migrate-rollouts [--apply] [--thread <id>] [--json]")
+			fmt.Fprintln(c.out(), "usage: afference migrate-rollouts [--apply] [--thread <id>] [--json]")
 			return ExitOK
 		case a == "--apply":
 			apply = true
@@ -659,7 +659,7 @@ func (c *CLI) cmdMigrateRollouts(args []string) int {
 			threadIDs = append(threadIDs, v)
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer migrate-rollouts: unknown flag %q\n", a)
+				fmt.Fprintf(c.err(), "afference migrate-rollouts: unknown flag %q\n", a)
 				return ExitUsage
 			}
 			threadIDs = append(threadIDs, a)
@@ -668,19 +668,19 @@ func (c *CLI) cmdMigrateRollouts(args []string) int {
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: cannot open database: %v\n", err)
 		return ExitError
 	}
 	defer st.Close()
 
 	rep, err := st.MigrateRollouts(apply, threadIDs)
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer migrate-rollouts: %v\n", err)
+		fmt.Fprintf(c.err(), "afference migrate-rollouts: %v\n", err)
 		return ExitError
 	}
 	if asJSON {

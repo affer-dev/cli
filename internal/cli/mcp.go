@@ -21,16 +21,16 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-// cmdMCP implements `affer mcp` (list/add/remove/serve-proxy).
+// cmdMCP implements `afference mcp` (list/add/remove/serve-proxy).
 func (c *CLI) cmdMCP(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(c.err(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]")
+		fmt.Fprintln(c.err(), "usage: afference mcp <list|add|remove|get|serve-proxy> [flags]")
 		return ExitUsage
 	}
 	sub, rest := args[0], args[1:]
 	switch sub {
 	case "-h", "--help":
-		fmt.Fprintln(c.out(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]")
+		fmt.Fprintln(c.out(), "usage: afference mcp <list|add|remove|get|serve-proxy> [flags]")
 		return ExitOK
 	case "list":
 		return c.mcpList(rest)
@@ -43,7 +43,7 @@ func (c *CLI) cmdMCP(args []string) int {
 	case "serve-proxy":
 		return c.mcpServeProxy(rest)
 	default:
-		fmt.Fprintf(c.err(), "affer mcp: unknown subcommand %q\n", sub)
+		fmt.Fprintf(c.err(), "afference mcp: unknown subcommand %q\n", sub)
 		return ExitUsage
 	}
 }
@@ -75,18 +75,18 @@ func (c *CLI) mcpList(args []string) int {
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
-			fmt.Fprintln(c.out(), "usage: affer mcp list [--offline]")
+			fmt.Fprintln(c.out(), "usage: afference mcp list [--offline]")
 			return ExitOK
 		case "--offline":
 			c.Offline = true
 		default:
-			fmt.Fprintf(c.err(), "affer mcp list: unexpected argument %q\n", a)
+			fmt.Fprintf(c.err(), "afference mcp list: unexpected argument %q\n", a)
 			return ExitUsage
 		}
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	if len(cfg.MCPServers) == 0 {
@@ -145,7 +145,7 @@ func (c *CLI) mcpAdd(args []string) int {
 				return after, true
 			}
 			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer mcp add: %s requires a value\n", flag)
+				fmt.Fprintf(c.err(), "afference mcp add: %s requires a value\n", flag)
 				return "", false
 			}
 			i++
@@ -153,7 +153,7 @@ func (c *CLI) mcpAdd(args []string) int {
 		}
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
+			fmt.Fprintln(c.out(), "usage: afference mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
 			return ExitOK
 		case key == "--transport":
 			v, ok := val("--transport")
@@ -174,7 +174,7 @@ func (c *CLI) mcpAdd(args []string) int {
 			}
 			k, ev, ok := strings.Cut(v, "=")
 			if !ok || strings.TrimSpace(k) == "" {
-				fmt.Fprintf(c.err(), "affer mcp add: invalid --env %q (want KEY=val)\n", v)
+				fmt.Fprintf(c.err(), "afference mcp add: invalid --env %q (want KEY=val)\n", v)
 				return ExitUsage
 			}
 			env[k] = ev
@@ -185,7 +185,7 @@ func (c *CLI) mcpAdd(args []string) int {
 			}
 			k, hv, ok := strings.Cut(v, "=")
 			if !ok || strings.TrimSpace(k) == "" {
-				fmt.Fprintf(c.err(), "affer mcp add: invalid --header %q (want KEY=val)\n", v)
+				fmt.Fprintf(c.err(), "afference mcp add: invalid --header %q (want KEY=val)\n", v)
 				return ExitUsage
 			}
 			headers[k] = hv
@@ -194,7 +194,7 @@ func (c *CLI) mcpAdd(args []string) int {
 			i = len(args)
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer mcp add: unknown flag %q (use -- before command flags)\n", a)
+				fmt.Fprintf(c.err(), "afference mcp add: unknown flag %q (use -- before command flags)\n", a)
 				return ExitUsage
 			}
 			if name == "" {
@@ -206,21 +206,21 @@ func (c *CLI) mcpAdd(args []string) int {
 		}
 	}
 	if transport != "" && transport != "stdio" && transport != "http" && transport != "sse" {
-		fmt.Fprintf(c.err(), "affer mcp add: invalid --transport %q (want stdio|http|sse)\n", transport)
+		fmt.Fprintf(c.err(), "afference mcp add: invalid --transport %q (want stdio|http|sse)\n", transport)
 		return ExitUsage
 	}
 	if (transport == "http" || transport == "sse") && strings.TrimSpace(url) == "" {
-		fmt.Fprintf(c.err(), "affer mcp add: --url is required for --transport %s\n", transport)
+		fmt.Fprintf(c.err(), "afference mcp add: --url is required for --transport %s\n", transport)
 		return ExitUsage
 	}
 	if name == "" || (len(positional) == 0 && strings.TrimSpace(url) == "") {
-		fmt.Fprintln(c.err(), "usage: affer mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
+		fmt.Fprintln(c.err(), "usage: afference mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
 		return ExitUsage
 	}
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	entry := map[string]any{}
@@ -242,11 +242,11 @@ func (c *CLI) mcpAdd(args []string) int {
 		entry["headers"] = mapToAnyMap(headers)
 	}
 	if cfg.MCPServers != nil && cfg.MCPServers[name] != nil {
-		fmt.Fprintf(c.err(), "affer mcp add: server %q already exists (remove it first)\n", name)
+		fmt.Fprintf(c.err(), "afference mcp add: server %q already exists (remove it first)\n", name)
 		return ExitError
 	}
 	if err := c.writeMCPEntry(name, entry); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "added MCP server %q\n", name)
@@ -255,26 +255,26 @@ func (c *CLI) mcpAdd(args []string) int {
 
 func (c *CLI) mcpGet(args []string) int {
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(c.out(), "usage: affer mcp get <name>")
+		fmt.Fprintln(c.out(), "usage: afference mcp get <name>")
 		return ExitOK
 	}
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(c.err(), "usage: affer mcp get <name>")
+		fmt.Fprintln(c.err(), "usage: afference mcp get <name>")
 		return ExitUsage
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	sc := cfg.MCPServers[args[0]]
 	if sc == nil {
-		fmt.Fprintf(c.err(), "affer mcp get: no such server %q\n", args[0])
+		fmt.Fprintf(c.err(), "afference mcp get: no such server %q\n", args[0])
 		return ExitError
 	}
 	data, err := json.MarshalIndent(sc, "", "  ")
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintln(c.out(), string(data))
@@ -283,26 +283,26 @@ func (c *CLI) mcpGet(args []string) int {
 
 func (c *CLI) mcpRemove(args []string) int {
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(c.out(), "usage: affer mcp remove <name>")
+		fmt.Fprintln(c.out(), "usage: afference mcp remove <name>")
 		return ExitOK
 	}
 	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
-		fmt.Fprintln(c.err(), "usage: affer mcp remove <name>")
+		fmt.Fprintln(c.err(), "usage: afference mcp remove <name>")
 		return ExitUsage
 	}
 	name := args[0]
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	if cfg.MCPServers == nil || cfg.MCPServers[name] == nil {
-		fmt.Fprintf(c.err(), "affer mcp remove: no such server %q\n", name)
+		fmt.Fprintf(c.err(), "afference mcp remove: no such server %q\n", name)
 		return ExitError
 	}
 	path := c.mcpConfigPath()
 	if err := removeKeyInFile(path, []string{"mcpServers", name}); err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "removed MCP server %q\n", name)
@@ -637,25 +637,25 @@ func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 // process and its stdout is forwarded back.
 func (c *CLI) mcpServeProxy(args []string) int {
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(c.out(), "usage: affer mcp serve-proxy <name>")
+		fmt.Fprintln(c.out(), "usage: afference mcp serve-proxy <name>")
 		return ExitOK
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(c.err(), "usage: affer mcp serve-proxy <name>")
+		fmt.Fprintln(c.err(), "usage: afference mcp serve-proxy <name>")
 		return ExitUsage
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	sc := cfg.MCPServers[args[0]]
 	if sc != nil && sc.Disabled {
-		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is disabled\n", args[0])
+		fmt.Fprintf(c.err(), "afference mcp serve-proxy: %q is disabled\n", args[0])
 		return ExitError
 	}
 	if sc == nil || sc.Command == "" {
-		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is not a configured stdio server\n", args[0])
+		fmt.Fprintf(c.err(), "afference mcp serve-proxy: %q is not a configured stdio server\n", args[0])
 		return ExitError
 	}
 	cmd := exec.Command(sc.Command, sc.Args...)
@@ -672,7 +672,7 @@ func (c *CLI) mcpServeProxy(args []string) int {
 			_ = ee
 			return ee.ExitCode()
 		}
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	return ExitOK

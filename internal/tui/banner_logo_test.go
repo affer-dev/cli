@@ -65,7 +65,7 @@ func TestBannerLogoTonesTransparentGradient(t *testing.T) {
 
 func TestBannerLogoRendersUnderNoColor(t *testing.T) {
 	th := NewTheme(builtinPalettes["affer"], true)
-	in := BannerInfo{AppName: "affer", Version: "0.0.3-beta", Model: "test/model", Cwd: "/repo"}
+	in := BannerInfo{AppName: "afference", Version: "beta", Model: "test/model", Cwd: "/repo"}
 	out := RenderBanner(in, th, 80)
 	if strings.Contains(out, "\x1b[") {
 		t.Fatalf("no-color banner contains ANSI: %q", out)
@@ -82,8 +82,8 @@ func TestRenderBannerDomainStripWidthCapAndResponsive(t *testing.T) {
 
 	// Wide (160 cols): domain stripped, max card width capped at 100 and centered cleanly.
 	wide := RenderBanner(BannerInfo{
-		AppName: "affer",
-		Version: "0.0.3-beta",
+		AppName: "afference",
+		Version: "beta",
 		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/very-long-organization/model-name-that-exceeds-column-width",
 		Cwd:     `C:\Users\devuser`,
@@ -111,8 +111,8 @@ func TestRenderBannerDomainStripWidthCapAndResponsive(t *testing.T) {
 
 	// Narrow (< 80 cols): stacks columns vertically without corner bleed or jagged widths.
 	narrow := RenderBanner(BannerInfo{
-		AppName: "affer",
-		Version: "0.0.3-beta",
+		AppName: "afference",
+		Version: "beta",
 		User:    `CORP\dev`,
 		Model:   "openrouter/very-long-provider-name/very-long-model-name-for-compact-view",
 		Cwd:     `C:\Users\dev`,

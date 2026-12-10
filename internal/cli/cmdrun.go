@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// cmdRun implements `affer run`: one-shot or piped-stdin agent run.
+// cmdRun implements `afference run`: one-shot or piped-stdin agent run.
 func (c *CLI) cmdRun(args []string) int {
 	flags, code := parseRunFlags(args, c.out(), c.err())
 	if code >= 0 {
@@ -54,12 +54,12 @@ func (c *CLI) cmdRun(args []string) int {
 		}
 	}
 	if flags.Prompt == "" {
-		fmt.Fprintln(c.err(), "affer run: no prompt given (pass it, or pipe stdin)")
+		fmt.Fprintln(c.err(), "afference run: no prompt given (pass it, or pipe stdin)")
 		return ExitUsage
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	_, code = c.RunOnce(context.Background(), cfg, flags)

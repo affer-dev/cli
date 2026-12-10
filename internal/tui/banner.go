@@ -12,9 +12,9 @@ import (
 
 // BannerInfo carries everything the welcome banner displays.
 type BannerInfo struct {
-	AppName string // e.g. "affer"
+	AppName string // e.g. "afference"
 	Version string // e.g. "0.2.0"
-	User    string // username; empty shows "Welcome to affer"
+	User    string // username; empty shows "Welcome to afference"
 	Model   string // model ref from config
 	Effort  string // reasoning effort; may be empty
 	Cwd     string // project directory
@@ -62,7 +62,7 @@ type tipSpan struct {
 }
 
 var bannerTips = [][]tipSpan{
-	{{"Ask affer to edit files or run commands", tipMuted}},
+	{{"Ask afference to edit or run commands", tipMuted}},
 	{{"/help", tipAccent}, {" for commands & shortcuts", tipMuted}},
 	{{"/session", tipAccent}, {" to switch, rename, or delete chats", tipMuted}},
 	{{"Esc", tipPrimary}, {" or ", tipMuted}, {"Ctrl+C", tipPrimary}, {" to interrupt · ", tipMuted}, {"Ctrl+C", tipPrimary}, {" ×2 to quit", tipMuted}},
@@ -103,7 +103,11 @@ func RenderBannerAnimated(in BannerInfo, t Theme, width int, phase float64) stri
 	logoTones := bannerLogoTones(t)
 	title := in.AppName
 	if in.Version != "" {
-		title += " v" + in.Version
+		if in.Version[0] >= '0' && in.Version[0] <= '9' {
+			title += " v" + in.Version
+		} else {
+			title += " " + in.Version
+		}
 	}
 
 	welcomeStyle := t.Text.Bold(true)

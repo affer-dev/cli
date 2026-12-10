@@ -130,7 +130,7 @@ func TestVersionOutput(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("exit = %d", code)
 	}
-	if !strings.Contains(out, "affer "+Version) {
+	if !strings.Contains(out, "afference "+Version) {
 		t.Fatalf("output %q does not contain version", out)
 	}
 }
@@ -921,7 +921,7 @@ func TestServeFlagsAndHelp(t *testing.T) {
 		if code := c.Run(); code != ExitOK {
 			t.Fatalf("serve %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer serve") {
+		if !strings.Contains(out.String(), "usage: afference serve") {
 			t.Fatalf("serve %s missing usage text: %q", helpFlag, out.String())
 		}
 	}
@@ -931,7 +931,7 @@ func TestCompletionScriptsAndHelp(t *testing.T) {
 	for _, helpFlag := range []string{"--help", "-h"} {
 		var out, errOut strings.Builder
 		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{"completion", helpFlag})
-		if code := c.Run(); code != ExitOK || !strings.Contains(out.String(), "usage: affer completion") {
+		if code := c.Run(); code != ExitOK || !strings.Contains(out.String(), "usage: afference completion") {
 			t.Fatalf("completion %s code=%d out=%q err=%q", helpFlag, code, out.String(), errOut.String())
 		}
 	}
@@ -971,7 +971,7 @@ func TestModelsAndConfigHelp(t *testing.T) {
 		if code := c.Run(); code != ExitOK {
 			t.Fatalf("models %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer models") {
+		if !strings.Contains(out.String(), "usage: afference models") {
 			t.Fatalf("models %s missing usage text: %q", helpFlag, out.String())
 		}
 	}
@@ -981,7 +981,7 @@ func TestModelsAndConfigHelp(t *testing.T) {
 		if code := c.Run(); code != ExitOK {
 			t.Fatalf("config %s code=%d want %d (err=%q)", helpFlag, code, ExitOK, errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer config") {
+		if !strings.Contains(out.String(), "usage: afference config") {
 			t.Fatalf("config %s missing usage text: %q", helpFlag, out.String())
 		}
 	}
@@ -1063,7 +1063,7 @@ func TestAuthHelpAndFlagValidation(t *testing.T) {
 		if code := c.Run(); code != ExitOK {
 			t.Fatalf("Run(%v) code=%d want %d (out=%q err=%q)", args, code, ExitOK, out.String(), errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer auth") {
+		if !strings.Contains(out.String(), "usage: afference auth") {
 			t.Fatalf("Run(%v) stdout=%q want usage text", args, out.String())
 		}
 	}
@@ -1072,14 +1072,14 @@ func TestAuthHelpAndFlagValidation(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"-h"}, "usage: affer auth"},
-		{[]string{"--help"}, "usage: affer auth"},
-		{[]string{"login", "-h"}, "usage: affer auth login"},
-		{[]string{"login", "--help"}, "usage: affer auth login"},
-		{[]string{"logout", "-h"}, "usage: affer auth logout"},
-		{[]string{"logout", "--help"}, "usage: affer auth logout"},
-		{[]string{"status", "-h"}, "usage: affer auth status"},
-		{[]string{"status", "--help"}, "usage: affer auth status"},
+		{[]string{"-h"}, "usage: afference auth"},
+		{[]string{"--help"}, "usage: afference auth"},
+		{[]string{"login", "-h"}, "usage: afference auth login"},
+		{[]string{"login", "--help"}, "usage: afference auth login"},
+		{[]string{"logout", "-h"}, "usage: afference auth logout"},
+		{[]string{"logout", "--help"}, "usage: afference auth logout"},
+		{[]string{"status", "-h"}, "usage: afference auth status"},
+		{[]string{"status", "--help"}, "usage: afference auth status"},
 	}
 	for _, tc := range directHelpCases {
 		var out, errOut strings.Builder
@@ -1120,7 +1120,7 @@ func TestMCPHelpAndOfflineList(t *testing.T) {
 		if code := c.Run(); code != ExitOK {
 			t.Fatalf("Run(%v) code=%d want %d (out=%q err=%q)", args, code, ExitOK, out.String(), errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer mcp") {
+		if !strings.Contains(out.String(), "usage: afference mcp") {
 			t.Fatalf("Run(%v) stdout=%q want usage text", args, out.String())
 		}
 	}
@@ -1129,14 +1129,14 @@ func TestMCPHelpAndOfflineList(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"-h"}, "usage: affer mcp"},
-		{[]string{"--help"}, "usage: affer mcp"},
-		{[]string{"list", "-h"}, "usage: affer mcp list"},
-		{[]string{"list", "--help"}, "usage: affer mcp list"},
-		{[]string{"add", "--help"}, "usage: affer mcp add"},
-		{[]string{"get", "--help"}, "usage: affer mcp get"},
-		{[]string{"remove", "--help"}, "usage: affer mcp remove"},
-		{[]string{"serve-proxy", "--help"}, "usage: affer mcp serve-proxy"},
+		{[]string{"-h"}, "usage: afference mcp"},
+		{[]string{"--help"}, "usage: afference mcp"},
+		{[]string{"list", "-h"}, "usage: afference mcp list"},
+		{[]string{"list", "--help"}, "usage: afference mcp list"},
+		{[]string{"add", "--help"}, "usage: afference mcp add"},
+		{[]string{"get", "--help"}, "usage: afference mcp get"},
+		{[]string{"remove", "--help"}, "usage: afference mcp remove"},
+		{[]string{"serve-proxy", "--help"}, "usage: afference mcp serve-proxy"},
 	} {
 		var out, errOut strings.Builder
 		c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, nil)
@@ -1166,9 +1166,9 @@ func TestMCPHelpAndOfflineList(t *testing.T) {
 		"--offline", "--config", cfgPath, "mcp", "list",
 	})
 	if code := c.Run(); code != ExitOK {
-		t.Fatalf("affer --offline mcp list code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
+		t.Fatalf("afference --offline mcp list code=%d want %d (out=%q err=%q)", code, ExitOK, out.String(), errOut.String())
 	}
 	if !strings.Contains(out.String(), "skipped (offline mode)") {
-		t.Fatalf("affer --offline mcp list stdout=%q want %q", out.String(), "skipped (offline mode)")
+		t.Fatalf("afference --offline mcp list stdout=%q want %q", out.String(), "skipped (offline mode)")
 	}
 }

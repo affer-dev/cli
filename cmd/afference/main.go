@@ -1,4 +1,4 @@
-// Command affer is the thin binary entrypoint.
+// Command afference is the thin binary entrypoint.
 package main
 
 import (

@@ -15,7 +15,7 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-// cmdModels implements `affer models`.
+// cmdModels implements `afference models`.
 func (c *CLI) cmdModels(args []string) int {
 	provider := ""
 	all := false
@@ -25,23 +25,23 @@ func (c *CLI) cmdModels(args []string) int {
 		a := args[i]
 		switch {
 		case a == "-h" || a == "--help":
-			fmt.Fprintln(c.out(), "usage: affer models [--provider <name>] [--all] [--refresh] [--offline] [--json]")
+			fmt.Fprintln(c.out(), "usage: afference models [--provider <name>] [--all] [--refresh] [--offline] [--json]")
 			return ExitOK
 		case a == "--provider":
 			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer models: --provider requires a value")
+				fmt.Fprintln(c.err(), "afference models: --provider requires a value")
 				return ExitUsage
 			}
 			i++
 			provider = strings.ToLower(strings.TrimSpace(args[i]))
 			if provider == "" {
-				fmt.Fprintln(c.err(), "affer models: --provider requires a non-empty value")
+				fmt.Fprintln(c.err(), "afference models: --provider requires a non-empty value")
 				return ExitUsage
 			}
 		case strings.HasPrefix(a, "--provider="):
 			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--provider=")))
 			if provider == "" {
-				fmt.Fprintln(c.err(), "affer models: --provider requires a non-empty value")
+				fmt.Fprintln(c.err(), "afference models: --provider requires a non-empty value")
 				return ExitUsage
 			}
 		case a == "--all":
@@ -53,14 +53,14 @@ func (c *CLI) cmdModels(args []string) int {
 		case a == "--offline":
 			c.Offline = true
 		default:
-			fmt.Fprintf(c.err(), "affer models: unknown flag %q\n", a)
+			fmt.Fprintf(c.err(), "afference models: unknown flag %q\n", a)
 			return ExitUsage
 		}
 	}
 
 	cfg, err := c.loadConfig()
 	if err != nil {
-		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "afference: %v\n", err)
 		return ExitError
 	}
 	if provider == "" {
@@ -73,7 +73,7 @@ func (c *CLI) cmdModels(args []string) int {
 			fmt.Fprintln(c.out(), "{}")
 			return ExitOK
 		}
-		fmt.Fprintln(c.out(), "no connected providers or configured model (use --provider, --all, or `affer auth login <provider>`)")
+		fmt.Fprintln(c.out(), "no connected providers or configured model (use --provider, --all, or `afference auth login <provider>`)")
 		return ExitOK
 	}
 
@@ -112,7 +112,7 @@ func (c *CLI) cmdModels(args []string) int {
 	if refresh && (cfg.Offline || c.Offline) && provider != "" {
 		baseURL := aiProviderConfig(provider, cfg.Providers[provider], dataDir).BaseURL
 		if err := local.CheckEndpointAllowed(baseURL, true); err != nil {
-			fmt.Fprintf(c.err(), "affer models: --refresh blocked for remote provider %q: %v\n", provider, err)
+			fmt.Fprintf(c.err(), "afference models: --refresh blocked for remote provider %q: %v\n", provider, err)
 			return ExitError
 		}
 	}

@@ -17,7 +17,7 @@ import (
 	"github.com/affer-dev/affer/internal/cli"
 )
 
-// builtBinary is the compiled cmd/affer binary, built once per process.
+// builtBinary is the compiled cmd/afference binary, built once per process.
 var (
 	binOnce   sync.Once
 	binPath   string
@@ -56,15 +56,15 @@ func buildBinary(t *testing.T) string {
 			binErr = err
 			return
 		}
-		name := "affer"
+		name := "afference"
 		if runtime.GOOS == "windows" {
 			name += ".exe"
 		}
 		binPath = filepath.Join(dir, name)
-		cmd := exec.Command(goTool(), "build", "-o", binPath, "./cmd/affer")
+		cmd := exec.Command(goTool(), "build", "-o", binPath, "./cmd/afference")
 		cmd.Dir = repoRoot(t)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			binErr = fmt.Errorf("go build ./cmd/affer: %v: %s", err, out)
+			binErr = fmt.Errorf("go build ./cmd/afference: %v: %s", err, out)
 		}
 	})
 	if binErr != nil {

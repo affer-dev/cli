@@ -257,7 +257,7 @@ func TestSessionCommandsHelpFlags(t *testing.T) {
 			if code != ExitOK {
 				t.Fatalf("%s %s: code=%d want ExitOK (out=%q err=%q)", cmd, flag, code, out, errOut)
 			}
-			if !strings.Contains(out, "usage: affer "+cmd) {
+			if !strings.Contains(out, "usage: afference "+cmd) {
 				t.Fatalf("%s %s: stdout=%q, want usage text for %s", cmd, flag, out, cmd)
 			}
 		}
@@ -302,7 +302,7 @@ func TestSessionsHelpFlags(t *testing.T) {
 		if code != ExitOK {
 			t.Fatalf("sessions %s: code=%d want ExitOK (out=%q err=%q)", flag, code, out, errOut)
 		}
-		if !strings.Contains(out, "usage: affer sessions") {
+		if !strings.Contains(out, "usage: afference sessions") {
 			t.Fatalf("sessions %s: stdout=%q, want usage text", flag, out)
 		}
 	}

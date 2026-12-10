@@ -14,13 +14,13 @@ func TestDoctorHelpFlags(t *testing.T) {
 		var out, errOut bytes.Buffer
 		c := New(IO{Stdout: &out, Stderr: &errOut}, []string{"doctor", flag})
 		if code := c.Run(); code != ExitOK {
-			t.Fatalf("affer doctor %s: code=%d want ExitOK (out=%q err=%q)", flag, code, out.String(), errOut.String())
+			t.Fatalf("afference doctor %s: code=%d want ExitOK (out=%q err=%q)", flag, code, out.String(), errOut.String())
 		}
-		if !strings.Contains(out.String(), "usage: affer doctor") {
-			t.Fatalf("affer doctor %s: stdout=%q, want usage text", flag, out.String())
+		if !strings.Contains(out.String(), "usage: afference doctor") {
+			t.Fatalf("afference doctor %s: stdout=%q, want usage text", flag, out.String())
 		}
 		if errOut.Len() != 0 {
-			t.Fatalf("affer doctor %s: unexpected stderr=%q", flag, errOut.String())
+			t.Fatalf("afference doctor %s: unexpected stderr=%q", flag, errOut.String())
 		}
 	}
 }

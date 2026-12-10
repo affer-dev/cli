@@ -155,8 +155,8 @@ func TestComposerUnfocusedBorderAndPopupNoBackgroundBleed(t *testing.T) {
 func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	th := NewTheme(builtinPalettes["affer"], true)
 	out := RenderBanner(BannerInfo{
-		AppName: "affer",
-		Version: "0.0.3-beta",
+		AppName: "afference",
+		Version: "beta",
 		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/ernie-5.5-flash-preview:free",
 		Cwd:     `C:\Users\devuser`,
@@ -173,7 +173,7 @@ func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	want := []string{
 		"Tips for getting started",
 		"",
-		"Ask affer to edit files or run commands",
+		"Ask afference to edit or run commands",
 		"",
 		"/help for commands & shortcuts",
 		"",

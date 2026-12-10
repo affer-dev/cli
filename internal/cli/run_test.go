@@ -88,7 +88,7 @@ func TestPipedStdinRequiresPrompt(t *testing.T) {
 	}
 }
 
-// TestExpandRunPrompt covers slash-command semantics for `affer run`:
+// TestExpandRunPrompt covers slash-command semantics for `afference run`:
 // builtins reject, custom .md commands expand, unknown "/..." passes through.
 func TestExpandRunPrompt(t *testing.T) {
 	tmp := t.TempDir()

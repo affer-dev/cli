@@ -92,13 +92,13 @@ func New(io IO, args []string) *CLI {
 	return &CLI{IO: io, Env: Env{}, Args: args}
 }
 
-var usageText = fmt.Sprintf(`affer %s — coding agent CLI`, Version) + `
+var usageText = fmt.Sprintf(`afference %s — coding agent CLI`, Version) + `
 
-Usage: affer <command> [flags]
-       affer run [flags] [prompt]
+Usage: afference <command> [flags]
+       afference run [flags] [prompt]
 
 Commands:
-  tui              interactive terminal UI (bare "affer" also starts it)
+  tui              interactive terminal UI (bare "afference" also starts it)
   run              one-shot agent run (accepts piped stdin)
   resume           resume an existing session (by ID or name, or --last)
   fork             fork a session into a new session (optionally --before-turn)
@@ -148,17 +148,17 @@ func (c *CLI) Run() int {
 		}
 		switch {
 		case a == "-c" || a == "--continue":
-			// Keep parsing global flags (affer -c --config x); the tui
+			// Keep parsing global flags (afference -c --config x); the tui
 			// subcommand is assembled after the loop.
 			continueLast = true
 		case a == "--version" || a == "-V":
-			fmt.Fprintf(c.out(), "affer %s\n", Version)
+			fmt.Fprintf(c.out(), "afference %s\n", Version)
 			return ExitOK
 		case a == "--help" || a == "-h" || a == "help":
 			c.helpOnly = true
 		case a == "--config":
 			if i+1 >= len(c.Args) {
-				fmt.Fprintln(c.err(), "affer: --config requires a value")
+				fmt.Fprintln(c.err(), "afference: --config requires a value")
 				return ExitUsage
 			}
 			i++
@@ -167,7 +167,7 @@ func (c *CLI) Run() int {
 			c.Config = strings.TrimPrefix(a, "--config=")
 		case a == "--data-dir":
 			if i+1 >= len(c.Args) {
-				fmt.Fprintln(c.err(), "affer: --data-dir requires a value")
+				fmt.Fprintln(c.err(), "afference: --data-dir requires a value")
 				return ExitUsage
 			}
 			i++
@@ -176,32 +176,32 @@ func (c *CLI) Run() int {
 			c.DataDir = strings.TrimPrefix(a, "--data-dir=")
 		case a == "--sandbox":
 			if i+1 >= len(c.Args) {
-				fmt.Fprintln(c.err(), "affer: --sandbox requires a value")
+				fmt.Fprintln(c.err(), "afference: --sandbox requires a value")
 				return ExitUsage
 			}
 			i++
 			mode, err := sandbox.ParseMode(c.Args[i])
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "afference: %v\n", err)
 				return ExitUsage
 			}
 			c.SandboxMode = string(mode)
 		case strings.HasPrefix(a, "--sandbox="):
 			mode, err := sandbox.ParseMode(strings.TrimPrefix(a, "--sandbox="))
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				fmt.Fprintf(c.err(), "afference: %v\n", err)
 				return ExitUsage
 			}
 			c.SandboxMode = string(mode)
 		case a == "--map-budget":
 			if i+1 >= len(c.Args) {
-				fmt.Fprintln(c.err(), "affer: --map-budget requires a value")
+				fmt.Fprintln(c.err(), "afference: --map-budget requires a value")
 				return ExitUsage
 			}
 			i++
 			n, err := strconv.Atoi(strings.TrimSpace(c.Args[i]))
 			if err != nil || n < 0 {
-				fmt.Fprintf(c.err(), "affer: invalid --map-budget %q\n", c.Args[i])
+				fmt.Fprintf(c.err(), "afference: invalid --map-budget %q\n", c.Args[i])
 				return ExitUsage
 			}
 			c.MapBudget = n
@@ -210,7 +210,7 @@ func (c *CLI) Run() int {
 			v := strings.TrimPrefix(a, "--map-budget=")
 			n, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil || n < 0 {
-				fmt.Fprintf(c.err(), "affer: invalid --map-budget %q\n", v)
+				fmt.Fprintf(c.err(), "afference: invalid --map-budget %q\n", v)
 				return ExitUsage
 			}
 			c.MapBudget = n
@@ -223,7 +223,7 @@ func (c *CLI) Run() int {
 			positional = append(positional, c.Args[i+1:]...)
 			i = len(c.Args)
 		case strings.HasPrefix(a, "-") && len(a) > 1 && a != "-":
-			fmt.Fprintf(c.err(), "affer: unknown flag %q\n\n%s", a, usageText)
+			fmt.Fprintf(c.err(), "afference: unknown flag %q\n\n%s", a, usageText)
 			return ExitUsage
 		default:
 			positional = append(positional, a)
@@ -332,10 +332,10 @@ func (c *CLI) Run() int {
 	case "completion":
 		code = c.cmdCompletion(rest)
 	case "version":
-		fmt.Fprintf(c.out(), "affer %s\n", Version)
+		fmt.Fprintf(c.out(), "afference %s\n", Version)
 		code = ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
+		fmt.Fprintf(c.err(), "afference: unknown command %q\n\n%s", cmd, usageText)
 		code = ExitUsage
 	}
 	c.finishCommandTelemetry(cmd, code, cmdStart, headless, skipTelRecord)
@@ -346,45 +346,45 @@ func (c *CLI) Run() int {
 func (c *CLI) printSubcommandHelp(cmd string) {
 	switch cmd {
 	case "run":
-		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --map-budget <n>, --offline, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+		fmt.Fprint(c.out(), "usage: afference run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --sandbox <mode>, --map-budget <n>, --offline, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
 	case "tui":
-		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline]\n")
+		fmt.Fprint(c.out(), "usage: afference tui [--session <id|name>] [--last|-c] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline]\n")
 	case "resume":
-		fmt.Fprint(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
 	case "fork":
-		fmt.Fprint(c.out(), "usage: affer fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]\n")
 	case "archive":
-		fmt.Fprint(c.out(), "usage: affer archive <id|name> [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference archive <id|name> [--json]\n")
 	case "unarchive":
-		fmt.Fprint(c.out(), "usage: affer unarchive <id|name> [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference unarchive <id|name> [--json]\n")
 	case "delete":
-		fmt.Fprint(c.out(), "usage: affer delete <id|name> --force [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference delete <id|name> --force [--json]\n")
 	case "queue":
-		fmt.Fprint(c.out(), "usage: affer queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]\n")
 	case "migrate-rollouts":
-		fmt.Fprint(c.out(), "usage: affer migrate-rollouts [--apply] [--thread <id>] [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference migrate-rollouts [--apply] [--thread <id>] [--json]\n")
 	case "sessions":
-		fmt.Fprint(c.out(), "usage: affer sessions [list|show|fork|archive|unarchive|pin|unpin|delete|rename|revert|turns|items|queue|backfill|migrate] [flags]\n")
+		fmt.Fprint(c.out(), "usage: afference sessions [list|show|fork|archive|unarchive|pin|unpin|delete|rename|revert|turns|items|queue|backfill|migrate] [flags]\n")
 	case "models":
-		fmt.Fprint(c.out(), "usage: affer models [--provider <name>] [--all] [--json] [--refresh]\n")
+		fmt.Fprint(c.out(), "usage: afference models [--provider <name>] [--all] [--json] [--refresh]\n")
 	case "mcp":
-		fmt.Fprint(c.out(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]\n")
+		fmt.Fprint(c.out(), "usage: afference mcp <list|add|remove|get|serve-proxy> [flags]\n")
 	case "auth":
-		fmt.Fprint(c.out(), "usage: affer auth <login|logout|status|list> [provider] [key]\n")
+		fmt.Fprint(c.out(), "usage: afference auth <login|logout|status|list> [provider] [key]\n")
 	case "config":
-		fmt.Fprint(c.out(), "usage: affer config <list|show|get|set|schema> [...]\n")
+		fmt.Fprint(c.out(), "usage: afference config <list|show|get|set|schema> [...]\n")
 	case "telemetry":
-		fmt.Fprint(c.out(), "usage: affer telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference telemetry <status|enable|disable|stats|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
 	case "trust", "untrust":
-		fmt.Fprintf(c.out(), "usage: affer %s [--dir <project>]\n", cmd)
+		fmt.Fprintf(c.out(), "usage: afference %s [--dir <project>]\n", cmd)
 	case "doctor":
-		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
+		fmt.Fprint(c.out(), "usage: afference doctor [--json]\n")
 	case "serve":
-		fmt.Fprint(c.out(), "usage: affer serve [--port 3457] [--sandbox <mode>] [--map-budget <n>]\n")
+		fmt.Fprint(c.out(), "usage: afference serve [--port 3457] [--sandbox <mode>] [--map-budget <n>]\n")
 	case "upgrade":
-		fmt.Fprint(c.out(), "usage: affer upgrade [--check]\n")
+		fmt.Fprint(c.out(), "usage: afference upgrade [--check]\n")
 	case "completion":
-		fmt.Fprint(c.out(), "usage: affer completion <bash|zsh|fish>\n")
+		fmt.Fprint(c.out(), "usage: afference completion <bash|zsh|fish>\n")
 	default:
 		fmt.Fprint(c.out(), usageText)
 	}
