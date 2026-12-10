@@ -557,3 +557,84 @@ func TestLoadTokenRejectsOversizedFile(t *testing.T) {
 		t.Fatalf("loadToken oversized err = %v, want exceeds error", err)
 	}
 }
+
+func TestLoadTokenRejectsSymlinkAndLeavesTargetUntouched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink mode test skipped on windows")
+	}
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "target.txt")
+	wantContent := "original-target-content\n"
+	if err := os.WriteFile(target, []byte(wantContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "server.token")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	s := New(ServerDeps{TokenPath: link})
+	if _, err := s.loadToken(); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("loadToken symlink err = %v, want not a regular file error", err)
+	}
+
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o644 {
+		t.Fatalf("symlink target mode mutated to %o, want 644", perm)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != wantContent {
+		t.Fatalf("symlink target contents mutated to %q, want %q", string(got), wantContent)
+	}
+}
+
+func TestEmptySessionsAndQueueReturnJSONArray(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+
+	// Empty store -> GET /sessions must return [] (not null).
+	{
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /sessions status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "[]" {
+			t.Fatalf("GET /sessions empty body = %q, want %q", body, "[]")
+		}
+	}
+
+	// Session with zero queued items -> GET /sessions/{id}/queue must return [] (not null).
+	if _, err := st.CreateSession(&schema.Session{ID: "empty-q", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	{
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sessions/empty-q/queue", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /sessions/empty-q/queue status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if body := strings.TrimSpace(rec.Body.String()); body != "[]" {
+			t.Fatalf("GET /sessions/empty-q/queue empty body = %q, want %q", body, "[]")
+		}
+	}
+}

@@ -106,12 +106,15 @@ func (s *Server) loadToken() (string, error) {
 	}
 	path := s.TokenPath()
 	readExisting := func() (string, bool, error) {
-		info, err := os.Stat(path)
+		info, err := os.Lstat(path)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return "", false, nil
 			}
 			return "", false, err
+		}
+		if !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("server token path %s is not a regular file", path)
 		}
 		if info.Size() > maxTokenFileBytes {
 			return "", false, fmt.Errorf("server token file %s exceeds %d bytes", path, maxTokenFileBytes)
@@ -129,6 +132,11 @@ func (s *Server) loadToken() (string, error) {
 			return "", false, err
 		}
 		defer f.Close()
+		if fi, err := f.Stat(); err != nil {
+			return "", false, err
+		} else if !fi.Mode().IsRegular() {
+			return "", false, fmt.Errorf("server token path %s is not a regular file", path)
+		}
 		data, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
 		if err != nil {
 			return "", false, err
@@ -333,6 +341,9 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if sessions == nil {
+		sessions = []*schema.Session{}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(sessions)
 }
@@ -442,6 +453,9 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
+			}
+			if items == nil {
+				items = []*schema.QueuedItem{}
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(items)
