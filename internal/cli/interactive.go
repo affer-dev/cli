@@ -2,7 +2,7 @@ package cli
 
 import (
 	"fmt"
-	"os"
+	"io"
 	"strconv"
 	"strings"
 
@@ -11,73 +11,106 @@ import (
 	"github.com/affer-dev/affer/internal/tui"
 )
 
-// cmdTUI implements the bare `affer tui` command; it wires the loaded
-// config into internal/tui.RunInteractive.
-func (c *CLI) cmdTUI(args []string) int {
-	var sessionID string
-	var sandboxMode string
-	var mapBudget int
-	var mapBudgetSet bool
-	var prompt []string
-	var continueLast, ephemeral bool
+type tuiFlags struct {
+	SessionID    string
+	SandboxMode  string
+	MapBudget    int
+	MapBudgetSet bool
+	Prompt       []string
+	ContinueLast bool
+	Ephemeral    bool
+	Offline      bool
+}
+
+func parseTUIFlags(args []string, out, errOut io.Writer) (*tuiFlags, int) {
+	f := &tuiFlags{}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			f.Prompt = append(f.Prompt, args[i+1:]...)
+			break
+		}
 		key, after, hasEq := strings.Cut(a, "=")
 		switch {
+		case a == "-h" || a == "--help":
+			fmt.Fprintln(out, "usage: affer tui [--session|-s|--resume <id>] [--continue|-c|--last] [--ephemeral] [--sandbox <mode>] [--map-budget <n>] [--offline] [--] [prompt]")
+			return nil, ExitOK
 		case a == "--ephemeral":
-			ephemeral = true
+			f.Ephemeral = true
 		case a == "--continue" || a == "-c" || a == "--last":
-			continueLast = true
-		case a == "--session" || a == "-s" || a == "--resume":
-			if i+1 >= len(args) {
-				fmt.Fprintf(c.err(), "affer tui: %s requires a value\n", a)
-				return ExitUsage
+			f.ContinueLast = true
+		case key == "--session" || key == "-s" || key == "--resume":
+			val := after
+			if !hasEq {
+				if i+1 >= len(args) {
+					fmt.Fprintf(errOut, "affer tui: %s requires a value\n", key)
+					return nil, ExitUsage
+				}
+				i++
+				val = args[i]
 			}
-			i++
-			sessionID = args[i]
+			if strings.TrimSpace(val) == "" {
+				fmt.Fprintf(errOut, "affer tui: %s requires a value\n", key)
+				return nil, ExitUsage
+			}
+			f.SessionID = val
 		case key == "--sandbox":
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(c.err(), "affer tui: --sandbox requires a value")
-					return ExitUsage
+					fmt.Fprintln(errOut, "affer tui: --sandbox requires a value")
+					return nil, ExitUsage
 				}
 				i++
 				val = args[i]
 			}
 			mode, err := sandbox.ParseMode(val)
 			if err != nil {
-				fmt.Fprintf(c.err(), "affer tui: %v\n", err)
-				return ExitUsage
+				fmt.Fprintf(errOut, "affer tui: %v\n", err)
+				return nil, ExitUsage
 			}
-			sandboxMode = string(mode)
+			f.SandboxMode = string(mode)
 		case key == "--map-budget":
 			val := after
 			if !hasEq {
 				if i+1 >= len(args) {
-					fmt.Fprintln(c.err(), "affer tui: --map-budget requires a value")
-					return ExitUsage
+					fmt.Fprintln(errOut, "affer tui: --map-budget requires a value")
+					return nil, ExitUsage
 				}
 				i++
 				val = args[i]
 			}
 			n, err := strconv.Atoi(strings.TrimSpace(val))
 			if err != nil || n < 0 {
-				fmt.Fprintf(c.err(), "affer tui: invalid --map-budget %q\n", val)
-				return ExitUsage
+				fmt.Fprintf(errOut, "affer tui: invalid --map-budget %q\n", val)
+				return nil, ExitUsage
 			}
-			mapBudget = n
-			mapBudgetSet = true
+			f.MapBudget = n
+			f.MapBudgetSet = true
 		case a == "--offline":
-			c.Offline = true
+			f.Offline = true
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
-				return ExitUsage
+				fmt.Fprintf(errOut, "affer tui: unknown flag %q\n", a)
+				return nil, ExitUsage
 			}
-			prompt = append(prompt, a)
+			f.Prompt = append(f.Prompt, a)
 		}
 	}
+	return f, -1
+}
+
+// cmdTUI implements the bare `affer tui` command; it wires the loaded
+// config into internal/tui.RunInteractive.
+func (c *CLI) cmdTUI(args []string) int {
+	flags, code := parseTUIFlags(args, c.out(), c.err())
+	if code != -1 {
+		return code
+	}
+	if flags.Offline {
+		c.Offline = true
+	}
+	sessionID := flags.SessionID
 	cfg, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
@@ -87,17 +120,17 @@ func (c *CLI) cmdTUI(args []string) int {
 	if !ok {
 		return ExitError
 	}
-	if sandboxMode != "" {
+	if flags.SandboxMode != "" {
 		cp := *cfg
-		cp.Sandbox.Mode = sandboxMode
+		cp.Sandbox.Mode = flags.SandboxMode
 		cfg = &cp
 	}
-	if mapBudgetSet {
+	if flags.MapBudgetSet {
 		cp := *cfg
-		cp.MapBudget = mapBudget
+		cp.MapBudget = flags.MapBudget
 		cfg = &cp
 	}
-	if continueLast && sessionID == "" {
+	if flags.ContinueLast && sessionID == "" {
 		if st, serr := store.Open(dbPath(cfg)); serr == nil {
 			sessionID = latestSessionID(st, projectDir())
 			st.Close()
@@ -117,14 +150,14 @@ func (c *CLI) cmdTUI(args []string) int {
 		Config:        cfg,
 		DataDir:       c.effectiveDataDir(cfg),
 		SessionID:     sessionID,
-		Ephemeral:     ephemeral,
-		InitialPrompt: strings.Join(prompt, " "),
+		Ephemeral:     flags.Ephemeral,
+		InitialPrompt: strings.Join(flags.Prompt, " "),
 		// Piped stdin (scripts, `echo "/recap" | affer tui`) runs headless
 		// through runPiped, which also dispatches slash commands.
 		PipedMode: !isTTY(stdinOrNil()),
 	}
 	if err := tui.RunInteractive(opts); err != nil {
-		fmt.Fprintf(os.Stderr, "affer: %v\n", err)
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
 	return ExitOK
