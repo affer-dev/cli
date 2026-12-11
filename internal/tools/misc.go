@@ -69,21 +69,25 @@ func registerTodo(r *Registry) {
 
 func registerTask(r *Registry) {
 	r.add(Def{
-		Name: "task",
-		Description: "Delegate a specific bounded task with a short description and a self-contained prompt. " +
-			"Supply the goal, relevant paths/context, constraints, and expected findings; the helper does not inherit the conversation. " +
-			"The built-in task profile is read-only. Returns only its final answer, or a visible error and partial findings " +
-			"if it fails, times out, or reaches its round budget. Verify important findings before relying on them.",
+		Name:        "task",
+		Description: "Dispatch a general-purpose subagent with a self-contained prompt and optional provider/model override. Subagents run with the active session toolset (except nested task) and can be dispatched in parallel for independent tasks.",
 		Params: objSchema(map[string]any{
-			"description": strP("short task label"),
-			"prompt":      strP("full instructions for the subagent"),
-			"agent":       strP("optional agent profile name"),
+			"description": strP("short task label shown in the UI (e.g. 'check shader precision')"),
+			"prompt":      strP("complete self-contained instructions for the subagent"),
+			"model":       strP("optional provider/model override (e.g. 'tokenrouter/deepseek-v4.1-free'); defaults to the active session model"),
+			"agent":       strP("optional custom profile name from .affer/agents/*.md; omit for a dynamic general-purpose subagent"),
 		}, "description", "prompt"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx.Task == nil {
 			return Result{IsErr: true, Output: "task tool unavailable in this context"}
 		}
-		out, err := ctx.Task(argStr(args, "description"), argStr(args, "prompt"), argStr(args, "agent"))
+		out, err := ctx.Task(TaskRequest{
+			CallID:      argStr(args, internalCallIDArg),
+			Description: argStr(args, "description"),
+			Prompt:      argStr(args, "prompt"),
+			Model:       argStr(args, "model"),
+			Agent:       argStr(args, "agent"),
+		})
 		if err != nil {
 			message := err.Error()
 			if strings.TrimSpace(out) != "" {
@@ -123,9 +127,8 @@ func normalizeDiagPath(ctx *Context, p string) string {
 
 func registerAsk(r *Registry) {
 	r.add(Def{
-		Name: "ask",
-		Description: "Ask the user one or more questions with optional options. " +
-			"Returns an explicit error in headless mode.",
+		Name:        "ask",
+		Description: "Ask the user clarifying questions (interactive mode only).",
 		Params: objSchema(map[string]any{
 			"questions": map[string]any{
 				"type": "array",

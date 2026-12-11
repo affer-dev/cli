@@ -683,3 +683,113 @@ func TestExecuteChatLoopOnHTTPErrorRetryCap(t *testing.T) {
 		t.Fatalf("expected 400 AiError after OnHTTPError retry cap, got %+v", gotErr)
 	}
 }
+
+func TestDoWithRetryTransientVsRateLimitBackoff(t *testing.T) {
+	oldBase := retryBaseDelay
+	oldTransient := transientRetryBaseDelay
+	retryBaseDelay = 40 * time.Millisecond
+	transientRetryBaseDelay = 10 * time.Millisecond
+	t.Cleanup(func() {
+		retryBaseDelay = oldBase
+		transientRetryBaseDelay = oldTransient
+	})
+
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		retryAfter string
+		networkCut bool
+		minWait    time.Duration
+		maxWait    time.Duration
+	}{
+		{
+			name:    "503_uses_transient_backoff",
+			status:  http.StatusServiceUnavailable,
+			body:    `{"error":{"message":"service temporarily unavailable"}}`,
+			minWait: 10 * time.Millisecond,
+			maxWait: 20 * time.Millisecond,
+		},
+		{
+			name:       "network_err_uses_transient_backoff",
+			networkCut: true,
+			minWait:    10 * time.Millisecond,
+			maxWait:    20 * time.Millisecond,
+		},
+		{
+			name:    "429_uses_rate_limit_backoff",
+			status:  http.StatusTooManyRequests,
+			body:    `{"error":{"message":"too many requests"}}`,
+			minWait: 40 * time.Millisecond,
+			maxWait: 60 * time.Millisecond,
+		},
+		{
+			name:    "529_uses_rate_limit_backoff",
+			status:  529,
+			body:    `{"error":{"message":"overloaded"}}`,
+			minWait: 40 * time.Millisecond,
+			maxWait: 60 * time.Millisecond,
+		},
+		{
+			name:    "503_with_rate_limit_body_uses_rate_limit_backoff",
+			status:  http.StatusServiceUnavailable,
+			body:    `{"error":{"message":"rate limit exceeded"}}`,
+			minWait: 40 * time.Millisecond,
+			maxWait: 60 * time.Millisecond,
+		},
+		{
+			name:       "retry_after_overrides_transient_backoff",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"error":{"message":"backend restarting"}}`,
+			retryAfter: "0.06",
+			minWait:    60 * time.Millisecond,
+			maxWait:    60 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if attempts.Add(1) == 1 {
+					if tc.networkCut {
+						if hj, ok := w.(http.Hijacker); ok {
+							conn, _, err := hj.Hijack()
+							if err == nil {
+								_ = conn.Close()
+								return
+							}
+						}
+					}
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer srv.Close()
+
+			bp := &baseProvider{}
+			var gotWait time.Duration
+			var retries int
+			resp, err := bp.doWithRetry(context.Background(), srv.Client(), srv.URL, nil, []byte(`{}`), func(info RetryInfo) {
+				retries++
+				gotWait = info.Wait
+			})
+			if err != nil {
+				t.Fatalf("doWithRetry: %v", err)
+			}
+			resp.Body.Close()
+			if retries != 1 {
+				t.Fatalf("retries = %d, want 1", retries)
+			}
+			if gotWait < tc.minWait || gotWait > tc.maxWait {
+				t.Fatalf("wait = %v, want in [%v, %v]", gotWait, tc.minWait, tc.maxWait)
+			}
+		})
+	}
+}

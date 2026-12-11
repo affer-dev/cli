@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/x/ansi"
@@ -12,24 +11,14 @@ func (m model) renderRequestPrompt() string {
 	r := m.req.req
 	switch r.kind {
 	case "permission":
-		body := fmt.Sprintf("Allow %s? — %s", r.call.Tool, r.preview)
-		lines := strings.Split(ansi.Wrap(body, max(12, m.width-8), " \t-"), "\n")
-		if budget := max(2, m.height-12); len(lines) > budget {
-			body = strings.Join(lines[:budget-1], "\n") + "\n[... preview shortened to fit; inspect the source for full details]"
-		} else {
-			body = strings.Join(lines, "\n")
-		}
-		allowLabel := "Allow once y   Always allow a   Deny n / esc"
-		if r.call.Tool == "bash" {
-			allowLabel = "Allow once y   Allow this command for session a   Deny n / esc"
-		}
-		return renderRequestCard(
-			"Permission required",
+		return renderPermissionPromptForAgent(
+			r.subagentLabel,
 			r.call.Tool,
-			body,
-			"",
-			allowLabel,
+			r.preview,
+			m.permIdx,
+			m.permFeedback,
 			m.width,
+			m.height,
 			t,
 		)
 	case "ask":
@@ -39,15 +28,27 @@ func (m model) renderRequestPrompt() string {
 		if opts != "" {
 			body += " (" + opts + ")"
 		}
+		innerW, _ := popupBoxInnerWidth(m.width)
+		lines := strings.Split(ansi.Wrap(body, max(12, innerW), " \t-"), "\n")
+		if budget := max(2, m.height-14); m.height > 0 && len(lines) > budget {
+			body = strings.Join(lines[:budget-1], "\n") + "\n[... question shortened to fit]"
+		} else {
+			body = strings.Join(lines, "\n")
+		}
 		header := q.Header
 		if header == "" {
 			header = "Question"
 		}
+		askMaxRows := 10
+		if m.height > 0 {
+			askMaxRows = max(6, min(12, m.height/3))
+		}
+		inputBlock, _ := formatWrappedAskInput(m.askBuf, m.askCursor, innerW, askMaxRows)
 		return renderRequestCard(
 			"Input requested",
 			header,
 			body,
-			"> "+m.askBuf+"▏",
+			inputBlock,
 			"Submit enter   Cancel esc",
 			m.width,
 			t,

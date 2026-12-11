@@ -26,7 +26,7 @@ func TestMCPAndSubagentHugeOutputsCappedAndSpilled(t *testing.T) {
 	ctx := &Context{
 		Root:      t.TempDir(),
 		OutputDir: outDir,
-		Task: func(_, _, _ string) (string, error) {
+		Task: func(TaskRequest) (string, error) {
 			return huge, nil
 		},
 	}

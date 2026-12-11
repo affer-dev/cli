@@ -227,6 +227,28 @@ func (s *Store) ListConversationSessions(projectDir string, limit int, allProjec
 	return out, rows.Err()
 }
 
+// ListChildSessions returns all direct child sessions (e.g. subagents) of
+// parentID ordered chronologically by creation time.
+func (s *Store) ListChildSessions(parentID string) ([]*schema.Session, error) {
+	if strings.TrimSpace(parentID) == "" {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT `+sessionCols+` FROM sessions WHERE parent_id = ? ORDER BY time_created ASC, id ASC`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*schema.Session
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
 // UpdateSessionTouch bumps time_updated and recency_at to now.
 func (s *Store) UpdateSessionTouch(id string, now int64) error {
 	_, err := s.db.Exec(`UPDATE sessions SET time_updated = ?, recency_at = MAX(recency_at, ?) WHERE id = ?`, now, now, id)
@@ -439,6 +461,7 @@ func (s *Store) DeleteSession(id string) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	_, _ = s.PruneOrphanFileBlobs()
 	for _, rp := range rolloutPaths {
 		_ = os.Remove(rp)
 	}
@@ -540,6 +563,21 @@ func (s *Store) MessageCount(sessionID string) (int64, error) {
 	var n int64
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sessionID).Scan(&n)
 	return n, err
+}
+
+// LatestMessageID returns the ID of the most recently appended message in a
+// session (matching History's rowid ordering), or "" when the session has no
+// messages or does not exist.
+func (s *Store) LatestMessageID(sessionID string) (string, error) {
+	var id string
+	err := s.db.QueryRow(
+		`SELECT id FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT 1`,
+		sessionID,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
 }
 
 // AppendMessage persists a message and its parts via the unified rollout-first

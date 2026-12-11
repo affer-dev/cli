@@ -569,7 +569,7 @@ func TestOpenAITransportsUnknownPricing(t *testing.T) {
 			}
 		})
 	}
-	if ThinkingBudget("ultra", 65536) != 32768 || ThinkingBudget("ultra", 8192) != 7168 {
+	if ThinkingBudget("ultra", 65536) != 32768 || ThinkingBudget("ultra", 8192) != 6144 {
 		t.Fatal("ultra thinking budget missing or exceeds output allowance")
 	}
 }

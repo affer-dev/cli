@@ -446,20 +446,15 @@ func TestGate6PreToolUseExit2Hook(t *testing.T) {
 }
 
 // TestGate6SubagentDefinitions loads a custom .md subagent definition
-// and verifies the builtin task agent restricts tools to read-only.
+// and verifies the builtin task agent is general-purpose (no hardcoded
+// read-only tool cap; inherits active toolset minus task, governed by permissions).
 func TestGate6SubagentDefinitions(t *testing.T) {
 	b := subagents.Builtin()
 	if b.Name != "task" || b.Source != "builtin" {
 		t.Fatalf("builtin = %+v", b)
 	}
-	banned := map[string]bool{"write_file": true, "edit": true, "patch": true, "bash": true, "write": true, "fetch": true}
-	if len(b.Tools) == 0 {
-		t.Fatal("builtin task agent exposes no tools")
-	}
-	for _, tool := range b.Tools {
-		if banned[tool] {
-			t.Errorf("builtin task agent exposes mutating tool %q", tool)
-		}
+	if len(b.Tools) != 0 {
+		t.Fatalf("builtin task agent should inherit active toolset (Tools=nil), got %v", b.Tools)
 	}
 
 	userDir := filepath.Join(t.TempDir(), "agents")

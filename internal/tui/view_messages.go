@@ -22,7 +22,7 @@ type startupMsg struct {
 }
 
 func spinnerTick() tea.Cmd {
-	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return spinnerTickMsg{} })
+	return tea.Tick(75*time.Millisecond, func(time.Time) tea.Msg { return spinnerTickMsg{} })
 }
 
 func waitRequest(ch <-chan uiRequest, closed <-chan struct{}) tea.Cmd {
@@ -39,10 +39,19 @@ func waitRequest(ch <-chan uiRequest, closed <-chan struct{}) tea.Cmd {
 	}
 }
 
-// pumpEvents waits for the next agent event so the first token of a turn
-// flushes immediately with zero timer delay, then non-blockingly drains any
-// already-buffered follow-up events (up to 64) into a single batch to keep
-// coalesced frame rendering fast during high-throughput streaming.
+// streamBatchWindow paces rapid text_delta / reasoning_delta bursts to ~120fps
+// so fast models do not trigger a full-screen repaint on every SSE token.
+var streamBatchWindow = 8 * time.Millisecond
+
+func isStreamDeltaEvent(typ string) bool {
+	return typ == "text_delta" || typ == "reasoning_delta"
+}
+
+// pumpEvents waits for the next agent event, drains any already-buffered
+// follow-up events, and—when streaming text/reasoning deltas—coalesces
+// additional deltas arriving within streamBatchWindow (~8ms / ~120fps).
+// Non-delta events (tool_start, tool_result, status, complete, error) flush
+// immediately with zero timer delay.
 func pumpEvents(ch <-chan schema.AgentEvent) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
@@ -50,28 +59,59 @@ func pumpEvents(ch <-chan schema.AgentEvent) tea.Cmd {
 			return agentDoneMsg{}
 		}
 		var batch []schema.AgentEvent
-		for i := 0; i < 63; i++ {
+		appendEv := func(e schema.AgentEvent) {
+			if len(batch) == 0 {
+				batch = make([]schema.AgentEvent, 0, 16)
+				batch = append(batch, ev)
+			}
+			batch = append(batch, e)
+		}
+		flush := func() tea.Msg {
+			if len(batch) == 0 {
+				return agentEventMsg(ev)
+			}
+			return agentEventBatchMsg(batch)
+		}
+
+		const maxBatch = 128
+		deltaOnly := isStreamDeltaEvent(ev.Type)
+		// Non-blocking drain of already-buffered events.
+		draining := true
+		for draining && len(batch) < maxBatch {
 			select {
 			case next, ok := <-ch:
 				if !ok {
-					if len(batch) == 0 {
-						return agentEventMsg(ev)
-					}
-					return agentEventBatchMsg(batch)
+					return flush()
 				}
-				if len(batch) == 0 {
-					batch = make([]schema.AgentEvent, 0, 8)
-					batch = append(batch, ev)
+				appendEv(next)
+				if !isStreamDeltaEvent(next.Type) {
+					deltaOnly = false
 				}
-				batch = append(batch, next)
 			default:
-				if len(batch) == 0 {
-					return agentEventMsg(ev)
-				}
-				return agentEventBatchMsg(batch)
+				draining = false
 			}
 		}
-		return agentEventBatchMsg(batch)
+		if !deltaOnly || streamBatchWindow <= 0 || len(batch) >= maxBatch {
+			return flush()
+		}
+
+		timer := time.NewTimer(streamBatchWindow)
+		defer timer.Stop()
+		for len(batch) < maxBatch {
+			select {
+			case next, ok := <-ch:
+				if !ok {
+					return flush()
+				}
+				appendEv(next)
+				if !isStreamDeltaEvent(next.Type) {
+					return flush()
+				}
+			case <-timer.C:
+				return flush()
+			}
+		}
+		return flush()
 	}
 }
 
@@ -111,6 +151,9 @@ func (m *model) startPrompt(text string, resolveFiles bool) tea.Cmd {
 		return nil
 	}
 	m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: text})
+	m.app.VM.Status = schema.PhaseThinking
+	m.app.VM.Done = false
+	m.app.VM.rev++
 	m.evCh = evCh
 	m.runStart = time.Now()
 	if !m.spinnerScheduled {

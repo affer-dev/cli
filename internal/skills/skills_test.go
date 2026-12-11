@@ -175,3 +175,29 @@ func TestSplitFrontmatterStripsUTF8BOM(t *testing.T) {
 		t.Fatalf("BOM skill frontmatter parsed incorrectly: %+v", sk)
 	}
 }
+
+func TestParseSkillFileSkipsOversizedAndDirectory(t *testing.T) {
+	dir := t.TempDir()
+
+	sub := filepath.Join(dir, "SKILL.md")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parseSkillFile(dir, sub, "project"); ok {
+		t.Fatalf("expected directory SKILL.md to be skipped")
+	}
+
+	big := filepath.Join(dir, "big.md")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxSkillFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, ok := parseSkillFile(dir, big, "project"); ok {
+		t.Fatalf("expected oversized skill file to be skipped")
+	}
+}

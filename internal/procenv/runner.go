@@ -96,6 +96,9 @@ func (r *Runner) Prepare(ctx context.Context, spec Spec) (*Prepared, error) {
 	} else {
 		env = Merge(base, spec.Env)
 	}
+	if spec.Dir != "" {
+		env = stripInheritedPWD(env, spec.Env)
+	}
 
 	if strings.TrimSpace(spec.SandboxMode) == "" {
 		cmd := exec.Command(bin, args...)
@@ -163,4 +166,38 @@ func commandFlagForShell(bin string) string {
 		return "/c"
 	}
 	return "-c"
+}
+
+// stripInheritedPWD removes stale inherited PWD and OLDPWD entries when a
+// command runs in an explicit working directory (spec.Dir), unless the caller
+// explicitly supplied them via spec.Env. Without this, shells can observe a
+// parent process's stale $PWD instead of cmd.Dir.
+func stripInheritedPWD(env []string, explicit map[string]string) []string {
+	hasExplicit := func(key string) bool {
+		for k := range explicit {
+			if strings.EqualFold(k, key) {
+				return true
+			}
+		}
+		return false
+	}
+	dropPWD := !hasExplicit("PWD")
+	dropOLDPWD := !hasExplicit("OLDPWD")
+	if !dropPWD && !dropOLDPWD {
+		return env
+	}
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if dropPWD && strings.EqualFold(k, "PWD") {
+				continue
+			}
+			if dropOLDPWD && strings.EqualFold(k, "OLDPWD") {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
 }

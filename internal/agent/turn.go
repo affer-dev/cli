@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -39,88 +40,158 @@ func (a *Agent) runTurn(ctx context.Context, st *sessionRunState, round int) boo
 	st.resetRoundDenied()
 	ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
 
-	// Load memory once; budget from the price's context window.
-	if !st.memoryLoaded && opts.Hooks.MemoryLoader != nil {
+	// Load root memory and repo map once; when both are needed on round 1, run
+	// them concurrently to trim turn-start latency.
+	needMem := !st.memoryLoaded && opts.Hooks.MemoryLoader != nil
+	needMap := !st.repoMapLoaded && st.effMapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != ""
+	if needMem && needMap {
 		st.memoryLoaded = true
-		files, merr := opts.Hooks.MemoryLoader(opts.ProjectDir)
-		if merr == nil {
-			st.memText = afercontext.Render(files, st.memBudget)
-			st.rootMemory = map[string]bool{}
-			for _, f := range files {
-				st.rootMemory[memoryKey(f.Path)] = true
+		st.repoMapLoaded = true
+		recent := a.recentFiles(sessionID)
+		var (
+			wg         sync.WaitGroup
+			memText    string
+			rootMemory map[string]bool
+			repoText   string
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if files, merr := opts.Hooks.MemoryLoader(opts.ProjectDir); merr == nil {
+				memText = afercontext.Render(files, st.memBudget)
+				rootMemory = make(map[string]bool, len(files))
+				for _, f := range files {
+					rootMemory[memoryKey(f.Path)] = true
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if rm, rerr := repoindex.Build(ctx, repoindex.Options{
+				Root:         opts.ProjectDir,
+				DataDir:      opts.DataDir,
+				BudgetTokens: st.effMapBudget,
+				RecentFiles:  recent,
+			}); rerr == nil {
+				repoText = rm.Rendered
+			}
+		}()
+		wg.Wait()
+		st.memText = memText
+		st.rootMemory = rootMemory
+		st.repoMapText = repoText
+	} else {
+		if needMem {
+			st.memoryLoaded = true
+			if files, merr := opts.Hooks.MemoryLoader(opts.ProjectDir); merr == nil {
+				st.memText = afercontext.Render(files, st.memBudget)
+				st.rootMemory = make(map[string]bool, len(files))
+				for _, f := range files {
+					st.rootMemory[memoryKey(f.Path)] = true
+				}
 			}
 		}
-	}
-	if !st.repoMapLoaded && st.effMapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != "" {
-		st.repoMapLoaded = true
-		if rm, rerr := repoindex.Build(ctx, repoindex.Options{
-			Root:         opts.ProjectDir,
-			DataDir:      opts.DataDir,
-			BudgetTokens: st.effMapBudget,
-			RecentFiles:  a.recentFiles(sessionID),
-		}); rerr == nil {
-			st.repoMapText = rm.Rendered
+		if needMap {
+			st.repoMapLoaded = true
+			if rm, rerr := repoindex.Build(ctx, repoindex.Options{
+				Root:         opts.ProjectDir,
+				DataDir:      opts.DataDir,
+				BudgetTokens: st.effMapBudget,
+				RecentFiles:  a.recentFiles(sessionID),
+			}); rerr == nil {
+				st.repoMapText = rm.Rendered
+			}
 		}
 	}
 
-	// The system prompt depends only on configuration, harness files and
-	// root memory, so it stays byte-identical across rounds and turns.
-	// Memory discovered later (subtrees, hooks) goes into the stored
-	// message stream instead.
-	sysAppend := opts.SystemAppend
-	if a.isToolAllowed("skill") {
-		if index := skillIndex(opts.Skills); index != "" {
-			if sysAppend != "" {
-				sysAppend += "\n\n"
+	// The system prompt and tool definitions depend only on configuration,
+	// harness files, root memory, plan mode, and deferred tool count, so cache
+	// them across rounds while preserving byte-identical prefix caching.
+	planMode := a.isPlanMode()
+	deferredDefs := a.opts.Registry.DeferredDefs()
+	if !st.cachedPromptReady || st.cachedPlanMode != planMode || st.cachedDeferredCount != len(deferredDefs) {
+		sysAppend := opts.SystemAppend
+		if a.isToolAllowed("skill") {
+			if index := skillIndex(opts.Skills); index != "" {
+				if sysAppend != "" {
+					sysAppend += "\n\n"
+				}
+				sysAppend += index
 			}
-			sysAppend += index
 		}
-	}
-	if st.localHint != "" {
-		if sysAppend != "" {
-			sysAppend += "\n\n" + st.localHint
+		if st.localHint != "" {
+			if sysAppend != "" {
+				sysAppend += "\n\n" + st.localHint
+			} else {
+				sysAppend = st.localHint
+			}
+		}
+		composeOpts := harness.ComposeOptions{
+			Model:        opts.Model,
+			PlanMode:     planMode,
+			BaseOverride: opts.System,
+			Append:       sysAppend,
+			Memory:       st.memText,
+			RepoMap:      st.repoMapText,
+		}
+		var sys string
+		if st.spec != nil {
+			composeOpts.IncludeDefault = true
+			sys = st.spec.Compose(composeOpts)
 		} else {
-			sysAppend = st.localHint
+			sys = harness.DefaultSpec().Compose(composeOpts)
 		}
-	}
-	composeOpts := harness.ComposeOptions{
-		Model:        opts.Model,
-		PlanMode:     a.isPlanMode(),
-		BaseOverride: opts.System,
-		Append:       sysAppend,
-		Memory:       st.memText,
-		RepoMap:      st.repoMapText,
-	}
-	var system string
-	if st.spec != nil {
-		composeOpts.IncludeDefault = true
-		system = st.spec.Compose(composeOpts)
-	} else {
-		system = harness.DefaultSpec().Compose(composeOpts)
-	}
-	if idx := deferredToolIndex(a.opts.Registry.DeferredDefs()); idx != "" {
-		if system != "" {
-			system += "\n\n" + idx
-		} else {
-			system = idx
+		if idx := deferredToolIndex(deferredDefs); idx != "" {
+			if sys != "" {
+				sys += "\n\n" + idx
+			} else {
+				sys = idx
+			}
 		}
+		st.cachedSystem = sys
+		st.cachedTools = a.toolDefs()
+		st.cachedPlanMode = planMode
+		st.cachedDeferredCount = len(deferredDefs)
+		st.cachedPromptReady = true
 	}
+	system := st.cachedSystem
 	if c, cerr := store.MessageCount(sessionID); cerr == nil && c != st.histCount {
 		st.reloadHistory()
 	}
 	msgs := ai.PruneToolHistory(st.histMsgs, st.price.ContextWindow)
+	outboundChars := compact.EstimateMessagesChars(system, msgs)
+	if st.price.ContextWindow > 0 {
+		estTokens := st.calibrator.EstimateChars(outboundChars)
+		softCap := 0.60 * float64(st.price.ContextWindow)
+		if float64(estTokens) >= softCap || float64(st.contextTokens) >= softCap {
+			var mcStats compact.MicroCompactStats
+			msgs, mcStats = compact.MicroCompact(msgs, compact.MicroCompactOptions{
+				KeepRecentTurns: 2,
+				MinResultBytes:  1024,
+			})
+			if mcStats.CompactedParts > 0 {
+				outboundChars = compact.EstimateMessagesChars(system, msgs)
+			}
+		}
+	}
 	// The round-budget warning rides on the newest message (request only,
 	// never stored) so the cached system prompt and history prefix stay
 	// byte-identical between rounds.
 	if remaining := opts.MaxRounds - round + 1; remaining <= 3 {
 		msgs = appendRequestContext(msgs, fmt.Sprintf("[Turn budget: %d model round(s) remain, including this one. Finish with a useful final answer; clearly identify any unfinished work.]", remaining))
 	}
+	if threshold := effectiveStagnationThreshold(opts.StagnationThreshold); threshold > 0 && st.readOnlyStreak >= threshold && !st.scopeGuardFired {
+		st.scopeGuardFired = true
+		reminder := fmt.Sprintf("[scope guard]: You have spent %d consecutive rounds on read-only/search tools without making edits or running verification commands. Original goal: %q. Apply the needed change/command now, or summarize what is blocking progress.", st.readOnlyStreak, st.initialPrompt)
+		msgs = appendRequestContext(msgs, reminder)
+		ev(schema.AgentEvent{Type: "notice", Message: fmt.Sprintf("[scope guard]: read-only streak reached %d rounds; injected course-correction reminder", st.readOnlyStreak)})
+	}
 
 	req := ai.ChatRequest{
 		Model:           st.modelID,
 		Messages:        msgs,
 		System:          system,
-		Tools:           a.toolDefs(),
+		Tools:           st.cachedTools,
 		MaxTokens:       st.maxTokens,
 		ReasoningEffort: opts.ReasoningEffort,
 		ThinkingBudget:  ai.ThinkingBudget(opts.ReasoningEffort, st.maxTokens),
@@ -338,6 +409,7 @@ streamLoop:
 		roundCost := usage.ComputeCost(st.price)
 		store.AddUsageRecord(sessionID, *usage, true)
 		st.contextTokens = int64(usage.ContextTokens())
+		st.calibrator.Observe(outboundChars, st.contextTokens)
 		st.turnInTok += int64(usage.Input)
 		st.turnOutTok += int64(usage.Output)
 		st.turnCacheTok += int64(usage.CacheRead)
@@ -345,12 +417,13 @@ streamLoop:
 	}
 
 	if len(calls) == 0 {
-		return a.finishTextRound(ctx, st, cleanText, stopReason, usage)
+		return a.finishTextRound(ctx, st, round, cleanText, stopReason, usage)
 	}
+	st.maxTokensContinuations = 0
 	return a.runToolRound(ctx, st, calls, msgs)
 }
 
-func (a *Agent) finishTextRound(ctx context.Context, st *sessionRunState, cleanText string, stopReason schema.StopReason, usage *schema.Usage) bool {
+func (a *Agent) finishTextRound(ctx context.Context, st *sessionRunState, round int, cleanText string, stopReason schema.StopReason, usage *schema.Usage) bool {
 	opts := st.opts
 	store := opts.Store
 	ev := st.ev
@@ -390,20 +463,42 @@ func (a *Agent) finishTextRound(ctx context.Context, st *sessionRunState, cleanT
 	if sess, err := store.GetSession(sessionID); err == nil && sess.LastInputTokens > st.contextTokens {
 		st.contextTokens = sess.LastInputTokens
 	}
+	if st.contextTokens == 0 && st.price.ContextWindow > 0 {
+		st.contextTokens = st.calibrator.EstimateChars(compact.EstimateMessagesChars(st.cachedSystem, st.histMsgs))
+	}
 	if opts.AutoCompact && !opts.IsSubagent && st.price.ContextWindow > 0 &&
 		float64(st.contextTokens) >= st.compactRatio*float64(st.price.ContextWindow) && opts.Hooks.CompactSummarizer != nil {
 		ev(schema.AgentEvent{Type: "status", Status: schema.PhaseThinking})
 		if _, cerr := compact.Compact(ctx, compact.Options{
 			Store: store, SessionID: sessionID, ContextWindow: st.price.ContextWindow,
 			Summarizer: opts.Hooks.CompactSummarizer, Price: st.price,
+			KeepTailTurns: 1,
 		}); cerr != nil {
 			ev(schema.AgentEvent{Type: "error", Message: "auto-compact failed: " + cerr.Error()})
 		} else {
 			ev(schema.AgentEvent{Type: "compact", Message: "session compacted"})
+			st.reloadHistory()
 		}
 	}
 
 	if stopReason == schema.StopMaxTokens {
+		if st.maxTokensContinuations < 3 && round < opts.MaxRounds {
+			st.maxTokensContinuations++
+			contMsg := &schema.Message{
+				ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser,
+				TimeCreated: time.Now().UnixMilli(),
+				Parts: append([]schema.Part{{
+					ID:   newID("part"),
+					Type: schema.PartText,
+					Text: "Continue from where you left off. If you were about to invoke a tool or write a large file, issue the tool call now (or split large edits into smaller steps).",
+				}}, a.contextParts(sessionID, nil)...),
+			}
+			if aerr := store.AppendMessage(contMsg); aerr == nil {
+				st.histMsgs = append(st.histMsgs, *contMsg)
+				st.histCount++
+			}
+			return true
+		}
 		st.turnStatus = "completed"
 		st.finalReason = string(schema.CompleteMaxTokens)
 		opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
@@ -417,6 +512,11 @@ func (a *Agent) finishTextRound(ctx context.Context, st *sessionRunState, cleanT
 		ev(schema.AgentEvent{Type: "error", Message: msg})
 		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxTokens, Message: msg})
 		return false
+	}
+	st.maxTokensContinuations = 0
+
+	if a.runPreCompleteGate(ctx, st, cleanText, stopReason) {
+		return true
 	}
 
 	// Mark session finished.

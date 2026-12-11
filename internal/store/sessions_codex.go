@@ -191,6 +191,7 @@ type ListSessionsFilter struct {
 	ArchivedOnly     bool
 	IncludeEphemeral bool
 	PinnedOnly       bool
+	Query            string
 	Limit            int
 	SortBy           string // recency (default) | created | updated
 }
@@ -217,6 +218,11 @@ func (s *Store) ListSessionsWithFilter(f ListSessionsFilter) ([]*schema.Session,
 	}
 	if f.PinnedOnly {
 		conds = append(conds, "is_pinned = 1")
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		pat := "%" + escapeLike(q) + "%"
+		conds = append(conds, `(LOWER(title) LIKE LOWER(?) ESCAPE '\' OR EXISTS (SELECT 1 FROM parts p WHERE p.session_id = sessions.id AND LOWER(p.data) LIKE LOWER(?) ESCAPE '\') OR EXISTS (SELECT 1 FROM files fl WHERE fl.session_id = sessions.id AND LOWER(fl.path) LIKE LOWER(?) ESCAPE '\'))`)
+		args = append(args, pat, pat, pat)
 	}
 
 	where := ""

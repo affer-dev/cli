@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 	"github.com/affer-dev/affer/internal/tools"
 )
 
@@ -114,5 +118,186 @@ func TestExecuteOneRoundDeniedFailClass(t *testing.T) {
 					tc.name, res.denied, res.isError, res.failClass, tc.wantClass)
 			}
 		})
+	}
+}
+
+func TestExecuteCallsParallelizesContiguousReadRunsWithWriteBarrier(t *testing.T) {
+	root := t.TempDir()
+	reg := tools.NewRegistry()
+
+	var (
+		batch1Arrived atomic.Int32
+		batch1Done    atomic.Int32
+		batch2Started atomic.Int32
+		batch2Arrived atomic.Int32
+		writeDone     atomic.Bool
+		writeErr      atomic.Value
+		batch2Err     atomic.Value
+	)
+	batch1Gate := make(chan struct{})
+	batch2Gate := make(chan struct{})
+
+	reg.Add(tools.Def{Name: "read"}, func(_ *tools.Context, args map[string]any) tools.Result {
+		id, _ := args["path"].(string)
+		switch id {
+		case "r1", "r2":
+			if batch1Arrived.Add(1) == 2 {
+				close(batch1Gate)
+			}
+			select {
+			case <-batch1Gate:
+			case <-time.After(2 * time.Second):
+				return tools.Result{IsErr: true, Output: "batch1 read did not run concurrently"}
+			}
+			batch1Done.Add(1)
+			return tools.Result{Output: "ok:" + id}
+		case "r3", "r4":
+			batch2Started.Add(1)
+			if !writeDone.Load() {
+				batch2Err.Store("batch2 read started before write completed")
+			}
+			if batch2Arrived.Add(1) == 2 {
+				close(batch2Gate)
+			}
+			select {
+			case <-batch2Gate:
+			case <-time.After(2 * time.Second):
+				return tools.Result{IsErr: true, Output: "batch2 read did not run concurrently"}
+			}
+			return tools.Result{Output: "ok:" + id}
+		default:
+			return tools.Result{IsErr: true, Output: "unexpected read id: " + id}
+		}
+	})
+	reg.Add(tools.Def{Name: "write"}, func(_ *tools.Context, args map[string]any) tools.Result {
+		if batch1Done.Load() != 2 {
+			writeErr.Store("write ran before batch1 reads finished")
+		}
+		if batch2Started.Load() != 0 {
+			writeErr.Store("batch2 reads started before write ran")
+		}
+		writeDone.Store(true)
+		id, _ := args["path"].(string)
+		return tools.Result{Output: "ok:" + id}
+	})
+
+	a := New(Options{
+		ProjectDir: root,
+		Registry:   reg,
+	})
+	cwd := root
+	st := &sessionRunState{
+		opts: a.opts,
+		ev:   func(schema.AgentEvent) {},
+		tctx: &tools.Context{Root: root, Cwd: &cwd},
+	}
+
+	calls := []schema.ToolCallData{
+		{CallID: "c1", Tool: "read", Args: map[string]any{"path": "r1"}},
+		{CallID: "c2", Tool: "read", Args: map[string]any{"path": "r2"}},
+		{CallID: "c3", Tool: "write", Args: map[string]any{"path": "w1"}},
+		{CallID: "c4", Tool: "read", Args: map[string]any{"path": "r3"}},
+		{CallID: "c5", Tool: "read", Args: map[string]any{"path": "r4"}},
+	}
+
+	results := a.executeCalls(context.Background(), st, calls)
+	if v := writeErr.Load(); v != nil {
+		t.Fatal(v)
+	}
+	if v := batch2Err.Load(); v != nil {
+		t.Fatal(v)
+	}
+	wantIDs := []string{"c1", "c2", "c3", "c4", "c5"}
+	wantOuts := []string{"ok:r1", "ok:r2", "ok:w1", "ok:r3", "ok:r4"}
+	if len(results) != len(calls) {
+		t.Fatalf("len(results) = %d, want %d", len(results), len(calls))
+	}
+	for i := range calls {
+		if results[i].isError {
+			t.Fatalf("results[%d] unexpected error: %s", i, results[i].output)
+		}
+		if results[i].callID != wantIDs[i] || results[i].output != wantOuts[i] {
+			t.Fatalf("results[%d] = (callID=%q output=%q), want (%q, %q)",
+				i, results[i].callID, results[i].output, wantIDs[i], wantOuts[i])
+		}
+	}
+}
+
+func TestToolDefsOmitsUnwiredAndDisabledTools(t *testing.T) {
+	toolSet := func(a *Agent) (map[string]bool, []string) {
+		defs := a.toolDefs()
+		m := make(map[string]bool, len(defs))
+		names := make([]string, 0, len(defs))
+		for _, d := range defs {
+			m[d.Name] = true
+			names = append(names, d.Name)
+		}
+		return m, names
+	}
+
+	// Headless / offline agent with no hooks or skills omits ask, diagnostics, task, skill, fetch, web_search.
+	headless := New(Options{
+		Registry: tools.NewRegistry(),
+		Offline:  true,
+	})
+	m, names := toolSet(headless)
+	if !sort.StringsAreSorted(names) {
+		t.Fatalf("toolDefs not sorted: %v", names)
+	}
+	for _, omitted := range []string{"ask", "diagnostics", "task", "skill", "fetch", "web_search", "tool_search"} {
+		if m[omitted] {
+			t.Errorf("expected %q to be omitted when unwired/offline, got %v", omitted, names)
+		}
+	}
+	for _, kept := range []string{"read", "write", "edit", "patch", "bash", "ls", "glob", "grep"} {
+		if !m[kept] {
+			t.Errorf("expected core tool %q to remain present, got %v", kept, names)
+		}
+	}
+
+	// Wiring each hook / option exposes the corresponding tool in sorted order.
+	wired := New(Options{
+		Registry: tools.NewRegistry(),
+		Offline:  false,
+		Hooks: Hooks{
+			Ask:         func([]tools.AskQuestion) ([]tools.AskAnswer, error) { return nil, nil },
+			Diagnostics: func(string) (string, error) { return "", nil },
+			Task:        func(tools.TaskRequest) (string, error) { return "", nil },
+		},
+	})
+	wired.SetSkills([]skills.Skill{{Name: "demo", Description: "demo skill"}})
+	wm, wnames := toolSet(wired)
+	if !sort.StringsAreSorted(wnames) {
+		t.Fatalf("wired toolDefs not sorted: %v", wnames)
+	}
+	for _, expected := range []string{"ask", "diagnostics", "task", "skill", "fetch", "web_search"} {
+		if !wm[expected] {
+			t.Errorf("expected wired tool %q to be present, got %v", expected, wnames)
+		}
+	}
+
+	// Subagent omits task even when TaskWithContext is wired.
+	sub := New(Options{
+		Registry:   tools.NewRegistry(),
+		IsSubagent: true,
+		Hooks: Hooks{
+			TaskWithContext: func(context.Context, string, string, tools.TaskRequest) (string, error) { return "", nil },
+		},
+	})
+	sm, _ := toolSet(sub)
+	if sm["task"] {
+		t.Errorf("expected subagent to omit task tool")
+	}
+
+	// TaskWithParent alone also enables task for non-subagents.
+	parentTask := New(Options{
+		Registry: tools.NewRegistry(),
+		Hooks: Hooks{
+			TaskWithParent: func(string, string, tools.TaskRequest) (string, error) { return "", nil },
+		},
+	})
+	pm, _ := toolSet(parentTask)
+	if !pm["task"] {
+		t.Errorf("expected TaskWithParent to expose task tool")
 	}
 }

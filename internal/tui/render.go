@@ -21,12 +21,13 @@ type msgFingerprint struct {
 	interrupt   bool
 	hasThinking bool
 	thinking    thinkingFingerprint
+	subagentRev uint64
 	rows        []rowFingerprint
 }
 
 func (a msgFingerprint) equal(b msgFingerprint) bool {
 	if a.role != b.role || a.text != b.text || a.interrupt != b.interrupt ||
-		a.hasThinking != b.hasThinking || a.thinking != b.thinking || len(a.rows) != len(b.rows) {
+		a.hasThinking != b.hasThinking || a.thinking != b.thinking || a.subagentRev != b.subagentRev || len(a.rows) != len(b.rows) {
 		return false
 	}
 	for i := range a.rows {
@@ -38,7 +39,9 @@ func (a msgFingerprint) equal(b msgFingerprint) bool {
 }
 
 type thinkingFingerprint struct {
-	text     string
+	text     string // only populated when expanded or rawMode
+	lines    int    // used when collapsed in rich mode
+	nonEmpty bool
 	expanded bool
 }
 
@@ -55,13 +58,15 @@ type rowFingerprint struct {
 }
 
 type renderCacheEntry struct {
-	fp   msgFingerprint
-	text string
+	fp    msgFingerprint
+	text  string
+	lines []string
 }
 
-// RenderCache caches styled message blocks keyed by content fingerprint so
-// 1,000+ line transcripts stay fast, along with the split body lines for the
-// most recent frame so pure scroll/typing updates skip full transcript joins.
+// RenderCache caches styled message blocks (both joined text and pre-split
+// lines) keyed by content fingerprint so 1,000+ line transcripts stay fast,
+// along with cached banner lines and the assembled body lines for the most
+// recent frame.
 type RenderCache struct {
 	entries  map[int]renderCacheEntry
 	prefixes map[int]renderCacheEntry
@@ -69,6 +74,9 @@ type RenderCache struct {
 	// A change resets the whole cache; spinnerFrame is per-row instead so
 	// spinner ticks don't invalidate every message.
 	cfg string
+
+	bannerText  string
+	bannerLines []string
 
 	bodyKey   bodyCacheKey
 	bodyLines []string
@@ -80,13 +88,30 @@ func NewRenderCache() *RenderCache {
 	return &RenderCache{entries: map[int]renderCacheEntry{}}
 }
 
-func messageFingerprint(m *MessageView, spinnerFrame string) msgFingerprint {
+func messageFingerprint(m *MessageView, spinnerFrame string, rawMode bool) msgFingerprint {
+	return messageFingerprintWithVM(nil, m, spinnerFrame, rawMode)
+}
+
+func messageFingerprintWithVM(vm *ViewModel, m *MessageView, spinnerFrame string, rawMode bool) msgFingerprint {
 	fp := msgFingerprint{role: m.Role, text: m.Text, interrupt: m.Interrupt}
 	if m.Thinking != nil {
 		fp.hasThinking = true
-		fp.thinking = thinkingFingerprint{text: m.Thinking.Text, expanded: m.Thinking.Expanded}
+		if m.Thinking.Expanded || rawMode {
+			fp.thinking = thinkingFingerprint{text: m.Thinking.Text, expanded: m.Thinking.Expanded}
+		} else {
+			nonEmpty := strings.TrimSpace(m.Thinking.Text) != ""
+			lines := 0
+			if nonEmpty {
+				lines = lineCount(m.Thinking.Text)
+			}
+			fp.thinking = thinkingFingerprint{lines: lines, nonEmpty: nonEmpty, expanded: false}
+		}
 	}
+	hasTask := false
 	for _, r := range m.ToolRows {
+		if r.Tool == "task" {
+			hasTask = true
+		}
 		rf := rowFingerprint{
 			callID: r.CallID, tool: r.Tool, args: r.Args,
 			state: r.State, result: r.Result,
@@ -100,6 +125,9 @@ func messageFingerprint(m *MessageView, spinnerFrame string) msgFingerprint {
 		}
 		fp.rows = append(fp.rows, rf)
 	}
+	if hasTask && vm != nil && vm.Subagents != nil {
+		fp.subagentRev = vm.Subagents.Rev()
+	}
 	return fp
 }
 
@@ -109,19 +137,136 @@ func RenderConversation(vm *ViewModel, t Theme, width int, spinnerFrame string) 
 	return RenderConversationCached(vm, t, width, spinnerFrame, nil, false, false)
 }
 
+func splitRenderedBlock(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+}
+
+func ensureRenderCacheConfig(vm *ViewModel, t Theme, width int, cache *RenderCache, rawMode, hideThinking bool) {
+	if cache == nil {
+		return
+	}
+	cfg := fmt.Sprintf("%s|%v|%d|%v|%v", t.Palette.Name, t.NoColor, width, rawMode, hideThinking)
+	if cache.cfg != cfg || len(vm.Messages) < len(cache.entries) {
+		cache.entries = map[int]renderCacheEntry{}
+		cache.prefixes = map[int]renderCacheEntry{}
+		cache.cfg = cfg
+	}
+}
+
+func renderMessageEntry(vm *ViewModel, idx int, m *MessageView, t Theme, width int, spinnerFrame string, cache *RenderCache, rawMode, hideThinking bool) renderCacheEntry {
+	fp := msgFingerprint{}
+	if cache != nil {
+		fp = messageFingerprintWithVM(vm, m, spinnerFrame, rawMode)
+		if e, ok := cache.entries[idx]; ok && e.fp.equal(fp) {
+			if e.lines == nil && e.text != "" {
+				e.lines = splitRenderedBlock(e.text)
+				cache.entries[idx] = e
+			}
+			return e
+		}
+	}
+	var mb strings.Builder
+	switch m.Role {
+	case schema.RoleUser:
+		if rawMode {
+			mb.WriteString("> " + m.Text + "\n")
+		} else {
+			mb.WriteString(renderUserMessage(m.Text, t, width))
+			mb.WriteString("\n")
+		}
+	case schema.RoleAssistant:
+		if m.Thinking != nil && strings.TrimSpace(m.Thinking.Text) != "" && !hideThinking {
+			if rawMode {
+				mb.WriteString("Thinking: " + m.Thinking.Text + "\n")
+			} else {
+				mb.WriteString(renderThinkingWidth(m.Thinking, t, width))
+				mb.WriteString("\n")
+			}
+		}
+		for ri := 0; ri < len(m.ToolRows); ri++ {
+			row := m.ToolRows[ri]
+			if ri == 0 && mb.Len() > 0 {
+				mb.WriteString("\n")
+			}
+			if rawMode {
+				mb.WriteString(fmt.Sprintf("[%s] %s (%s) -> %s\n", row.State, row.Tool, row.Args, row.Result))
+				continue
+			}
+			if row.Tool == "task" {
+				end := ri + 1
+				for end < len(m.ToolRows) && m.ToolRows[end].Tool == "task" {
+					end++
+				}
+				var reg *SubagentRegistry
+				mainModel := ""
+				if vm != nil {
+					reg = vm.Subagents
+					mainModel = vm.MainModel
+				}
+				mb.WriteString(renderAgentsTree(m.ToolRows[ri:end], reg, mainModel, t, spinnerFrame, width))
+				mb.WriteString("\n")
+				ri = end - 1
+				continue
+			}
+			mb.WriteString(renderToolRow(row, t, spinnerFrame, width))
+			mb.WriteString("\n")
+		}
+		if rawMode {
+			if strings.TrimSpace(m.Text) != "" {
+				if mb.Len() > 0 {
+					mb.WriteString("\n")
+				}
+				mb.WriteString(m.Text + "\n")
+			}
+		} else if txt := renderAssistantTextCached(idx, m.Text, t, width, cache); txt != "" {
+			if mb.Len() > 0 {
+				mb.WriteString("\n")
+			}
+			mb.WriteString(txt)
+			mb.WriteString("\n")
+		}
+		if m.Interrupt {
+			if mb.Len() > 0 {
+				mb.WriteString("\n")
+			}
+			if rawMode {
+				mb.WriteString("[interrupted]\n")
+			} else {
+				mb.WriteString(t.Error.Render("⏹ interrupted"))
+				mb.WriteString("\n")
+			}
+		}
+	case "":
+		if strings.TrimSpace(m.Text) != "" {
+			if rawMode {
+				mb.WriteString("• " + m.Text + "\n")
+			} else {
+				mb.WriteString(renderNoticeMessage(m.Text, t, width))
+				mb.WriteString("\n")
+			}
+		}
+	}
+	rendered := mb.String()
+	entry := renderCacheEntry{
+		fp:    fp,
+		text:  rendered,
+		lines: splitRenderedBlock(rendered),
+	}
+	if cache != nil {
+		cache.entries[idx] = entry
+	}
+	return entry
+}
+
 // RenderConversationCached renders the view model using an optional per-message cache.
 func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame string, cache *RenderCache, rawMode, hideThinking bool) string {
 	if width < 20 {
 		width = 20
 	}
-	if cache != nil {
-		cfg := fmt.Sprintf("%s|%v|%d|%v|%v", t.Palette.Name, t.NoColor, width, rawMode, hideThinking)
-		if cache.cfg != cfg || len(vm.Messages) < len(cache.entries) {
-			cache.entries = map[int]renderCacheEntry{}
-			cache.prefixes = map[int]renderCacheEntry{}
-			cache.cfg = cfg
-		}
-	}
+	ensureRenderCacheConfig(vm, t, width, cache, rawMode, hideThinking)
 	var b strings.Builder
 	var prevMsg *MessageView
 	for idx, m := range vm.Messages {
@@ -132,84 +277,8 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 			b.WriteString("\n")
 		}
 		prevMsg = m
-
-		fp := msgFingerprint{}
-		if cache != nil {
-			fp = messageFingerprint(m, spinnerFrame)
-			if e, ok := cache.entries[idx]; ok && e.fp.equal(fp) {
-				b.WriteString(e.text)
-				continue
-			}
-		}
-		var mb strings.Builder
-		switch m.Role {
-		case schema.RoleUser:
-			if rawMode {
-				mb.WriteString("> " + m.Text + "\n")
-			} else {
-				mb.WriteString(renderUserMessage(m.Text, t, width))
-				mb.WriteString("\n")
-			}
-		case schema.RoleAssistant:
-			if m.Thinking != nil && strings.TrimSpace(m.Thinking.Text) != "" && !hideThinking {
-				if rawMode {
-					mb.WriteString("Thinking: " + m.Thinking.Text + "\n")
-				} else {
-					mb.WriteString(renderThinkingWidth(m.Thinking, t, width))
-					mb.WriteString("\n")
-				}
-			}
-			for ri, row := range m.ToolRows {
-				if ri == 0 && mb.Len() > 0 {
-					mb.WriteString("\n")
-				}
-				if rawMode {
-					mb.WriteString(fmt.Sprintf("[%s] %s (%s) -> %s\n", row.State, row.Tool, row.Args, row.Result))
-				} else {
-					mb.WriteString(renderToolRow(row, t, spinnerFrame, width))
-					mb.WriteString("\n")
-				}
-			}
-			if rawMode {
-				if strings.TrimSpace(m.Text) != "" {
-					if mb.Len() > 0 {
-						mb.WriteString("\n")
-					}
-					mb.WriteString(m.Text + "\n")
-				}
-			} else if txt := renderAssistantTextCached(idx, m.Text, t, width, cache); txt != "" {
-				if mb.Len() > 0 {
-					mb.WriteString("\n")
-				}
-				mb.WriteString(txt)
-				mb.WriteString("\n")
-			}
-			if m.Interrupt {
-				if mb.Len() > 0 {
-					mb.WriteString("\n")
-				}
-				if rawMode {
-					mb.WriteString("[interrupted]\n")
-				} else {
-					mb.WriteString(t.Error.Render("⏹ interrupted"))
-					mb.WriteString("\n")
-				}
-			}
-		case "":
-			if strings.TrimSpace(m.Text) != "" {
-				if rawMode {
-					mb.WriteString("• " + m.Text + "\n")
-				} else {
-					mb.WriteString(renderNoticeMessage(m.Text, t, width))
-					mb.WriteString("\n")
-				}
-			}
-		}
-		rendered := mb.String()
-		if cache != nil {
-			cache.entries[idx] = renderCacheEntry{fp: fp, text: rendered}
-		}
-		b.WriteString(rendered)
+		entry := renderMessageEntry(vm, idx, m, t, width, spinnerFrame, cache, rawMode, hideThinking)
+		b.WriteString(entry.text)
 	}
 	if vm.Notice != "" && !vm.noticeEmbedded {
 		if b.Len() > 0 {
@@ -226,6 +295,55 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// RenderConversationLinesCached renders the view model directly into pre-split
+// display lines using the per-message line cache, avoiding full-transcript
+// string concatenation and strings.Split over unchanged messages on every frame.
+func RenderConversationLinesCached(vm *ViewModel, t Theme, width int, spinnerFrame string, cache *RenderCache, rawMode, hideThinking bool) []string {
+	if width < 20 {
+		width = 20
+	}
+	ensureRenderCacheConfig(vm, t, width, cache, rawMode, hideThinking)
+	var lines []string
+	if cache != nil && len(cache.bodyLines) > 0 {
+		lines = make([]string, 0, len(cache.bodyLines)+16)
+	}
+	var prevMsg *MessageView
+	hasContent := false
+	for idx, m := range vm.Messages {
+		if !messageVisible(m, rawMode, hideThinking) {
+			continue
+		}
+		if prevMsg != nil && needsMessageGap(prevMsg, m) {
+			lines = append(lines, "")
+			hasContent = true
+		}
+		prevMsg = m
+		entry := renderMessageEntry(vm, idx, m, t, width, spinnerFrame, cache, rawMode, hideThinking)
+		if len(entry.lines) > 0 {
+			lines = append(lines, entry.lines...)
+			hasContent = true
+		}
+	}
+	if vm.Notice != "" && !vm.noticeEmbedded {
+		if hasContent {
+			lines = append(lines, "")
+		}
+		lines = append(lines, strings.Split(t.StatusMsg.Render("• "+vm.Notice), "\n")...)
+		hasContent = true
+	}
+	if vm.Error != "" {
+		if hasContent {
+			lines = append(lines, "")
+		}
+		lines = append(lines, strings.Split(t.Error.Render(ansi.Wrap("error: "+vm.Error, max(20, width), " \t-")), "\n")...)
+		hasContent = true
+	}
+	if !hasContent {
+		return nil
+	}
+	return lines
 }
 
 // renderUserMessage renders a user prompt as the full-width UserBar with an
@@ -302,17 +420,44 @@ func renderToolRow(row *ToolRow, t Theme, spinnerFrame string, width int) string
 	case ToolFailed:
 		glyph = t.Error.Render("✗")
 	}
+	hasDiff := !row.IsError && (row.DiffPath != "" || hasDiffBody(row.FullResult))
+	var diffFiles []parsedDiffFile
+	var diffAdded, diffRemoved int
+	if hasDiff {
+		diffFiles = parseInlineDiff(row.FullResult)
+		for _, f := range diffFiles {
+			diffAdded += f.added
+			diffRemoved += f.removed
+		}
+	}
+
 	summary := row.Summary
 	if summary == "" {
 		summary = fmtToolArgs(row.Args)
 	}
+	if summary == "" && row.DiffPath != "" {
+		summary = row.DiffPath
+	}
+	if summary == "" && len(diffFiles) == 1 && diffFiles[0].path != "" {
+		summary = diffFiles[0].path
+	}
 	header := glyph + " " + t.ToolName.Render(row.Tool)
 	if summary != "" {
-		header += " " + t.Dim.Render(summary)
+		if hasDiff || row.Tool == "patch" || row.Tool == "edit" {
+			header += " " + t.Text.Render(summary)
+		} else {
+			header += " " + t.Dim.Render(summary)
+		}
+	}
+	if hasDiff {
+		header += formatDiffStats(diffAdded, diffRemoved, t)
 	}
 	header = ansi.Truncate(header, max(20, width), "…")
 
 	if row.Expanded {
+		if !row.IsError && row.Tool == "write" && len(row.Preview) > 0 {
+			return header + "\n" + renderExpandedWrite(row, t, width)
+		}
 		return header + "\n" + renderResultBody(row, t)
 	}
 	var detail string
@@ -322,8 +467,8 @@ func renderToolRow(row *ToolRow, t Theme, spinnerFrame string, width int) string
 			return header
 		}
 		detail = ansi.Truncate("  "+t.Dim.Render("│ ")+t.Error.Render(firstUsefulLine(row.Result)), max(20, width), "…")
-	case row.DiffPath != "" || hasDiffBody(row.FullResult):
-		detail = renderFoldedDiff(row, t, width)
+	case hasDiff:
+		detail = renderFoldedDiffFiles(diffFiles, t, width)
 	case row.Tool == "write" && len(row.Preview) > 0:
 		detail = renderFoldedWrite(row, t, width)
 	case row.Tool == "patch" && row.State == ToolDone:
@@ -353,97 +498,388 @@ func hasDiffBody(output string) bool {
 	return false
 }
 
-// renderFoldedDiff renders a unified diff folded for the transcript: a `┌`
-// file header, `│ `-hung lines with red/green +/- tinting, long context runs
-// collapsed to a `⋯ n unchanged lines` marker, capped at ~28 lines with a
-// ctrl+o hint when truncated.
-func renderFoldedDiff(row *ToolRow, t Theme, width int) string {
-	lines := strings.Split(strings.TrimSuffix(row.FullResult, "\n"), "\n")
-	// Drop everything before the first hunk header ("edited …", "--- a/…",
-	// "+++ b/…", "diff --git …") — the ┌ header names the file already.
-	start := 0
-	for start < len(lines) && !strings.HasPrefix(lines[start], "@@ ") {
-		start++
-	}
-	body := lines[start:]
+type parsedDiffFile struct {
+	path    string
+	added   int
+	removed int
+	hunks   []parsedDiffHunk
+}
 
-	path := row.DiffPath
-	if path == "" {
-		path = row.Summary
+type parsedDiffHunk struct {
+	oldStart int
+	newStart int
+	lines    []parsedDiffLine
+}
+
+type parsedDiffLine struct {
+	kind   byte // '-', '+', ' '
+	oldNum int
+	newNum int
+	text   string
+}
+
+func formatDiffStats(added, removed int, t Theme) string {
+	if added == 0 && removed == 0 {
+		return ""
 	}
-	var b strings.Builder
-	b.WriteString("  " + t.Dim.Render("┌ ") + t.Dim.Render(path) + "\n")
-	indent := "  " + t.Dim.Render("│ ")
-	const maxLines = 28
-	emitted := 0
-	i := 0
-	for i < len(body) && emitted < maxLines {
-		l := body[i]
-		if strings.HasPrefix(l, " ") || l == "" || strings.HasPrefix(l, "\\") {
-			// Context run: collapse middle when longer than 4 lines.
-			j := i
-			for j < len(body) {
-				c := body[j]
-				if !(strings.HasPrefix(c, " ") || c == "" || strings.HasPrefix(c, "\\")) {
-					break
-				}
-				j++
+	var parts []string
+	if added > 0 {
+		parts = append(parts, t.Success.Render("+"+strconv.Itoa(added)))
+	}
+	if removed > 0 {
+		parts = append(parts, t.Error.Render("-"+strconv.Itoa(removed)))
+	}
+	return "  " + strings.Join(parts, " ")
+}
+
+func parseInlineHunkHeader(ln string) (oldStart, newStart int, ok bool) {
+	if !strings.HasPrefix(ln, "@@ ") {
+		return 0, 0, false
+	}
+	rest := strings.TrimPrefix(ln, "@@ ")
+	end := strings.Index(rest, " @@")
+	if end < 0 {
+		return 0, 0, false
+	}
+	fields := strings.Fields(rest[:end])
+	oldStart, newStart = 1, 1
+	var gotOld, gotNew bool
+	for _, f := range fields {
+		if strings.HasPrefix(f, "-") && !gotOld {
+			numStr := strings.TrimPrefix(f, "-")
+			if c := strings.IndexByte(numStr, ','); c >= 0 {
+				numStr = numStr[:c]
 			}
-			run := j - i
-			if run > 4 {
-				writeFoldedDiffLine(&b, t, indent, body[i])
-				b.WriteString(indent + t.Dim.Render("⋯ "+strconv.Itoa(run-2)+" unchanged lines") + "\n")
-				writeFoldedDiffLine(&b, t, indent, body[j-1])
-				emitted += 3
-			} else {
-				for k := i; k < j; k++ {
-					writeFoldedDiffLine(&b, t, indent, body[k])
-					emitted++
-				}
+			if n, err := strconv.Atoi(numStr); err == nil {
+				oldStart = n
+				gotOld = true
 			}
-			i = j
+		} else if strings.HasPrefix(f, "+") && !gotNew {
+			numStr := strings.TrimPrefix(f, "+")
+			if c := strings.IndexByte(numStr, ','); c >= 0 {
+				numStr = numStr[:c]
+			}
+			if n, err := strconv.Atoi(numStr); err == nil {
+				newStart = n
+				gotNew = true
+			}
+		}
+	}
+	return oldStart, newStart, gotOld || gotNew
+}
+
+func trimDiffHeaderPath(raw, prefix string) string {
+	p := strings.TrimSpace(raw)
+	p = strings.Trim(p, `"`)
+	p = strings.TrimPrefix(p, prefix)
+	if p == "/dev/null" {
+		return ""
+	}
+	return p
+}
+
+func parseInlineDiff(raw string) []parsedDiffFile {
+	if raw == "" {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	var files []parsedDiffFile
+	var curFile *parsedDiffFile
+	var curHunk *parsedDiffHunk
+	oldLine, newLine := 1, 1
+
+	flushHunk := func() {
+		if curFile != nil && curHunk != nil && len(curHunk.lines) > 0 {
+			curFile.hunks = append(curFile.hunks, *curHunk)
+		}
+		curHunk = nil
+	}
+	flushFile := func() {
+		flushHunk()
+		if curFile != nil && len(curFile.hunks) > 0 {
+			files = append(files, *curFile)
+		}
+		curFile = nil
+	}
+	ensureFile := func() {
+		if curFile == nil {
+			curFile = &parsedDiffFile{}
+		}
+	}
+
+	for i := 0; i < len(lines); i++ {
+		ln := lines[i]
+		if strings.HasPrefix(ln, "diff --git ") {
+			flushFile()
+			curFile = &parsedDiffFile{}
+			fields := strings.Fields(ln)
+			if len(fields) >= 4 {
+				curFile.path = trimDiffHeaderPath(fields[3], "b/")
+			}
 			continue
 		}
-		writeFoldedDiffLine(&b, t, indent, l)
-		emitted++
-		i++
+		if strings.HasPrefix(ln, "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ ") {
+			if curFile != nil && (len(curFile.hunks) > 0 || curHunk != nil) {
+				flushFile()
+			}
+			ensureFile()
+			oldP := trimDiffHeaderPath(strings.TrimPrefix(ln, "--- "), "a/")
+			newP := trimDiffHeaderPath(strings.TrimPrefix(lines[i+1], "+++ "), "b/")
+			if newP != "" {
+				curFile.path = newP
+			} else if oldP != "" && curFile.path == "" {
+				curFile.path = oldP
+			}
+			i++ // consume +++ line
+			continue
+		}
+		if strings.HasPrefix(ln, "@@ ") {
+			if osNum, nsNum, ok := parseInlineHunkHeader(ln); ok {
+				ensureFile()
+				flushHunk()
+				oldLine, newLine = osNum, nsNum
+				curHunk = &parsedDiffHunk{oldStart: osNum, newStart: nsNum}
+				continue
+			}
+		}
+		if curHunk == nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ln, "\\"):
+			// "\ No newline at end of file" — skip metadata marker.
+		case strings.HasPrefix(ln, "-"):
+			curHunk.lines = append(curHunk.lines, parsedDiffLine{
+				kind:   '-',
+				oldNum: oldLine,
+				newNum: newLine,
+				text:   ln[1:],
+			})
+			oldLine++
+			curFile.removed++
+		case strings.HasPrefix(ln, "+"):
+			curHunk.lines = append(curHunk.lines, parsedDiffLine{
+				kind:   '+',
+				oldNum: oldLine,
+				newNum: newLine,
+				text:   ln[1:],
+			})
+			newLine++
+			curFile.added++
+		case strings.HasPrefix(ln, " "):
+			curHunk.lines = append(curHunk.lines, parsedDiffLine{
+				kind:   ' ',
+				oldNum: oldLine,
+				newNum: newLine,
+				text:   ln[1:],
+			})
+			oldLine++
+			newLine++
+		case ln == "":
+			if i+1 < len(lines) && (strings.HasPrefix(lines[i+1], "diff --git ") || strings.HasPrefix(lines[i+1], "--- ")) {
+				continue
+			}
+			curHunk.lines = append(curHunk.lines, parsedDiffLine{
+				kind:   ' ',
+				oldNum: oldLine,
+				newNum: newLine,
+				text:   "",
+			})
+			oldLine++
+			newLine++
+		default:
+			// Non-diff footer (e.g. "[... diff truncated; ...]") ends the hunk.
+			flushHunk()
+		}
 	}
-	if i < len(body) {
-		b.WriteString(indent + t.Dim.Render("⋯ ctrl+o for full diff") + "\n")
+	flushFile()
+	return files
+}
+
+func expandDiffTabs(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	return strings.ReplaceAll(s, "\t", "    ")
+}
+
+// renderFoldedDiff renders a borderless, line-numbered, full-width tinted
+// inline diff directly beneath the tool header line.
+func renderFoldedDiff(row *ToolRow, t Theme, width int) string {
+	return renderFoldedDiffFiles(parseInlineDiff(row.FullResult), t, width)
+}
+
+func renderFoldedDiffFiles(files []parsedDiffFile, t Theme, width int) string {
+	if len(files) == 0 {
+		return ""
+	}
+
+	type displayRow struct {
+		kind    byte // 'f' file subheader, 's' separator, '-', '+', ' '
+		path    string
+		added   int
+		removed int
+		num     int
+		text    string
+	}
+
+	multiFile := len(files) > 1
+	var rows []displayRow
+	maxNum := 0
+	for _, f := range files {
+		if multiFile {
+			rows = append(rows, displayRow{
+				kind:    'f',
+				path:    f.path,
+				added:   f.added,
+				removed: f.removed,
+			})
+		}
+		for hIdx, h := range f.hunks {
+			if hIdx > 0 {
+				rows = append(rows, displayRow{kind: 's'})
+			}
+			i := 0
+			for i < len(h.lines) {
+				dl := h.lines[i]
+				if dl.kind == ' ' {
+					j := i
+					for j < len(h.lines) && h.lines[j].kind == ' ' {
+						j++
+					}
+					run := j - i
+					if run > 4 {
+						first := h.lines[i]
+						last := h.lines[j-1]
+						rows = append(rows,
+							displayRow{kind: ' ', num: first.newNum, text: first.text},
+							displayRow{kind: 's'},
+							displayRow{kind: ' ', num: last.newNum, text: last.text},
+						)
+						if first.newNum > maxNum {
+							maxNum = first.newNum
+						}
+						if last.newNum > maxNum {
+							maxNum = last.newNum
+						}
+					} else {
+						for k := i; k < j; k++ {
+							c := h.lines[k]
+							rows = append(rows, displayRow{kind: ' ', num: c.newNum, text: c.text})
+							if c.newNum > maxNum {
+								maxNum = c.newNum
+							}
+						}
+					}
+					i = j
+					continue
+				}
+				num := dl.newNum
+				if dl.kind == '-' {
+					num = dl.oldNum
+				}
+				if num > maxNum {
+					maxNum = num
+				}
+				rows = append(rows, displayRow{kind: dl.kind, num: num, text: dl.text})
+				i++
+			}
+		}
+	}
+
+	const maxLines = 28
+	bandW := foldedContentWidth(width, 2)
+	numW := max(2, len(strconv.Itoa(maxNum)))
+
+	shown := min(len(rows), maxLines)
+	var b strings.Builder
+	for i := 0; i < shown; i++ {
+		r := rows[i]
+		switch r.kind {
+		case 'f':
+			sub := t.Text.Render(r.path) + formatDiffStats(r.added, r.removed, t)
+			b.WriteString("  " + ansi.Truncate(sub, bandW, "…") + "\n")
+		case 's':
+			b.WriteString("  " + t.Dim.Render("⋯") + "\n")
+		case '-':
+			raw := fmt.Sprintf(" %*d - %s", numW, r.num, expandDiffTabs(r.text))
+			if t.NoColor {
+				b.WriteString("  " + ansi.Truncate(raw, bandW, "…") + "\n")
+			} else {
+				b.WriteString("  " + t.DiffDel.Render(padFoldedLine(raw, bandW)) + "\n")
+			}
+		case '+':
+			raw := fmt.Sprintf(" %*d + %s", numW, r.num, expandDiffTabs(r.text))
+			if t.NoColor {
+				b.WriteString("  " + ansi.Truncate(raw, bandW, "…") + "\n")
+			} else {
+				b.WriteString("  " + t.DiffAdd.Render(padFoldedLine(raw, bandW)) + "\n")
+			}
+		default:
+			raw := fmt.Sprintf(" %*d   %s", numW, r.num, expandDiffTabs(r.text))
+			b.WriteString("  " + t.Dim.Render(ansi.Truncate(raw, bandW, "…")) + "\n")
+		}
+	}
+	if remaining := len(rows) - shown; remaining > 0 {
+		footer := fmt.Sprintf("⋯ %d more lines · ctrl+o to expand", remaining)
+		b.WriteString("  " + t.Dim.Render(ansi.Truncate(footer, bandW, "…")) + "\n")
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-func writeFoldedDiffLine(b *strings.Builder, t Theme, indent, l string) {
-	switch {
-	case strings.HasPrefix(l, "@@"):
-		b.WriteString(indent + t.Dim.Render(l) + "\n")
-	case strings.HasPrefix(l, "+"):
-		b.WriteString(indent + t.DiffAdd.Render(l) + "\n")
-	case strings.HasPrefix(l, "-"):
-		b.WriteString(indent + t.DiffDel.Render(l) + "\n")
-	default:
-		b.WriteString(indent + t.Dim.Render(l) + "\n")
+func foldedContentWidth(width, prefixCols int) int {
+	maxLineW := max(20, width)
+	if width <= 0 {
+		maxLineW = 80
 	}
+	return max(8, maxLineW-prefixCols)
 }
 
-// renderFoldedWrite renders a write tool's new content as an all-additions
-// preview: `┌ path` header, green `+` lines, folded past ~24 lines.
+func padFoldedLine(s string, targetW int) string {
+	trunc := ansi.Truncate(s, targetW, "…")
+	if pad := targetW - ansi.StringWidth(trunc); pad > 0 {
+		return trunc + strings.Repeat(" ", pad)
+	}
+	return trunc
+}
+
+// renderFoldedWrite renders a write tool's new content as a clean line-numbered
+// additions preview (without repeating the file path), folded past ~24 lines.
 func renderFoldedWrite(row *ToolRow, t Theme, width int) string {
 	const maxLines = 24
-	path := row.Summary
-	if path == "" {
-		path = row.DiffPath
-	}
 	var b strings.Builder
-	b.WriteString("  " + t.Dim.Render("┌ ") + t.Dim.Render(path) + "\n")
 	indent := "  " + t.Dim.Render("│ ")
+	contentW := foldedContentWidth(width, 8) // "  │ " (4) + "  1 " (4)
 	shown := min(len(row.Preview), maxLines)
 	for i := 0; i < shown; i++ {
-		b.WriteString(indent + t.DiffAdd.Render("+"+row.Preview[i]) + "\n")
+		gutter := t.DiffNum.Render(fmt.Sprintf("%3d ", i+1))
+		line := padFoldedLine("+ "+row.Preview[i], contentW)
+		b.WriteString(indent + gutter + t.DiffAdd.Render(line) + "\n")
 	}
 	if len(row.Preview) > shown {
-		b.WriteString(indent + t.Dim.Render("⋯ "+strconv.Itoa(len(row.Preview)-shown)+" more lines · ctrl+o for full content") + "\n")
+		b.WriteString(indent + t.Dim.Render(ansi.Truncate("⋯ "+strconv.Itoa(len(row.Preview)-shown)+" more lines · ctrl+o for full content", foldedContentWidth(width, 4), "…")) + "\n")
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// renderExpandedWrite renders all written code lines with line numbers when a
+// write tool row is expanded via Ctrl+O, followed by the write summary line.
+func renderExpandedWrite(row *ToolRow, t Theme, width int) string {
+	var b strings.Builder
+	indent := "  " + t.Dim.Render("│ ")
+	numW := max(3, len(strconv.Itoa(len(row.Preview))))
+	contentW := foldedContentWidth(width, 4+numW+1)
+	for i, ln := range row.Preview {
+		gutter := t.DiffNum.Render(fmt.Sprintf("%*d ", numW, i+1))
+		line := padFoldedLine("+ "+ln, contentW)
+		b.WriteString(indent + gutter + t.DiffAdd.Render(line) + "\n")
+	}
+	summary := strings.TrimSpace(row.FullResult)
+	if summary == "" {
+		summary = strings.TrimSpace(row.Result)
+	}
+	if summary != "" {
+		b.WriteString(indent + t.Dim.Render(summary) + "\n")
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
@@ -490,7 +926,7 @@ func renderResultBody(row *ToolRow, t Theme) string {
 	}
 	body := strings.TrimSuffix(raw, "\n")
 	lines := strings.Split(body, "\n")
-	const maxExpandedLines = 60
+	const maxExpandedLines = 2000
 	if len(lines) > maxExpandedLines {
 		extra := len(lines) - maxExpandedLines
 		lines = append(lines[:maxExpandedLines], fmt.Sprintf("… (%d more lines)", extra))
@@ -581,37 +1017,63 @@ func renderAssistantText(text string, t Theme, width int) string {
 
 // renderAssistantTextCached styles assistant text with the markdown renderer,
 // capping the measure at ~100 columns so prose stays readable on wide terms.
+func joinRenderedMarkdownBlocks(a, b string) string {
+	if b == "" {
+		return a
+	}
+	if a == "" {
+		return b
+	}
+	return strings.TrimRight(a, "\n") + "\n\n" + b
+}
+
 func renderAssistantTextCached(index int, text string, t Theme, width int, cache *RenderCache) string {
 	if width > 100 {
 		width = 100
 	}
-	cut := strings.LastIndex(text, "\n\n")
-	if cache == nil || cut < 0 {
+	if cache == nil {
 		return renderAssistantText(text, t, width)
 	}
-	prefix, tail := text[:cut+2], text[cut+2:]
-	if strings.Count(prefix, "```")%2 != 0 || strings.Count(prefix, "~~~")%2 != 0 {
-		return renderAssistantText(text, t, width)
-	}
-	// Theme/width are covered by cache.cfg; the fingerprint only needs the
-	// prefix text itself.
-	fp := msgFingerprint{text: prefix}
 	if cache.prefixes == nil {
 		cache.prefixes = map[int]renderCacheEntry{}
 	}
 	entry := cache.prefixes[index]
-	if !entry.fp.equal(fp) {
-		entry = renderCacheEntry{fp: fp, text: renderAssistantText(prefix, t, width)}
+
+	// Locate the last fence-safe blank-line boundary. When text extends the
+	// previously cached prefix (the 99% streaming case), start scanning at
+	// len(entry.fp.text) so we never re-scan prior paragraphs.
+	var cut int
+	if entry.fp.text != "" && strings.HasPrefix(text, entry.fp.text) {
+		if rel := lastSafeMarkdownSplit(text[len(entry.fp.text):]); rel > 0 {
+			cut = len(entry.fp.text) + rel
+		} else {
+			cut = len(entry.fp.text)
+		}
+	} else {
+		cut = lastSafeMarkdownSplit(text)
+	}
+	if cut <= 0 {
+		return renderAssistantText(text, t, width)
+	}
+	prefix, tail := text[:cut], text[cut:]
+	if entry.fp.text != prefix {
+		if entry.fp.text != "" && strings.HasPrefix(prefix, entry.fp.text) {
+			delta := prefix[len(entry.fp.text):]
+			renderedDelta := renderAssistantText(delta, t, width)
+			entry = renderCacheEntry{
+				fp:   msgFingerprint{text: prefix},
+				text: joinRenderedMarkdownBlocks(entry.text, renderedDelta),
+			}
+		} else {
+			entry = renderCacheEntry{
+				fp:   msgFingerprint{text: prefix},
+				text: renderAssistantText(prefix, t, width),
+			}
+		}
 		cache.prefixes[index] = entry
 	}
 	renderedTail := renderAssistantText(tail, t, width)
-	if renderedTail == "" {
-		return entry.text
-	}
-	if entry.text == "" {
-		return renderedTail
-	}
-	return strings.TrimRight(entry.text, "\n") + "\n\n" + renderedTail
+	return joinRenderedMarkdownBlocks(entry.text, renderedTail)
 }
 
 func renderNoticeMessage(text string, t Theme, width int) string {
@@ -724,6 +1186,9 @@ func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
 // soft shimmer between the palette's Accent and Strong colors. frame is the UI
 // animation frame counter (one step per 100ms spinner tick).
 func RenderStatusAnimated(vm *ViewModel, t Theme, elapsed time.Duration, frame int, animate bool) string {
+	if vm == nil {
+		return ""
+	}
 	animate = animate && !t.NoColor
 	switch vm.Status {
 	case schema.PhaseGenerating:
@@ -733,11 +1198,12 @@ func RenderStatusAnimated(vm *ViewModel, t Theme, elapsed time.Duration, frame i
 	case schema.PhaseTool:
 		return statusLine("Running tools…", vm, t, elapsed, frame, animate)
 	case schema.PhaseWaitingPermission:
+		orb := RenderThinkingOrb(OrbStateForViewModel(vm), frame, t, animate)
 		if animate {
 			st := mixStyle(t.Palette.Error, t.Palette.Warning, breathe(frame, 14))
-			return st.Render(afferSpinnerGlyph(frame) + " Waiting for permission…")
+			return orb + " " + st.Render("Waiting for permission…")
 		}
-		return t.Error.Render("* Waiting for permission…")
+		return orb + " " + t.Error.Render("Waiting for permission…")
 	}
 	return t.Dim.Render("")
 }
@@ -770,12 +1236,11 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration, fra
 	if len(parts) > 0 {
 		tail = t.Dim.Render(" (" + strings.Join(parts, " · ") + ")")
 	}
+	orb := RenderThinkingOrb(OrbStateForViewModel(vm), frame, t, animate)
 	if animate {
-		glyph := mixStyle(t.Palette.Accent, t.Palette.Strong, breathe(frame, 10)).Bold(true).
-			Render(afferSpinnerGlyph(frame))
-		return glyph + " " + shimmerText(label, t.Palette.Accent, t.Palette.Strong, frame, false) + tail
+		return orb + " " + shimmerText(label, t.Palette.Accent, t.Palette.Strong, frame, false) + tail
 	}
-	return t.Accent.Render("* "+label) + tail
+	return orb + " " + t.Accent.Render(label) + tail
 }
 
 func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {
@@ -787,25 +1252,16 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 // a response is running (pulse < 0 renders the static border). scroll, when
 // non-empty, is a compact "↑ scrolled n/m" indicator appended to the meter.
 func renderComposerAnimated(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter, scroll string, pulse float64) string {
+	return renderComposerAnimatedWithHeight(input, cursor, t, width, 0, modelRef, mode, hasAuth, running, focused, vimTag, meter, scroll, pulse)
+}
+
+func renderComposerAnimatedWithHeight(input string, cursor int, t Theme, width, height int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter, scroll string, pulse float64) string {
 	if width < 24 {
 		width = 24
 	}
 	var b strings.Builder
 
-	// Single-row status bar above composer: context meter left, active model indicator right.
-	modelPlain := modelRef
-	var rightStatus string
-	if hasAuth {
-		modelPlain = "● " + modelRef
-		rightStatus = t.Accent.Render("● ") + t.Secondary.Render(modelRef)
-	} else if strings.TrimSpace(modelRef) == "" {
-		modelPlain = "⚠ no model connected · /connect"
-		rightStatus = t.Error.Render("⚠ no model connected") + t.Dim.Render(" · ") + t.Secondary.Render("/connect")
-	} else {
-		modelPlain = "⚠ " + modelRef + " (no key · /connect)"
-		rightStatus = t.Error.Render("⚠ ") + t.Secondary.Render(modelRef) + t.Dim.Render(" (no key · ") + t.Secondary.Render("/connect") + t.Dim.Render(")")
-	}
-
+	// Top row above composer: strictly for the context meter / scroll indicator when non-empty.
 	leftText := meter
 	if scroll != "" {
 		if leftText != "" {
@@ -813,39 +1269,8 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 		}
 		leftText += scroll
 	}
-	minGap := 2
 	if leftText != "" {
-		leftW := ansi.StringWidth(leftText)
-		rightW := ansi.StringWidth(modelPlain)
-		if leftW+minGap+rightW > width {
-			// Preserve left context meter up to the remaining budget, then clip model cleanly.
-			maxLeft := width - minGap - 16
-			if maxLeft < 12 {
-				maxLeft = max(4, width-minGap-8)
-			}
-			if leftW > maxLeft {
-				leftText = ansi.Truncate(leftText, maxLeft, "…")
-				leftW = ansi.StringWidth(leftText)
-			}
-			maxRight := max(6, width-minGap-leftW)
-			if hasAuth {
-				clippedModel := ansi.Truncate(modelRef, max(4, maxRight-2), "…")
-				rightStatus = t.Accent.Render("● ") + t.Secondary.Render(clippedModel)
-			} else {
-				clippedPlain := ansi.Truncate(modelPlain, maxRight, "…")
-				rightStatus = t.Error.Render(clippedPlain)
-			}
-		}
-		gap := max(1, width-leftW-ansi.StringWidth(rightStatus))
-		b.WriteString(t.Dim.Render(leftText) + strings.Repeat(" ", gap) + rightStatus + "\n")
-	} else {
-		if ansi.StringWidth(rightStatus) > width {
-			rightStatus = ansi.Truncate(rightStatus, width, "…")
-		}
-		if pad := width - lipgloss.Width(rightStatus); pad > 0 {
-			b.WriteString(strings.Repeat(" ", pad))
-		}
-		b.WriteString(rightStatus + "\n")
+		b.WriteString(t.Dim.Render(ansi.Truncate(leftText, width, "…")) + "\n")
 	}
 
 	// Transparent rounded input card: 1-col border + 1..2-col inner horizontal padding each side.
@@ -903,23 +1328,14 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 			cardLines = append(cardLines, pSt.Render("> ")+curSt.Render("▏")+phSt.Render(phClipped)+strings.Repeat(" ", pad))
 		}
 	} else {
-		lines := visibleComposerLines(input, cursor, max(4, innerW-2))
+		lines := visibleComposerLinesCapped(input, cursor, max(4, innerW-2), composerMaxVisibleRows(height))
 		for i, l := range lines {
 			cardLines = append(cardLines, renderInputLine(l, i == 0))
 		}
 	}
 
 	cardBody := strings.Join(cardLines, "\n")
-	var card string
-	if t.NoColor {
-		card = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, padX).Render(cardBody)
-	} else {
-		card = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(borderColor).
-			Padding(0, padX).
-			Render(cardBody)
-	}
+	card := sharpBoxStyle(t, borderColor, 0, padX).Render(cardBody)
 	b.WriteString(card + "\n")
 
 	modeLabel := ModeLabel(mode)
@@ -933,16 +1349,67 @@ func renderComposerAnimated(input string, cursor int, t Theme, width int, modelR
 	}
 
 	coreHints := t.Dim.Render(" (") +
-		t.Secondary.Render("shift+tab") + t.Dim.Render(" · ") +
-		t.Secondary.Render("/help") + t.Dim.Render(" · ") +
-		t.Secondary.Render("ctrl+p")
+		t.Secondary.Render("shift+tab") + t.Dim.Render(" │ ") +
+		t.Secondary.Render("/help") + t.Dim.Render(" │ ") +
+		t.Secondary.Render("ctrl+p") + t.Dim.Render(")")
 
 	modePrefix := "▸▸ "
 	if modeLabel == "bypass permissions on" {
 		modePrefix = "⚠ "
 	}
-	footer := modeStyle.Render(modePrefix+modeLabel) + vimBadge + coreHints
-	b.WriteString(ansi.Truncate(footer, width, "…"))
+	leftMode := modeStyle.Render(modePrefix+modeLabel) + vimBadge
+	leftFull := leftMode + coreHints
+
+	modelPlain := modelRef
+	var rightStatus string
+	if hasAuth {
+		modelPlain = "● " + modelRef
+		rightStatus = t.Accent.Render("● ") + t.Secondary.Render(modelRef)
+	} else if strings.TrimSpace(modelRef) == "" {
+		modelPlain = "⚠ no model connected · /connect"
+		rightStatus = t.Error.Render("⚠ no model connected") + t.Dim.Render(" · ") + t.Secondary.Render("/connect")
+	} else {
+		modelPlain = "⚠ " + modelRef + " (no key · /connect)"
+		rightStatus = t.Error.Render("⚠ ") + t.Secondary.Render(modelRef) + t.Dim.Render(" (no key · ") + t.Secondary.Render("/connect") + t.Dim.Render(")")
+	}
+
+	const minGap = 2
+	leftPart := leftFull
+	leftW := ansi.StringWidth(leftPart)
+	rightW := ansi.StringWidth(rightStatus)
+	if leftW+minGap+rightW > width {
+		modeW := ansi.StringWidth(leftMode)
+		minRight := min(rightW, max(10, width/3))
+		maxLeft := width - minGap - minRight
+		if maxLeft < modeW {
+			// Prefer keeping the full permission mode label intact by trimming hints first.
+			if modeW+minGap+8 <= width {
+				leftPart = leftMode
+			} else {
+				leftPart = ansi.Truncate(leftMode, max(6, maxLeft), "…")
+			}
+		} else if leftW > maxLeft {
+			if maxLeft-modeW >= 6 {
+				leftPart = ansi.Truncate(leftFull, maxLeft, "…")
+			} else {
+				leftPart = leftMode
+			}
+		}
+		leftW = ansi.StringWidth(leftPart)
+		maxRight := max(6, width-minGap-leftW)
+		if rightW > maxRight {
+			if hasAuth {
+				clippedModel := ansi.Truncate(modelRef, max(4, maxRight-2), "…")
+				rightStatus = t.Accent.Render("● ") + t.Secondary.Render(clippedModel)
+			} else {
+				clippedPlain := ansi.Truncate(modelPlain, maxRight, "…")
+				rightStatus = t.Error.Render(clippedPlain)
+			}
+			rightW = ansi.StringWidth(rightStatus)
+		}
+	}
+	gap := max(1, width-leftW-rightW)
+	b.WriteString(ansi.Truncate(leftPart+strings.Repeat(" ", gap)+rightStatus, width, "…"))
 	return b.String()
 }
 

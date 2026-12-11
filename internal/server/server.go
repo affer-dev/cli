@@ -248,8 +248,13 @@ func bearerToken(r *http.Request) string {
 }
 
 func sameProjectDir(a, b string) bool {
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return a == b
+	}
+	ca := paths.CanonicalPath(a)
+	cb := paths.CanonicalPath(b)
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(ca, cb)
 	}
@@ -379,7 +384,11 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 
 	sess, err := s.deps.Store.GetSession(id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "not_found")
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "not_found")
+		} else {
+			writeErr(w, http.StatusInternalServerError, "session_lookup_failed")
+		}
 		return
 	}
 	if !s.allowsProject(sess.ProjectDir) {
@@ -610,7 +619,11 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Drain remaining events asynchronously if the HTTP client disconnects early.
+	streamClosed := false
 	defer func() {
+		if streamClosed {
+			return
+		}
 		go func() {
 			for range evs {
 			}
@@ -618,27 +631,38 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}()
 	wroteHeader := false
 	enc := json.NewEncoder(w)
-	for ev := range evs {
-		if !wroteHeader {
-			if ev.Type == "complete" && ev.Reason == schema.CompletePermissionDenied {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error":      "permission_required",
-					"session_id": body.SessionID,
-				})
+	reqCtx := r.Context()
+	for {
+		select {
+		case <-reqCtx.Done():
+			return
+		case ev, ok := <-evs:
+			if !ok {
+				streamClosed = true
+				goto streamDone
+			}
+			if !wroteHeader {
+				if ev.Type == "complete" && ev.Reason == schema.CompletePermissionDenied {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"error":      "permission_required",
+						"session_id": body.SessionID,
+					})
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.WriteHeader(http.StatusOK)
+				wroteHeader = true
+			}
+			if err := enc.Encode(ev); err != nil {
 				return
 			}
-			w.Header().Set("Content-Type", "application/x-ndjson")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			wroteHeader = true
+			fl.Flush()
 		}
-		if err := enc.Encode(ev); err != nil {
-			return
-		}
-		fl.Flush()
 	}
+streamDone:
 	if !wroteHeader {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -652,27 +676,52 @@ func (s *Server) Serve(port int) error {
 		return fmt.Errorf("server: token: %w", err)
 	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt, syscall.SIGINT)
+	defer stop()
+	return s.ServeContext(ctx, ln)
+}
+
+// ServeContext serves HTTP on ln until ctx is cancelled or the server stops.
+// When ctx is cancelled, active request contexts (including streaming /run
+// handlers) are cancelled immediately before Graceful Shutdown runs.
+func (s *Server) ServeContext(ctx context.Context, ln net.Listener) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := s.loadToken(); err != nil {
+		return fmt.Errorf("server: token: %w", err)
+	}
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	defer cancelReqs()
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- srv.ListenAndServe()
+		errCh <- srv.Serve(ln)
 	}()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, os.Interrupt, syscall.SIGINT)
-	defer signal.Stop(sig)
 	select {
 	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		return err
-	case <-sig:
+	case <-ctx.Done():
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cancelReqs()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
+	_ = srv.Shutdown(shutdownCtx)
+	<-errCh
 	return nil
 }
 

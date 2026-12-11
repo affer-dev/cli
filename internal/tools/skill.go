@@ -13,13 +13,10 @@ import (
 // of improvising it.
 func registerSkill(r *Registry) {
 	r.add(Def{
-		Name: "skill",
-		Description: "List installed skills, or load one by name. A skill is an instruction module compiled into affer or installed under " +
-			".affer/skills or ~/.config/affer/skills. Load the matching skill before starting work it covers — " +
-			"frontend-design-skill when building or reshaping a frontend, for example — and apply its guidance within the user's task. " +
-			"User instructions take precedence. Call with no name to list available skills and their descriptions.",
+		Name:        "skill",
+		Description: "List or load an installed skill instruction module by name (user instructions take precedence).",
 		Params: objSchema(map[string]any{
-			"name": strP("Skill name or id to load (e.g. \"frontend-design-skill\"); omit to list available skills"),
+			"name": strP("Skill name/id (omit to list)"),
 		}),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx.Skills == nil {

@@ -2,14 +2,23 @@ package runtime
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/harness"
+	"github.com/affer-dev/affer/internal/lsp"
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/tools"
 )
 
 func TestAssembleEquivalenceAcrossEntryPoints(t *testing.T) {
@@ -166,4 +175,229 @@ func TestOfflineBlocksInitialModelResolution(t *testing.T) {
 		t.Fatalf("Assemble offline model=%q, want %q", rt.Model, gotLocal)
 	}
 	_ = schema.ModelPrice{}
+}
+
+func TestModelPriceUncatalogedFallback128K(t *testing.T) {
+	cfg := config.NewDefault()
+	got := ModelPrice(cfg, t.TempDir(), ai.ProviderConfig{Name: "custom"}, "custom", "unknown-model-v1")
+	if got.DefaultMaxTokens != 131072 {
+		t.Fatalf("uncataloged DefaultMaxTokens = %d, want 131072", got.DefaultMaxTokens)
+	}
+	if got.ContextWindow != 200000 {
+		t.Fatalf("uncataloged ContextWindow = %d, want 200000", got.ContextWindow)
+	}
+}
+
+func TestModelPriceCustomProviderImageSupport(t *testing.T) {
+	for _, proto := range []string{"openai-compatible", "openai-responses", "anthropic", "gemini"} {
+		cfg := config.NewDefault()
+		cfg.Providers = map[string]*config.ProviderConfig{
+			"coarena": {
+				Type:    config.ProviderType(proto),
+				BaseURL: "https://coarena.example/v1",
+				Models:  []string{"deepseek-v4-1-flash-1017"},
+			},
+		}
+		aiCfg := AIProviderConfig("coarena", cfg.Providers["coarena"], t.TempDir(), nil)
+		price := ModelPrice(cfg, t.TempDir(), aiCfg, "coarena", "deepseek-v4-1-flash-1017")
+		if !price.SupportsAttachments {
+			t.Fatalf("proto=%s: expected unknown custom model to default SupportsAttachments=true", proto)
+		}
+
+		// Explicit supportsImages: false override must disable image attachments.
+		disable := false
+		cfg.Providers["coarena"].SupportsImages = &disable
+		priceOff := ModelPrice(cfg, t.TempDir(), aiCfg, "coarena", "deepseek-v4-1-flash-1017")
+		if priceOff.SupportsAttachments {
+			t.Fatalf("proto=%s: expected explicit supportsImages=false to disable SupportsAttachments", proto)
+		}
+	}
+
+	// Non-multimodal protocol does not default SupportsAttachments to true.
+	cfg := config.NewDefault()
+	priceOther := ModelPrice(cfg, t.TempDir(), ai.ProviderConfig{Name: "custom", Type: "text-only"}, "custom", "m1")
+	if priceOther.SupportsAttachments {
+		t.Fatal("expected non-multimodal protocol to leave SupportsAttachments=false")
+	}
+
+	// Explicit supportsImages: true enables vision even on a non-multimodal protocol.
+	enable := true
+	cfg.Providers = map[string]*config.ProviderConfig{
+		"custom": {SupportsImages: &enable},
+	}
+	priceOn := ModelPrice(cfg, t.TempDir(), ai.ProviderConfig{Name: "custom", Type: "text-only"}, "custom", "m1")
+	if !priceOn.SupportsAttachments {
+		t.Fatal("expected explicit supportsImages=true to enable SupportsAttachments")
+	}
+}
+
+func TestResolveProviderExpandsConfigAPIKeyEnvVar(t *testing.T) {
+	t.Setenv("AFFER_CUSTOMENV_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.NewDefault()
+	cfg.Providers = map[string]*config.ProviderConfig{
+		"customenv": {
+			Type:    config.ProviderOpenAICompatible,
+			BaseURL: srv.URL,
+			APIKey:  "${TEST_CUSTOM_KEY}",
+		},
+	}
+
+	// 1. Unset ${TEST_CUSTOM_KEY} must fail cleanly (never send literal "${TEST_CUSTOM_KEY}").
+	t.Setenv("TEST_CUSTOM_KEY", "")
+	if _, _, err := ResolveProvider(cfg, t.TempDir(), "customenv/test-model", nil); err == nil || !strings.Contains(err.Error(), "no API key") {
+		t.Fatalf("ResolveProvider with unset ${TEST_CUSTOM_KEY}: err = %v, want no API key error", err)
+	}
+
+	// 2. Set ${TEST_CUSTOM_KEY} must expand and send Bearer <expanded> on the wire.
+	t.Setenv("TEST_CUSTOM_KEY", "sk-expanded-live-key")
+	prov, _, err := ResolveProvider(cfg, t.TempDir(), "customenv/test-model", nil)
+	if err != nil {
+		t.Fatalf("ResolveProvider with set ${TEST_CUSTOM_KEY}: %v", err)
+	}
+	defer prov.Close()
+
+	ch, err := prov.Chat(context.Background(), ai.ChatRequest{
+		Model:    "test-model",
+		Messages: []schema.Message{{Role: schema.RoleUser, Parts: []schema.Part{{Type: schema.PartText, Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	for range ch {
+	}
+	if gotAuth != "Bearer sk-expanded-live-key" {
+		t.Fatalf("Authorization header = %q, want %q", gotAuth, "Bearer sk-expanded-live-key")
+	}
+}
+
+func TestAssembleRunsIndependentStagesConcurrentlyAndClosesCleanly(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AFFER_DATA_DIR", dataDir)
+
+	mcpEntered := make(chan struct{})
+	harnessEntered := make(chan struct{})
+	var mcpOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mcpOnce.Do(func() { close(mcpEntered) })
+		// Wait for HarnessLoader to run concurrently; if Assemble ran sequentially,
+		// this would time out instead of overlapping.
+		select {
+		case <-harnessEntered:
+		case <-time.After(time.Second):
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := config.NewDefault()
+	cfg.Data.Directory = dataDir
+	cfg.Offline = true
+
+	var overlapped bool
+	rt, err := Assemble(context.Background(), Options{
+		Config:         cfg,
+		DataDir:        dataDir,
+		ProjectDir:     root,
+		SessionKind:    "run",
+		MCPTimeout:     2 * time.Second,
+		ExtraMCPConfig: `{"mcpServers":{"barrier":{"type":"http","url":"` + srv.URL + `"}}}`,
+		HarnessLoader: func() *harness.Spec {
+			close(harnessEntered)
+			select {
+			case <-mcpEntered:
+				overlapped = true
+			case <-time.After(time.Second):
+			}
+			return harness.LoadForProject(root)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Assemble failed: %v", err)
+	}
+	if !overlapped {
+		t.Fatal("expected StartMCPServers and HarnessLoader to overlap concurrently in Assemble")
+	}
+
+	// Wire an LSP manager too so Runtime.Close exercises concurrent MCP + LSP + Telemetry teardown.
+	rt.LSP = lsp.NewManager(root)
+	rt.Close()
+	// Second Close on nil/already-closed Runtime must be safe.
+	var nilRT *Runtime
+	nilRT.Close()
+}
+
+func TestLSPOnWriteFnSkipsOversizedAndNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	mgr := lsp.NewManager(dir)
+	defer mgr.Close()
+
+	onWrite := LSPOnWriteFn(mgr)
+
+	// Directory (non-regular) must be skipped cleanly without panicking.
+	subDir := filepath.Join(dir, "subdir.go")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	onWrite(subDir)
+
+	// Oversized file (> maxLSPNotifyBytes) must be skipped cleanly without panicking.
+	bigFile := filepath.Join(dir, "generated.go")
+	f, err := os.Create(bigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxLSPNotifyBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	onWrite(bigFile)
+}
+
+func TestStartMCPServersAndStartLSPServersNilCtxAndBoundedConfig(t *testing.T) {
+	dir := t.TempDir()
+	reg := tools.NewRegistry()
+
+	// Oversized extraMCPConfig file must be ignored cleanly with nil ctx.
+	bigCfg := filepath.Join(dir, "mcp.json")
+	f, err := os.Create(bigCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxMCPConfigBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	if client := StartMCPServers(nil, nil, bigCfg, reg); client != nil {
+		client.Close()
+		t.Fatalf("expected nil client for oversized extraMCPConfig")
+	}
+
+	// Directory extraMCPConfig path must be ignored cleanly with nil ctx.
+	if client := StartMCPServers(nil, nil, dir, reg); client != nil {
+		client.Close()
+		t.Fatalf("expected nil client for directory extraMCPConfig")
+	}
+
+	// StartLSPServers with nil ctx must not panic.
+	if mgr := StartLSPServers(nil, dir, &config.Config{}); mgr != nil {
+		mgr.Close()
+		t.Fatalf("expected nil manager for empty LSP config")
+	}
 }

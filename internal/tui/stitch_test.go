@@ -389,3 +389,46 @@ func TestPreviewLinesNormalizesCRLF(t *testing.T) {
 		t.Fatalf("previewLines(CR) = %#v, want [x y]", gotCR)
 	}
 }
+
+func TestReasoningAndTextAfterToolCallsStayChronological(t *testing.T) {
+	vm := NewViewModel()
+	vm.Apply(schema.AgentEvent{Type: "user_message", Text: "check files"})
+
+	// Round 1: thinking -> tool_start -> tool_result
+	vm.Apply(schema.AgentEvent{Type: "reasoning_delta", MessageID: "m1", Text: "First I should inspect."})
+	vm.Apply(schema.AgentEvent{Type: "tool_start", MessageID: "m1", CallID: "c1", Tool: "ls", Args: map[string]any{"path": "."}})
+	vm.Apply(schema.AgentEvent{Type: "tool_result", CallID: "c1", Tool: "ls", Output: "main.go"})
+
+	// Round 2: new thinking -> final text (without an intervening round_end)
+	vm.Apply(schema.AgentEvent{Type: "reasoning_delta", MessageID: "m2", Text: "Now I can summarize."})
+	vm.Apply(schema.AgentEvent{Type: "text_delta", MessageID: "m2", Text: "Found main.go."})
+
+	// Expect: [user, round1 thinking, round1 tool row, round2 thinking+text]
+	if len(vm.Messages) != 4 {
+		t.Fatalf("len(vm.Messages) = %d, want 4", len(vm.Messages))
+	}
+	if vm.Messages[1].Thinking == nil || vm.Messages[1].Thinking.Text != "First I should inspect." || len(vm.Messages[1].ToolRows) != 0 {
+		t.Fatalf("msg[1] = %+v, want round-1 thinking without tools", vm.Messages[1])
+	}
+	if len(vm.Messages[2].ToolRows) != 1 || vm.Messages[2].Thinking != nil || vm.Messages[2].Text != "" {
+		t.Fatalf("msg[2] = %+v, want round-1 tool row only", vm.Messages[2])
+	}
+	if vm.Messages[3].Thinking == nil || vm.Messages[3].Thinking.Text != "Now I can summarize." || vm.Messages[3].Text != "Found main.go." || len(vm.Messages[3].ToolRows) != 0 {
+		t.Fatalf("msg[3] = %+v, want round-2 thinking + text after tool rows", vm.Messages[3])
+	}
+
+	// Also verify text_delta directly after a tool row (without reasoning_delta) splits cleanly.
+	vm2 := NewViewModel()
+	vm2.Apply(schema.AgentEvent{Type: "tool_start", MessageID: "m1", CallID: "c1", Tool: "read", Args: map[string]any{"path": "a.go"}})
+	vm2.Apply(schema.AgentEvent{Type: "tool_result", CallID: "c1", Tool: "read", Output: "package a"})
+	vm2.Apply(schema.AgentEvent{Type: "text_delta", MessageID: "m2", Text: "Done."})
+	if len(vm2.Messages) != 2 {
+		t.Fatalf("vm2 len(Messages) = %d, want 2", len(vm2.Messages))
+	}
+	if len(vm2.Messages[0].ToolRows) != 1 || vm2.Messages[0].Text != "" {
+		t.Fatalf("vm2 msg[0] = %+v, want tool row only", vm2.Messages[0])
+	}
+	if vm2.Messages[1].Text != "Done." || len(vm2.Messages[1].ToolRows) != 0 {
+		t.Fatalf("vm2 msg[1] = %+v, want text after tool row", vm2.Messages[1])
+	}
+}

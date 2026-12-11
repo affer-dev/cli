@@ -1,21 +1,16 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/bmatcuk/doublestar/v4"
@@ -26,14 +21,12 @@ var skipDirs = paths.DefaultSkipDirs
 
 func registerGlob(r *Registry) {
 	r.add(Def{
-		Name: "glob",
-		Description: "Find files matching an absolute or project-relative glob pattern (e.g. src/**/*.go). Supports ** across directories. " +
-			"path defaults to the project root; include_ignored defaults to false (respects .gitignore and skips .git, node_modules, __pycache__, .venv, venv). " +
-			"Returns stable sorted paths capped at 100 entries with a total-match footer when truncated.",
+		Name:        "glob",
+		Description: "Find files by glob pattern (supports **). Respects .gitignore; sorted, max 100 results.",
 		Params: objSchema(map[string]any{
-			"pattern":         strP("Glob pattern, relative or absolute (e.g. \"internal/**/*.go\", \"*.md\")"),
-			"path":            strP("Base directory for relative patterns (default project root, e.g. \"internal/tools\")"),
-			"include_ignored": map[string]any{"type": "boolean", "description": "Include Git-ignored and dependency folders; .git remains excluded (default false)"},
+			"pattern":         strP("Glob pattern (e.g. **/*.go)"),
+			"path":            strP("Base directory (default project root)"),
+			"include_ignored": map[string]any{"type": "boolean", "description": "Include ignored/dependency dirs (default false)"},
 		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		pattern := argStr(args, "pattern")
@@ -231,23 +224,20 @@ func walkNote(err error) string {
 
 func registerGrep(r *Registry) {
 	r.add(Def{
-		Name: "grep",
-		Description: "Search a file or directory with a Go/RE2 regular expression (no lookarounds or backreferences). Narrow path or include on large repositories. " +
-			"output_mode defaults to \"content\" (path:line:text); \"files\" returns sorted matching paths; \"count\" counts matching lines across all files. " +
-			"head_limit defaults to 200 (applies to content and files, never count). context (-C), before_context (-B), and after_context (-A) are clamped to 0..50 (default 0). " +
-			"Respects .gitignore and skips binary files and dependency directories unless include_ignored=true. Empty results return [0 matches for ...].",
+		Name:        "grep",
+		Description: "Search files with RE2 regex (or literal). Respects .gitignore and skips binaries.",
 		Params: objSchema(map[string]any{
-			"pattern":          strP("Go/RE2 regular expression (e.g. \"func register[A-Z]\\\\w+\"), or literal text when literal=true"),
-			"path":             strP("File or directory to search (default project root, e.g. \"internal/tools\")"),
-			"include":          strP("Glob filter on filename or relative path (e.g. \"*.go\", \"internal/**/*.go\")"),
-			"literal":          map[string]any{"type": "boolean", "description": "Treat pattern as literal text instead of regex (default false)"},
-			"case_insensitive": map[string]any{"type": "boolean", "description": "Enable case-insensitive matching; also triggered by (?i) prefix (default false)"},
-			"output_mode":      map[string]any{"type": "string", "enum": []any{"content", "files", "count"}, "description": "Output format: \"content\" (default, matching lines), \"files\" (matching paths), or \"count\" (total match count)"},
-			"head_limit":       map[string]any{"type": "integer", "description": "Maximum matching lines or files to display (default 200, e.g. 50)"},
-			"context":          map[string]any{"type": "integer", "description": "Lines of context before and after each match, 0..50, like grep -C (default 0; alias: C)"},
-			"before_context":   map[string]any{"type": "integer", "description": "Lines of context before each match, 0..50, like grep -B (default 0; aliases: before, B)"},
-			"after_context":    map[string]any{"type": "integer", "description": "Lines of context after each match, 0..50, like grep -A (default 0; aliases: after, A)"},
-			"include_ignored":  map[string]any{"type": "boolean", "description": "Include Git-ignored and dependency folders; .git remains excluded (default false)"},
+			"pattern":          strP("RE2 regex, or literal when literal=true"),
+			"path":             strP("File or dir (default project root)"),
+			"include":          strP("Glob filter (e.g. *.go)"),
+			"literal":          map[string]any{"type": "boolean", "description": "Literal match (default false)"},
+			"case_insensitive": map[string]any{"type": "boolean", "description": "Case-insensitive (default false)"},
+			"output_mode":      map[string]any{"type": "string", "enum": []any{"content", "files", "count"}, "description": "content (default), files, or count"},
+			"head_limit":       map[string]any{"type": "integer", "description": "Max lines/files (default 200)"},
+			"context":          map[string]any{"type": "integer", "description": "Context lines before+after, 0..50"},
+			"before_context":   map[string]any{"type": "integer", "description": "Lines before match, 0..50"},
+			"after_context":    map[string]any{"type": "integer", "description": "Lines after match, 0..50"},
+			"include_ignored":  map[string]any{"type": "boolean", "description": "Include ignored dirs (default false)"},
 		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		searchCtx, cancel := context.WithTimeout(ctx.GoContext(), walkTimeBudget)
@@ -308,31 +298,37 @@ func registerGrep(r *Registry) {
 
 		info, statErr := os.Stat(root)
 		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return Result{IsErr: true, Output: statErr.Error() + similarFiles(ctx, root)}
+			}
 			return Result{IsErr: true, Output: statErr.Error()}
 		}
 		var litBytes []byte
 		if !caseIns {
-			if lp, _ := re.LiteralPrefix(); len(lp) > 0 {
+			if lp, _ := re.LiteralPrefix(); len(lp) > 0 && !strings.ContainsAny(lp, "\r\n") {
 				litBytes = []byte(lp)
 			}
 		}
+		anchored := patternHasLineOrTextAnchor(pattern)
 		count, files, lines := 0, map[string]bool{}, 0
 		displayFull := false
 		earlyStopped := false
+		skippedOversized := 0
 		var out strings.Builder
 		var searchErr error
 		if !info.IsDir() {
 			if ctx.CanReadPath != nil && !ctx.CanReadPath(root) {
 				return Result{IsErr: true, Output: "read access denied: " + root}
 			}
-			searchErr = scanFileContextPre(searchCtx, root, re, litBytes, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
+			searchErr = scanFileContextPre(searchCtx, root, re, litBytes, anchored, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after)
 		} else {
-			earlyStopped, searchErr = grepDirectory(ctx, searchCtx, grepDirOpts{
+			earlyStopped, skippedOversized, searchErr = grepDirectory(ctx, searchCtx, grepDirOpts{
 				root:           root,
 				include:        include,
 				includeIgnored: argBool(args, "include_ignored"),
 				re:             re,
 				litBytes:       litBytes,
+				anchored:       anchored,
 				mode:           mode,
 				headLimit:      headLimit,
 				before:         before,
@@ -343,6 +339,9 @@ func registerGrep(r *Registry) {
 			return Result{IsErr: true, Output: out.String() + walkNote(searchErr)}
 		}
 		note := walkNote(searchErr)
+		if skippedOversized > 0 {
+			note += fmt.Sprintf("\n[skipped %d oversized file(s) exceeding %d bytes]", skippedOversized, maxToolFileBytes)
+		}
 		switch mode {
 		case "files":
 			var list []string
@@ -399,237 +398,14 @@ func matchInclude(include, rel string) bool {
 	return ok
 }
 
-func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
-	return scanFileContext(context.Background(), path, re, mode, out, count, lines, headLimit, display, files, displayFull, contextLines...)
-}
-
-type fileMatchResult struct {
-	matched     bool
-	sourceLines []string
-	lineMatches []bool
-	matchCount  int
-	err         error
-}
-
-// scanFileForGrep reads path and pre-filters raw UTF-8 bytes before decoding,
-// CRLF normalization, or line splitting so non-matching files incur near-zero
-// allocation overhead.
-func scanFileForGrep(ctx context.Context, path string, re *regexp.Regexp, litBytes []byte, mode string) fileMatchResult {
-	data, err := readSearchFile(ctx, path)
-	if err != nil {
-		return fileMatchResult{err: err}
-	}
-	if len(data) == 0 {
-		return fileMatchResult{}
-	}
-
-	var text string
-	if !bytes.HasPrefix(data, []byte{0xff, 0xfe}) && !bytes.HasPrefix(data, []byte{0xfe, 0xff}) && !isBinary(data) && utf8.Valid(data) {
-		raw := data
-		if bytes.HasPrefix(raw, []byte{0xef, 0xbb, 0xbf}) {
-			raw = raw[3:]
-		}
-		// Raw-byte pre-filter: skip decoding/splitting completely on non-matches.
-		if len(litBytes) > 0 && !bytes.Contains(raw, litBytes) {
-			return fileMatchResult{}
-		}
-		if !re.Match(raw) {
-			return fileMatchResult{}
-		}
-		if hasForbiddenControl(raw) {
-			return fileMatchResult{}
-		}
-		text = string(raw)
-	} else {
-		decoded, _, derr := decodeFileText(data, "auto")
-		if derr != nil {
-			return fileMatchResult{} // binary/unsupported text is deliberately excluded
-		}
-		if len(litBytes) > 0 && !strings.Contains(decoded, string(litBytes)) {
-			return fileMatchResult{}
-		}
-		if !re.MatchString(decoded) {
-			return fileMatchResult{}
-		}
-		text = decoded
-	}
-
-	if strings.Contains(text, "\r\n") {
-		text = strings.ReplaceAll(text, "\r\n", "\n")
-	}
-	sourceLines := strings.Split(text, "\n")
-	if len(sourceLines) > 0 && sourceLines[len(sourceLines)-1] == "" {
-		sourceLines = sourceLines[:len(sourceLines)-1]
-	}
-
-	if mode == "files" {
-		for _, line := range sourceLines {
-			if err := ctx.Err(); err != nil {
-				return fileMatchResult{err: err}
-			}
-			if re.MatchString(line) {
-				return fileMatchResult{matched: true}
-			}
-		}
-		return fileMatchResult{}
-	}
-	if mode == "count" {
-		mc := 0
-		for _, line := range sourceLines {
-			if err := ctx.Err(); err != nil {
-				return fileMatchResult{err: err}
-			}
-			if re.MatchString(line) {
-				mc++
-			}
-		}
-		return fileMatchResult{matched: mc > 0, matchCount: mc}
-	}
-
-	// Evaluate single-line matches once on the worker goroutine so the
-	// consumer does not re-run regex matching for matches or context windows.
-	lineMatches := make([]bool, len(sourceLines))
-	hasMatch := false
-	for i, line := range sourceLines {
-		if err := ctx.Err(); err != nil {
-			return fileMatchResult{err: err}
-		}
-		if re.MatchString(line) {
-			lineMatches[i] = true
-			hasMatch = true
-		}
-	}
-	if !hasMatch {
-		return fileMatchResult{}
-	}
-	return fileMatchResult{matched: true, sourceLines: sourceLines, lineMatches: lineMatches}
-}
-
-func applyFileMatchResult(display string, res fileMatchResult, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, files map[string]bool, displayFull *bool, before, after int) {
-	if mode == "files" {
-		*count++
-		files[display] = true
-		return
-	}
-	if mode == "count" {
-		*count += res.matchCount
-		files[display] = true
-		return
-	}
-	hasPrecomputed := len(res.lineMatches) == len(res.sourceLines)
-	isMatch := func(idx int) bool {
-		if hasPrecomputed {
-			return res.lineMatches[idx]
-		}
-		return re.MatchString(res.sourceLines[idx])
-	}
-	lastPrinted := -1
-	for i := range res.sourceLines {
-		if isMatch(i) {
-			*count++
-			files[display] = true
-			if *displayFull || *lines >= headLimit && i > lastPrinted {
-				continue
-			}
-			for j := max(lastPrinted+1, i-before); j <= min(len(res.sourceLines)-1, i+after); j++ {
-				match := isMatch(j)
-				if match && *lines >= headLimit {
-					break
-				}
-				value := res.sourceLines[j]
-				if len(value) > 400 {
-					value = utf8Prefix(value, 400) + "…"
-				}
-				delimiter := ":"
-				if !match {
-					delimiter = "-"
-				}
-				rendered := fmt.Sprintf("%s%s%d%s%s\n", display, delimiter, j+1, delimiter, value)
-				if out.Len()+len(rendered) > maxReadBytes {
-					*displayFull = true
-					break
-				}
-				out.WriteString(rendered)
-				lastPrinted = j
-				if match {
-					*lines++
-				}
-			}
-		}
-	}
-}
-
-func scanFileContext(ctx context.Context, path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
-	return scanFileContextPre(ctx, path, re, nil, mode, out, count, lines, headLimit, display, files, displayFull, contextLines...)
-}
-
-func scanFileContextPre(ctx context.Context, path string, re *regexp.Regexp, litBytes []byte, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
-	res := scanFileForGrep(ctx, path, re, litBytes, mode)
-	if res.err != nil {
-		return res.err
-	}
-	if !res.matched {
-		return nil
-	}
-	before, after := 0, 0
-	if len(contextLines) == 2 {
-		before, after = contextLines[0], contextLines[1]
-	}
-	applyFileMatchResult(display, res, re, mode, out, count, lines, headLimit, files, displayFull, before, after)
-	return nil
-}
-
-// readSearchFile checks cancellation between bounded reads instead of letting a
-// large local file keep an interrupted search busy until os.ReadFile finishes.
-func readSearchFile(ctx context.Context, path string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > maxToolFileBytes {
-		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxToolFileBytes)
-	}
-	var data []byte
-	if size := info.Size(); size > 0 && size <= maxToolFileBytes {
-		data = make([]byte, 0, int(size))
-	}
-	buf := make([]byte, 64*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		n, readErr := f.Read(buf)
-		if len(data)+n > maxToolFileBytes {
-			return nil, fmt.Errorf("file exceeds the %d-byte safety limit; use shell commands to inspect a bounded portion", maxToolFileBytes)
-		}
-		data = append(data, buf[:n]...)
-		if readErr != nil {
-			if readErr == io.EOF {
-				return data, ctx.Err()
-			}
-			return nil, readErr
-		}
-	}
-}
-
 func registerLs(r *Registry) {
 	r.add(Def{
-		Name: "ls",
-		Description: "Render a directory tree with directories sorted before files and concise file sizes / trailing / dir indicators. " +
-			"path defaults to the project root; depth is clamped to 1..3 (default 2). " +
-			"Respects .gitignore and skips .git and common dependency directories. Capped at 1000 entries.",
+		Name:        "ls",
+		Description: "List directory tree (respects .gitignore, max 1000 entries).",
 		Params: objSchema(map[string]any{
-			"path":   strP("Directory path, absolute or project-relative (default project root, e.g. \"internal/tools\")"),
-			"depth":  map[string]any{"type": "integer", "description": "Maximum tree depth to traverse, clamped to 1..3 (default 2, e.g. 1)"},
-			"ignore": strP("Comma-separated entry names to exclude (e.g. \"dist,build,tmp\")"),
+			"path":   strP("Directory path (default project root)"),
+			"depth":  map[string]any{"type": "integer", "description": "Max depth 1..3 (default 2)"},
+			"ignore": strP("Comma-separated names to exclude"),
 		}),
 	}, func(ctx *Context, args map[string]any) Result {
 		walkCtx, cancel := context.WithTimeout(ctx.GoContext(), walkTimeBudget)
@@ -640,6 +416,9 @@ func registerLs(r *Registry) {
 		}
 		info, statErr := os.Stat(root)
 		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				return Result{IsErr: true, Output: statErr.Error() + similarFiles(ctx, root)}
+			}
 			return Result{IsErr: true, Output: statErr.Error()}
 		}
 		if !info.IsDir() {
@@ -746,137 +525,6 @@ func formatFileSize(size int64) string {
 	default:
 		return fmt.Sprintf("%.1f GB", float64(size)/(1024*1024*1024))
 	}
-}
-
-type grepDirOpts struct {
-	root           string
-	include        string
-	includeIgnored bool
-	re             *regexp.Regexp
-	litBytes       []byte
-	mode           string
-	headLimit      int
-	before         int
-	after          int
-}
-
-func grepDirectory(
-	ctx *Context,
-	searchCtx context.Context,
-	opts grepDirOpts,
-	out *strings.Builder,
-	count *int,
-	lines *int,
-	files map[string]bool,
-	displayFull *bool,
-) (bool, error) {
-	includePattern := ""
-	if opts.include != "" {
-		inc := filepath.ToSlash(opts.include)
-		if strings.Contains(inc, "/") {
-			includePattern = inc
-		} else {
-			includePattern = "**/" + inc
-		}
-	}
-	// Bounded parallel file scanning preserving deterministic walk order.
-	// Early-stop ceilings (for non-count modes) keep exact totals up to
-	// 1000 matching lines / 500 matching files while stopping huge-repo
-	// walks promptly once display limits are well exceeded.
-	earlyLineCap := max(opts.headLimit*2+250, 1000)
-	earlyFileCap := max(opts.headLimit+100, 500)
-	workers := min(8, max(2, runtime.NumCPU()))
-
-	batchCtx, cancelBatch := context.WithCancel(searchCtx)
-	defer cancelBatch()
-
-	type scanFuture struct {
-		path string
-		done chan struct{}
-		res  fileMatchResult
-	}
-	sem := make(chan struct{}, workers)
-	queue := make(chan *scanFuture, workers*4)
-	var scanWG sync.WaitGroup
-
-	earlyStopped := false
-	consumeDone := make(chan struct{})
-	var consumeErr error
-	go func() {
-		defer close(consumeDone)
-		for fut := range queue {
-			<-fut.done
-			if earlyStopped {
-				continue
-			}
-			if fut.res.err != nil {
-				if errors.Is(fut.res.err, fs.ErrPermission) || errors.Is(fut.res.err, fs.ErrNotExist) {
-					continue
-				}
-				if consumeErr == nil {
-					consumeErr = fut.res.err
-				}
-				cancelBatch()
-				continue
-			}
-			if !fut.res.matched {
-				continue
-			}
-			applyFileMatchResult(fut.path, fut.res, opts.re, opts.mode, out, count, lines, opts.headLimit, files, displayFull, opts.before, opts.after)
-			if opts.mode == "files" && len(files) >= earlyFileCap {
-				earlyStopped = true
-				cancelBatch()
-			} else if opts.mode == "content" && (*lines >= opts.headLimit || *displayFull) && *count >= earlyLineCap {
-				earlyStopped = true
-				cancelBatch()
-			}
-		}
-	}()
-
-	searchErr := ctx.walker().Walk(batchCtx, paths.WalkRequest{
-		Root:           opts.root,
-		Policy:         ctx.compilePathPolicy(),
-		Pattern:        includePattern,
-		IncludeIgnored: opts.includeIgnored,
-		MaxEntries:     maxWalkEntries,
-	}, func(e paths.WalkEntry) error {
-		if e.DirEntry.IsDir() {
-			return nil
-		}
-		if opts.include != "" && !matchInclude(opts.include, e.Rel) {
-			return nil
-		}
-		fut := &scanFuture{path: e.Abs, done: make(chan struct{})}
-		select {
-		case queue <- fut:
-		case <-batchCtx.Done():
-			return batchCtx.Err()
-		}
-		select {
-		case sem <- struct{}{}:
-			scanWG.Add(1)
-			go func(f *scanFuture) {
-				defer scanWG.Done()
-				defer func() { <-sem }()
-				defer close(f.done)
-				f.res = scanFileForGrep(batchCtx, f.path, opts.re, opts.litBytes, opts.mode)
-			}(fut)
-		case <-batchCtx.Done():
-			close(fut.done)
-			return batchCtx.Err()
-		}
-		return nil
-	})
-	close(queue)
-	scanWG.Wait()
-	<-consumeDone
-	if earlyStopped && errors.Is(searchErr, context.Canceled) && searchCtx.Err() == nil {
-		searchErr = nil
-	}
-	if consumeErr != nil && searchErr == nil {
-		searchErr = consumeErr
-	}
-	return earlyStopped, searchErr
 }
 
 func insertLsEntry(tree *lsNode, e paths.WalkEntry, maxDepth int, ignore map[string]bool) {

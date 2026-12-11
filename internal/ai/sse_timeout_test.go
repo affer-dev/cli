@@ -51,10 +51,10 @@ func TestSSEKeepaliveOnlyTimesOutAndReportsStatus(t *testing.T) {
 	defer srv.Close()
 
 	p, err := NewProvider(ProviderConfig{
-		Type:   "openai-compatible",
-		Name:   "openrouter",
+		Type:    "openai-compatible",
+		Name:    "openrouter",
 		BaseURL: srv.URL,
-		APIKey: "test-key",
+		APIKey:  "test-key",
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -5,100 +5,103 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-// readBoundedRegularFile opens path, verifies it is a regular file within
-// maxBytes, and reads its contents without allocating unbounded memory.
 func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("read %s: not a regular file", path)
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, fmt.Errorf("read %s: file exceeds %d-byte limit", path, maxBytes)
-	}
-	if maxBytes <= 0 {
-		return io.ReadAll(f)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("read %s: file exceeds %d-byte limit", path, maxBytes)
-	}
-	return data, nil
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return data, err
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	tmp, err := os.CreateTemp(dir, ".affer-*")
+	return fsutil.WriteFileAtomic(path, data, mode)
+}
+
+// KeyUpdate describes one dot-path assignment for WriteKeys.
+type KeyUpdate struct {
+	Key   string
+	Value any
+}
+
+// applyKeyUpdate applies a single dot-path assignment to JSONC source text in
+// memory, preserving comments and untouched spans whenever possible.
+func applyKeyUpdate(path, src string, hasBOM bool, dotPath string, value any) (string, error) {
+	root, err := schema.ParseJSONC(src)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("parse %s: %v", path, err)
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
+	segs := strings.Split(dotPath, ".")
+
+	// Preferred path: splice just the leaf value's source span. Every
+	// other byte of the file (comments included) is untouched.
+	if out, ok := spliceValue(src, root, segs, value); ok {
+		if _, err := schema.ParseJSONC(out); err != nil {
+			return "", fmt.Errorf("rewritten %s is not valid JSONC: %v", path, err)
 		}
-	}()
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
+		return out, nil
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+
+	// Fallback: mutate the tree (creating missing keys) and re-serialize
+	// with comments re-attached from the original source.
+	if !mutateNode(root, segs, value) {
+		return "", fmt.Errorf("cannot set %q: path does not resolve to a settable location", dotPath)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	out := printTree(root, annotateComments(src, root), hasBOM)
+	if _, err := schema.ParseJSONC(out); err != nil {
+		return "", fmt.Errorf("rewritten %s is not valid JSONC: %v", path, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	return out, nil
+}
+
+// WriteKeys applies all updates in memory, validates the resulting config
+// against the config schema, and commits the final file in a single atomic
+// write. If any update or validation fails, path on disk is never modified.
+func WriteKeys(path string, updates ...KeyUpdate) error {
+	if len(updates) == 0 {
+		return nil
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		if runtime.GOOS != "windows" {
+	for _, u := range updates {
+		if err := checkPath(u.Key); err != nil {
 			return err
 		}
-		_ = os.Chmod(path, 0o600)
-		backup := tmpName + ".bak"
-		if berr := os.Rename(path, backup); berr == nil {
-			if rerr := os.Rename(tmpName, path); rerr != nil {
-				_ = os.Rename(backup, path)
-				return rerr
-			}
-			_ = os.Remove(backup)
-		} else if rerr := os.Rename(tmpName, path); rerr != nil {
-			return rerr
+	}
+	var src string
+	var hasBOM bool
+	mode := os.FileMode(0o600)
+	data, fi, err := fsutil.ReadBoundedRegularFile(path, maxConfigFileBytes)
+	if err == nil {
+		src = string(data)
+		hasBOM = srcHasBOM(data)
+		if fi.Mode().Perm() != 0 {
+			mode = fi.Mode().Perm()
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		src = "{}\n"
+	} else {
+		return fmt.Errorf("read existing config %s: %w", path, err)
+	}
+
+	for _, u := range updates {
+		src, err = applyKeyUpdate(path, src, hasBOM, u.Key, u.Value)
+		if err != nil {
+			return err
 		}
 	}
-	cleanup = false
-	return nil
+	root, err := schema.ParseJSONC(src)
+	if err != nil {
+		return fmt.Errorf("config file no longer valid: %w", err)
+	}
+	if issues := validateNode(path, root); len(issues) > 0 {
+		return fmt.Errorf("config file no longer valid: %w", &ValidationError{Issues: issues})
+	}
+	return fsutil.WriteFileAtomic(path, []byte(src), mode)
 }
 
 // WriteKey sets dotPath to value in the JSONC file at path, creating the
@@ -109,26 +112,11 @@ func WriteKey(path, dotPath string, value any) error {
 		return err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		doc := map[string]any{}
-		segs := strings.Split(dotPath, ".")
-		cur := doc
-		for i, seg := range segs {
-			if i == len(segs)-1 {
-				cur[seg] = value
-				break
-			}
-			next, ok := cur[seg].(map[string]any)
-			if !ok {
-				next = map[string]any{}
-				cur[seg] = next
-			}
-			cur = next
-		}
-		data, err := json.MarshalIndent(doc, "", "  ")
+		out, err := applyKeyUpdate(path, "{}\n", false, dotPath, value)
 		if err != nil {
 			return err
 		}
-		return atomicWrite(path, append(data, '\n'), 0o600)
+		return fsutil.WriteFileAtomic(path, []byte(out), 0o600)
 	} else if err != nil {
 		return err
 	}
@@ -142,36 +130,19 @@ func SetInFile(path string, dotPath string, value any) error {
 	if err := checkPath(dotPath); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(path)
+	data, fi, err := fsutil.ReadBoundedRegularFile(path, maxConfigFileBytes)
 	if err != nil {
 		return err
 	}
-	src := string(data)
-	root, err := schema.ParseJSONC(src)
+	out, err := applyKeyUpdate(path, string(data), srcHasBOM(data), dotPath, value)
 	if err != nil {
-		return fmt.Errorf("parse %s: %v", path, err)
+		return err
 	}
-	segs := strings.Split(dotPath, ".")
-
-	// Preferred path: splice just the leaf value's source span. Every
-	// other byte of the file (comments included) is untouched.
-	if out, ok := spliceValue(src, root, segs, value); ok {
-		if _, err := schema.ParseJSONC(out); err != nil {
-			return fmt.Errorf("rewritten %s is not valid JSONC: %v", path, err)
-		}
-		return atomicWrite(path, []byte(out), fileModeOf(path))
+	mode := fi.Mode().Perm()
+	if mode == 0 {
+		mode = 0o600
 	}
-
-	// Fallback: mutate the tree (creating missing keys) and re-serialize
-	// with comments re-attached from the original source.
-	if !mutateNode(root, segs, value) {
-		return fmt.Errorf("cannot set %q: path does not resolve to a settable location", dotPath)
-	}
-	out := printTree(root, annotateComments(src, root), srcHasBOM(data))
-	if _, err := schema.ParseJSONC(out); err != nil {
-		return fmt.Errorf("rewritten %s is not valid JSONC: %v", path, err)
-	}
-	return atomicWrite(path, []byte(out), fileModeOf(path))
+	return fsutil.WriteFileAtomic(path, []byte(out), mode)
 }
 
 func fileModeOf(path string) os.FileMode {
@@ -476,4 +447,248 @@ func formatNumber(f float64) string {
 		return strconv.FormatInt(int64(f), 10)
 	}
 	return strconv.FormatFloat(f, 'g', -1, 64)
+}
+
+// RemoveKey deletes a nested object key from a JSONC file while preserving all
+// other text (comments, other keys) byte-for-byte. The file is rewritten
+// atomically.
+func RemoveKey(path string, segs []string) error {
+	if len(segs) == 0 {
+		return fmt.Errorf("%s: empty key path", path)
+	}
+	data, fi, err := fsutil.ReadBoundedRegularFile(path, maxConfigFileBytes)
+	if err != nil {
+		return err
+	}
+	mode := fi.Mode().Perm()
+	if mode == 0 {
+		mode = 0o600
+	}
+	root, err := schema.ParseJSONC(string(data))
+	if err != nil {
+		return fmt.Errorf("%s: %v", path, err)
+	}
+	node := root
+	for _, seg := range segs[:len(segs)-1] {
+		if node.Kind != schema.KindObject {
+			return fmt.Errorf("%s: %s is not an object", path, strings.Join(segs, "."))
+		}
+		next, ok := node.Props[seg]
+		if !ok {
+			return fmt.Errorf("%s: no such key %q", path, seg)
+		}
+		node = next
+	}
+	if node.Kind != schema.KindObject {
+		return fmt.Errorf("%s: %s is not an object", path, strings.Join(segs, "."))
+	}
+	key := segs[len(segs)-1]
+	val, ok := node.Props[key]
+	if !ok {
+		return fmt.Errorf("%s: no such key %q", path, key)
+	}
+	src := string(data)
+	start, ok := offsetAtLineCol(src, node.KeyPos[key].Line, node.KeyPos[key].Col)
+	if !ok {
+		return fmt.Errorf("%s: cannot locate key %q", path, key)
+	}
+	end, ok := valueEnd(src, val)
+	if !ok {
+		return fmt.Errorf("%s: cannot locate value end for %q", path, key)
+	}
+	// Swallow a following comma (and optional CRLF/LF) if present,
+	// or a preceding comma if deleting the final property in an object.
+	after := skipWSAndComments(src, end)
+	if after < len(src) && src[after] == ',' {
+		between := src[end:after]
+		cut := after + 1
+		for cut < len(src) && (src[cut] == ' ' || src[cut] == '\t') {
+			cut++
+		}
+		if cut < len(src) && src[cut] == '\r' {
+			cut++
+		}
+		if cut < len(src) && src[cut] == '\n' {
+			cut++
+		}
+		if strings.TrimSpace(between) == "" {
+			between = ""
+		}
+		out := src[:start] + between + src[cut:]
+		if _, err := schema.ParseJSONC(out); err != nil {
+			return fmt.Errorf("%s: edited JSONC invalid: %w", path, err)
+		}
+		return fsutil.WriteFileAtomic(path, []byte(out), mode)
+	}
+	trimStart := strings.TrimRight(src[:start], " \t\r\n")
+	if strings.HasSuffix(trimStart, ",") {
+		start = len(trimStart) - 1
+	}
+	out := src[:start] + src[end:]
+	if _, err := schema.ParseJSONC(out); err != nil {
+		return fmt.Errorf("%s: edited JSONC invalid: %w", path, err)
+	}
+	return fsutil.WriteFileAtomic(path, []byte(out), mode)
+}
+
+func offsetAtLineCol(src string, line, col int) (int, bool) {
+	if line < 1 || col < 1 {
+		return 0, false
+	}
+	off := 0
+	curLine := 1
+	for curLine < line {
+		nl := strings.IndexByte(src[off:], '\n')
+		if nl < 0 {
+			return 0, false
+		}
+		off += nl + 1
+		curLine++
+	}
+	byteOff := 0
+	for i := 0; i < col-1; i++ {
+		if off+byteOff >= len(src) {
+			return 0, false
+		}
+		_, size := utf8.DecodeRuneInString(src[off+byteOff:])
+		byteOff += size
+	}
+	if off+byteOff >= len(src) {
+		return 0, false
+	}
+	return off + byteOff, true
+}
+
+func skipWSAndComments(src string, i int) int {
+	for i < len(src) {
+		switch src[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		case '/':
+			if i+1 < len(src) && src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(src) && src[i+1] == '*' {
+				i += 2
+				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(src) {
+					i += 2
+				} else {
+					return len(src)
+				}
+				continue
+			}
+			return i
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func valueEnd(src string, n *schema.Node) (int, bool) {
+	start, ok := offsetAtLineCol(src, n.Line, n.Col)
+	if !ok {
+		return 0, false
+	}
+	switch n.Kind {
+	case schema.KindString:
+		if start >= len(src) || src[start] != '"' {
+			return 0, false
+		}
+		i := start + 1
+		for i < len(src) {
+			if src[i] == '\\' {
+				i += 2
+				continue
+			}
+			if src[i] == '"' {
+				return i + 1, true
+			}
+			i++
+		}
+		return 0, false
+	case schema.KindNumber, schema.KindBool, schema.KindNull:
+		i := start
+		for i < len(src) {
+			switch src[i] {
+			case ',', '}', ']', '/', '\n', '\r', ' ', '\t':
+				return i, true
+			}
+			i++
+		}
+		return i, true
+	default:
+		open := byte('{')
+		closeCh := byte('}')
+		if n.Kind == schema.KindArray {
+			open, closeCh = '[', ']'
+		}
+		if start >= len(src) || src[start] != open {
+			return 0, false
+		}
+		depth := 0
+		i := start
+		inStr := false
+		for i < len(src) {
+			ch := src[i]
+			if inStr {
+				if ch == '\\' {
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			if ch == '"' {
+				inStr = true
+				i++
+				continue
+			}
+			if ch == '/' && i+1 < len(src) {
+				if src[i+1] == '/' {
+					i += 2
+					for i < len(src) && src[i] != '\n' {
+						i++
+					}
+					continue
+				}
+				if src[i+1] == '*' {
+					i += 2
+					closed := false
+					for i+1 < len(src) {
+						if src[i] == '*' && src[i+1] == '/' {
+							i += 2
+							closed = true
+							break
+						}
+						i++
+					}
+					if !closed {
+						return 0, false
+					}
+					continue
+				}
+			}
+			if ch == open {
+				depth++
+			} else if ch == closeCh {
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	}
 }

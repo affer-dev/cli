@@ -48,6 +48,9 @@ func classifyToolError(tool, output string, denied, invalidArgs bool) (toolError
 		strings.Contains(low, "cannot find the file") ||
 		strings.Contains(low, "does not exist") ||
 		strings.Contains(low, "file not found") {
+		if strings.Contains(low, "did you mean:") || strings.Contains(low, "available in ") {
+			return errKindNotFound, "Retry directly with one of the suggested paths above, or use glob if none match."
+		}
 		return errKindNotFound, "Verify the path with ls or glob before retrying."
 	}
 	toolLow := strings.ToLower(strings.TrimSpace(tool))
@@ -56,8 +59,19 @@ func classifyToolError(tool, output string, denied, invalidArgs bool) (toolError
 			strings.Contains(low, "hunk") ||
 			strings.Contains(low, "stale") ||
 			strings.Contains(low, "modified since") ||
+			strings.Contains(low, "has not been read") ||
 			strings.Contains(low, "multiple occurrences") ||
 			strings.Contains(low, "old_string")) {
+		isStaleOrUnread := strings.Contains(low, "stale") ||
+			strings.Contains(low, "modified since") ||
+			strings.Contains(low, "has not been read")
+		hasInlineLines := strings.Contains(low, "nearest lines") ||
+			strings.Contains(low, "nearest region in") ||
+			strings.Contains(low, "near match at line") ||
+			strings.Contains(low, "closest")
+		if !isStaleOrUnread && hasInlineLines {
+			return errKindEditMismatch, "Use the exact lines shown above to fix oldText/hunk context and retry directly, or re-read if more context is needed."
+		}
 		return errKindEditMismatch, "Re-read the target file to inspect its current exact lines before retrying edit or patch."
 	}
 	return errKindOther, ""

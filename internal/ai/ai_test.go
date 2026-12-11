@@ -1173,3 +1173,76 @@ func TestOpenAISplitsConcatenatedToolCallObjectsAndReusedIndexWithoutID(t *testi
 		t.Fatalf("expected single-chunk concatenated objects to split into 2 distinct tool calls: %+v", calls2)
 	}
 }
+
+func TestOpenAIDeepSeekPromptCacheHitTokens(t *testing.T) {
+	cases := []struct {
+		name          string
+		usageJSON     string
+		wantInput     int
+		wantCacheRead int
+		wantOutput    int
+	}{
+		{
+			name:          "deepseek_top_level_only",
+			usageJSON:     `{"prompt_tokens":1000,"completion_tokens":40,"prompt_cache_hit_tokens":750}`,
+			wantInput:     250,
+			wantCacheRead: 750,
+			wantOutput:    40,
+		},
+		{
+			name:          "fallback_when_details_zero",
+			usageJSON:     `{"prompt_tokens":1000,"completion_tokens":30,"prompt_cache_hit_tokens":600,"prompt_tokens_details":{"cached_tokens":0}}`,
+			wantInput:     400,
+			wantCacheRead: 600,
+			wantOutput:    30,
+		},
+		{
+			name:          "details_takes_precedence_when_positive",
+			usageJSON:     `{"prompt_tokens":1000,"completion_tokens":20,"prompt_cache_hit_tokens":600,"prompt_tokens_details":{"cached_tokens":800}}`,
+			wantInput:     200,
+			wantCacheRead: 800,
+			wantOutput:    20,
+		},
+		{
+			name:          "clamped_above_prompt_tokens",
+			usageJSON:     `{"prompt_tokens":500,"completion_tokens":10,"prompt_cache_hit_tokens":999}`,
+			wantInput:     0,
+			wantCacheRead: 500,
+			wantOutput:    10,
+		},
+		{
+			name:          "negative_clamped_to_zero",
+			usageJSON:     `{"prompt_tokens":500,"completion_tokens":10,"prompt_cache_hit_tokens":-100}`,
+			wantInput:     500,
+			wantCacheRead: 0,
+			wantOutput:    10,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := mockapi.Scenario{Responses: []mockapi.Response{{
+				Events: []string{
+					`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`,
+					`{"choices":[],"usage":` + tc.usageJSON + `}`,
+					`[DONE]`,
+				},
+			}}}
+			mock := mockapi.MockOpenAI(sc)
+			defer mock.Close()
+			p, err := NewProvider(cfgFor(mock.URL, "openai-compatible"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs := collect(mustChat(t, p, chatReq()))
+			u := usageOf(evs)
+			if u == nil {
+				t.Fatal("missing usage event")
+			}
+			if u.Input != tc.wantInput || u.CacheRead != tc.wantCacheRead || u.Output != tc.wantOutput {
+				t.Fatalf("usage = (in=%d cache=%d out=%d), want (in=%d cache=%d out=%d)",
+					u.Input, u.CacheRead, u.Output, tc.wantInput, tc.wantCacheRead, tc.wantOutput)
+			}
+		})
+	}
+}

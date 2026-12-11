@@ -20,30 +20,53 @@ type lspRestartState struct {
 	recentRestarts []time.Time
 }
 
-var startServerWithRoot = StartWithRoot
+var (
+	startServerWithRoot = StartWithRoot
+	closeServerConn     = func(c *Conn) error { return c.Close() }
+)
 
 // Manager holds multiple named LSP server connections with bounded auto-restart.
 type Manager struct {
-	mu       sync.Mutex
-	closed   bool
-	conns    map[string]*Conn
-	cfgs     map[string]ServerConfig
-	restarts map[string]*lspRestartState
-	root     string
+	mu          sync.Mutex
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	conns       map[string]*Conn
+	cfgs        map[string]ServerConfig
+	restarts    map[string]*lspRestartState
+	docLangs    map[string]string
+	root        string
 }
 
 // NewManager creates an empty manager rooted at root.
 func NewManager(root string) *Manager {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Manager{
-		conns:    map[string]*Conn{},
-		cfgs:     map[string]ServerConfig{},
-		restarts: map[string]*lspRestartState{},
-		root:     root,
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+		conns:       map[string]*Conn{},
+		cfgs:        map[string]ServerConfig{},
+		restarts:    map[string]*lspRestartState{},
+		docLangs:    map[string]string{},
+		root:        root,
 	}
+}
+
+func (m *Manager) lifecycleCtxLocked() context.Context {
+	if m.closeCtx == nil {
+		m.closeCtx, m.closeCancel = context.WithCancel(context.Background())
+		if m.closed {
+			m.closeCancel()
+		}
+	}
+	return m.closeCtx
 }
 
 // StartAll connects every configured server concurrently.
 func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var wg sync.WaitGroup
 	m.mu.Lock()
 	if m.conns == nil {
@@ -59,18 +82,25 @@ func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]
 		m.mu.Unlock()
 		return map[string]error{}
 	}
+	lifeCtx := m.lifecycleCtxLocked()
 	for _, cfg := range cfgs {
 		m.cfgs[cfg.Name] = cfg
 	}
 	root := m.root
 	m.mu.Unlock()
+
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(lifeCtx, cancel)
+	defer stop()
+
 	var errMu sync.Mutex
 	errs := map[string]error{}
 	for _, cfg := range cfgs {
 		wg.Add(1)
 		go func(cfg ServerConfig) {
 			defer wg.Done()
-			conn, err := startServerWithRoot(ctx, cfg, root)
+			conn, err := startServerWithRoot(startCtx, cfg, root)
 			if err != nil {
 				errMu.Lock()
 				errs[cfg.Name] = err
@@ -136,6 +166,7 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 	}
 	cfg, ok := m.cfgs[name]
 	root := m.root
+	baseCtx := m.lifecycleCtxLocked()
 	m.mu.Unlock()
 	if !ok {
 		return cur, false
@@ -162,7 +193,7 @@ func (m *Manager) ensureAlive(name string, cur *Conn) (*Conn, bool) {
 		_ = cur.Close()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), lspRestartTimeout)
+	ctx, cancel := context.WithTimeout(baseCtx, lspRestartTimeout)
 	defer cancel()
 	fresh, err := startServerWithRoot(ctx, cfg, root)
 	if err != nil {
@@ -211,11 +242,48 @@ func (m *Manager) liveConns() (map[string]*Conn, map[string]bool) {
 
 	live := make(map[string]*Conn, len(names))
 	restarted := map[string]bool{}
+	type deadEntry struct {
+		name string
+		conn *Conn
+	}
+	var dead []deadEntry
 	for name, conn := range names {
-		if c, wasRestarted := m.ensureAlive(name, conn); c != nil {
-			live[name] = c
+		if conn != nil && conn.Alive() {
+			live[name] = conn
+			continue
+		}
+		dead = append(dead, deadEntry{name: name, conn: conn})
+	}
+	if len(dead) == 1 {
+		if c, wasRestarted := m.ensureAlive(dead[0].name, dead[0].conn); c != nil {
+			live[dead[0].name] = c
 			if wasRestarted {
-				restarted[name] = true
+				restarted[dead[0].name] = true
+			}
+		}
+	} else if len(dead) > 1 {
+		type restartResult struct {
+			name         string
+			conn         *Conn
+			wasRestarted bool
+		}
+		results := make([]restartResult, len(dead))
+		var wg sync.WaitGroup
+		wg.Add(len(dead))
+		for i, d := range dead {
+			go func(idx int, de deadEntry) {
+				defer wg.Done()
+				c, wr := m.ensureAlive(de.name, de.conn)
+				results[idx] = restartResult{name: de.name, conn: c, wasRestarted: wr}
+			}(i, d)
+		}
+		wg.Wait()
+		for _, r := range results {
+			if r.conn != nil {
+				live[r.name] = r.conn
+				if r.wasRestarted {
+					restarted[r.name] = true
+				}
 			}
 		}
 	}
@@ -240,8 +308,35 @@ func (m *Manager) Conns() map[string]*Conn {
 	return out
 }
 
+func (m *Manager) rememberLanguageID(uri, languageID string) {
+	if uri == "" || languageID == "" {
+		return
+	}
+	m.mu.Lock()
+	if m.docLangs == nil {
+		m.docLangs = map[string]string{}
+	}
+	m.docLangs[uri] = languageID
+	m.mu.Unlock()
+}
+
+func (m *Manager) languageIDFor(uri string) string {
+	m.mu.Lock()
+	lang := m.docLangs[uri]
+	m.mu.Unlock()
+	if lang != "" {
+		return lang
+	}
+	return inferLanguageID(uri)
+}
+
 // DidOpenAll broadcasts didOpen to every server, restarting dead ones first.
 func (m *Manager) DidOpenAll(uri, languageID, text string) {
+	if languageID != "" {
+		m.rememberLanguageID(uri, languageID)
+	} else {
+		languageID = m.languageIDFor(uri)
+	}
 	conns, _ := m.liveConns()
 	for _, c := range conns {
 		_ = c.DidOpen(uri, languageID, text)
@@ -252,9 +347,13 @@ func (m *Manager) DidOpenAll(uri, languageID, text string) {
 // re-opening the document on freshly restarted servers so diagnostics stay in sync.
 func (m *Manager) DidChangeAll(uri, newText string) {
 	conns, restarted := m.liveConns()
+	lang := ""
+	if len(restarted) > 0 {
+		lang = m.languageIDFor(uri)
+	}
 	for name, c := range conns {
 		if restarted[name] {
-			_ = c.DidOpen(uri, "", newText)
+			_ = c.DidOpen(uri, lang, newText)
 			continue
 		}
 		_ = c.DidChange(uri, newText)
@@ -273,19 +372,34 @@ func (m *Manager) DidSaveAll(uri string) {
 func (m *Manager) Close() map[string]error {
 	m.mu.Lock()
 	m.closed = true
+	cancel := m.closeCancel
 	snap := m.conns
 	m.conns = map[string]*Conn{}
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+	)
 	errs := map[string]error{}
 	for name, c := range snap {
 		if c == nil {
 			continue
 		}
-		if err := c.Close(); err != nil {
-			errs[name] = err
-		}
+		wg.Add(1)
+		go func(name string, c *Conn) {
+			defer wg.Done()
+			if err := closeServerConn(c); err != nil {
+				errMu.Lock()
+				errs[name] = err
+				errMu.Unlock()
+			}
+		}(name, c)
 	}
+	wg.Wait()
 	return errs
 }
 

@@ -1,12 +1,12 @@
 package paths
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/bmatcuk/doublestar/v4"
 )
 
@@ -227,7 +227,7 @@ func matchGitIgnoreRule(r gitIgnoreRule, subRel, baseName string) bool {
 
 func loadGitIgnoreFile(path string) []gitIgnoreRule {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
 	size := info.Size()
@@ -243,25 +243,22 @@ func loadGitIgnoreFile(path string) []gitIgnoreRule {
 	}
 	gitIgnoreMu.Unlock()
 
-	f, err := os.Open(path)
+	raw, fi, err := fsutil.ReadBoundedRegularFile(path, maxGitIgnoreBytes)
 	if err != nil {
-		return nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxGitIgnoreBytes+1))
-	_ = f.Close()
-	if err != nil || len(raw) > maxGitIgnoreBytes {
 		return nil
 	}
 	rules := parseGitIgnore(string(raw))
 
-	gitIgnoreMu.Lock()
-	if len(gitIgnoreCache) >= maxGitIgnoreCacheEntries {
-		if _, exists := gitIgnoreCache[path]; !exists {
-			gitIgnoreCache = make(map[string]gitIgnoreCacheEntry, maxGitIgnoreCacheEntries/2)
+	if fi.Size() == size && fi.ModTime().UnixNano() == mtime {
+		gitIgnoreMu.Lock()
+		if len(gitIgnoreCache) >= maxGitIgnoreCacheEntries {
+			if _, exists := gitIgnoreCache[path]; !exists {
+				gitIgnoreCache = make(map[string]gitIgnoreCacheEntry, maxGitIgnoreCacheEntries/2)
+			}
 		}
+		gitIgnoreCache[path] = gitIgnoreCacheEntry{size: size, mtime: mtime, rules: rules}
+		gitIgnoreMu.Unlock()
 	}
-	gitIgnoreCache[path] = gitIgnoreCacheEntry{size: size, mtime: mtime, rules: rules}
-	gitIgnoreMu.Unlock()
 	return rules
 }
 
@@ -383,20 +380,6 @@ func findGitWorktreeRoot(absDir string) (repoRoot, gitDir, commonDir string) {
 }
 
 func readBoundedSmallFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxBytes {
-		return nil, os.ErrInvalid
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, os.ErrInvalid
-	}
-	return data, nil
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return data, err
 }

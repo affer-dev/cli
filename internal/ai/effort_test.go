@@ -358,3 +358,14 @@ func TestSupportedMaxAndEffectiveEffort(t *testing.T) {
 		}
 	}
 }
+
+func TestThinkingBudgetPreservesOutputHeadroom(t *testing.T) {
+	// At maxTokens=8192, headroom = min(4096, 8192/4) = 2048 -> budget <= 6144.
+	if b := ThinkingBudget("max", 8192); b != 6144 {
+		t.Fatalf("ThinkingBudget(max, 8192) = %d, want 6144 (2048 output headroom)", b)
+	}
+	// At maxTokens=32768, headroom = min(4096, 32768/4) = 4096 -> ultra(32768) clamps to 28672.
+	if b := ThinkingBudget("ultra", 32768); b != 28672 {
+		t.Fatalf("ThinkingBudget(ultra, 32768) = %d, want 28672 (4096 output headroom)", b)
+	}
+}

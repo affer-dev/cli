@@ -38,7 +38,7 @@ func (r *Registry) SetTaskProfiles(profiles map[string]string) {
 			propsCopy["agent"] = map[string]any{
 				"type":        "string",
 				"enum":        names,
-				"description": "Optional named profile; omit for the built-in read-only task agent",
+				"description": "Optional custom profile name from .affer/agents/*.md; omit for a dynamic general-purpose subagent",
 			}
 			paramsCopy["properties"] = propsCopy
 			def.Params = paramsCopy

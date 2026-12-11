@@ -387,3 +387,251 @@ func TestFormatWorkingStateOversizedUTF8MarkerOnOwnLine(t *testing.T) {
 		t.Fatalf("FormatWorkingState does not end with newline + end marker; tail=%q", out[max(0, len(out)-60):])
 	}
 }
+
+func TestCompactPreservesFirstSubstantiveUserGoalWithoutExplicitGoal(t *testing.T) {
+	st, sid := openTestCompactStore(t)
+	now := time.Now().UnixMilli()
+	goalPrompt := "Build a liquid-chrome WebGL shader playground with interactive fluid controls"
+	msgs := []*schema.Message{
+		{
+			ID: "u0", SessionID: sid, Role: schema.RoleUser, TimeCreated: now,
+			Parts: []schema.Part{{ID: "p0", Type: schema.PartText, Text: "hi"}},
+		},
+		{
+			ID: "u1", SessionID: sid, Role: schema.RoleUser, TimeCreated: now + 1,
+			Parts: []schema.Part{{ID: "p1", Type: schema.PartText, Text: goalPrompt}},
+		},
+		{
+			ID: "a1", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: now + 2,
+			Parts: []schema.Part{{ID: "p2", Type: schema.PartText, Text: "Starting setup."}},
+		},
+		{
+			ID: "u2", SessionID: sid, Role: schema.RoleUser, TimeCreated: now + 3,
+			Parts: []schema.Part{{ID: "p3", Type: schema.PartText, Text: "continue"}},
+		},
+	}
+	for _, m := range msgs {
+		if err := st.AppendMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Summarizer deliberately omits the original user prompt.
+	_, err := Compact(context.Background(), Options{
+		Store:         st,
+		SessionID:     sid,
+		ContextWindow: 64000,
+		Summarizer: func(context.Context, string) (string, error) {
+			return "Created project folder and inspected files.", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	hist, err := st.History(sid, false)
+	if err != nil || len(hist) == 0 {
+		t.Fatalf("History failed: %v (len=%d)", err, len(hist))
+	}
+	sum1 := textOf(hist[0])
+	if !strings.Contains(sum1, "Goal: "+goalPrompt) {
+		t.Fatalf("expected original substantive goal in preserved working state:\n%s", sum1)
+	}
+
+	// Append a vague follow-up and compact again via fallback; goal must still survive.
+	if err := st.AppendMessage(&schema.Message{
+		ID: "u3", SessionID: sid, Role: schema.RoleUser, TimeCreated: now + 4,
+		Parts: []schema.Part{{ID: "p4", Type: schema.PartText, Text: "uhh"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Compact(context.Background(), Options{
+		Store:         st,
+		SessionID:     sid,
+		ContextWindow: 64000,
+		Summarizer: func(context.Context, string) (string, error) {
+			return "", errors.New("summarizer offline")
+		},
+	})
+	if err != nil {
+		t.Fatalf("second Compact failed: %v", err)
+	}
+	hist2, err := st.History(sid, false)
+	if err != nil || len(hist2) == 0 {
+		t.Fatalf("History after second compact failed: %v", err)
+	}
+	sum2 := textOf(hist2[0])
+	if !strings.Contains(sum2, "Goal: "+goalPrompt) {
+		t.Fatalf("original goal lost after second compaction:\n%s", sum2)
+	}
+}
+
+func TestTruncateSessionContextRetainsFirstPromptOver20(t *testing.T) {
+	var dropped []schema.Message
+	for i := 0; i < 25; i++ {
+		text := fmt.Sprintf("turn-%02d", i)
+		if i == 0 {
+			text = "ORIGINAL_BUILD_GOAL: create impossible orrery"
+		}
+		dropped = append(dropped, schema.Message{
+			ID:    fmt.Sprintf("u%d", i),
+			Role:  schema.RoleUser,
+			Parts: []schema.Part{{ID: fmt.Sprintf("p%d", i), Type: schema.PartText, Text: text}},
+		})
+	}
+	digest := TruncateSessionContext(dropped, nil)
+	if !strings.Contains(digest, "ORIGINAL_BUILD_GOAL: create impossible orrery") {
+		t.Fatalf("TruncateSessionContext dropped first prompt:\n%s", digest)
+	}
+	if !strings.Contains(digest, "turn-24") {
+		t.Fatalf("TruncateSessionContext missing most recent dropped prompt:\n%s", digest)
+	}
+}
+
+func TestWorkingState_SurvivesThreeConsecutiveCompactions(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state3.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid := "sess-3-compactions"
+	if _, err := st.CreateSession(&schema.Session{ID: sid, ProjectDir: t.TempDir(), Model: "mock/m"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSessionTodos(sid, `[{"content":"Keep constraints across compactions","status":"in_progress"}]`); err != nil {
+		t.Fatal(err)
+	}
+
+	summarizer := func(_ context.Context, _ string) (string, error) {
+		return "Summary of work so far.", nil
+	}
+
+	// Wave 1: user sets constraints, edits file_a.go, and runs a failing go test.
+	wave1 := []*schema.Message{
+		{ID: "u1", SessionID: sid, Role: schema.RoleUser, TimeCreated: 1, Parts: []schema.Part{
+			{ID: "p1", Type: schema.PartText, Text: "Refactor parser. Do not touch go.mod. Keep CGO_ENABLED=0 and never add external dependencies."},
+		}},
+		{ID: "a1", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 2, Parts: []schema.Part{
+			{ID: "p2", Type: schema.PartToolCall, CallID: "c1", Tool: "edit_file", Args: map[string]any{"path": "internal/parser.go"}},
+			{ID: "p3", Type: schema.PartToolCall, CallID: "c2", Tool: "bash", Args: map[string]any{"command": "go test ./internal/parser"}},
+		}},
+		{ID: "r1", SessionID: sid, Role: schema.RoleUser, TimeCreated: 3, Parts: []schema.Part{
+			{ID: "p4", Type: schema.PartToolResult, CallID: "c1", Tool: "edit_file", Output: "ok"},
+			{ID: "p5", Type: schema.PartToolResult, CallID: "c2", Tool: "bash", Output: "--- FAIL: TestParseEdgeCase (0.01s)\nFAIL\tinternal/parser", IsError: true},
+		}},
+	}
+	for _, m := range wave1 {
+		if err := st.AppendMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Compaction #1
+	sum1, err := Compact(context.Background(), Options{
+		Store: st, SessionID: sid, ContextWindow: 32000, Summarizer: summarizer, ActiveGoal: "Refactor parser safely",
+	})
+	if err != nil {
+		t.Fatalf("compact #1: %v", err)
+	}
+	hist1, err := st.History(sid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt1 := textOf(hist1[0])
+	if hist1[0].ID != sum1 {
+		t.Fatalf("expected sum1 at hist1[0]")
+	}
+	for _, want := range []string{
+		"Goal: Refactor parser safely",
+		"Constraints:",
+		"Do not touch go.mod",
+		"Keep CGO_ENABLED=0 and never add external dependencies",
+		"internal/parser.go",
+		"Last verification: FAIL: go test ./internal/parser",
+		"--- FAIL: TestParseEdgeCase",
+	} {
+		if !strings.Contains(txt1, want) {
+			t.Fatalf("compaction #1 missing %q:\n%s", want, txt1)
+		}
+	}
+
+	// Wave 2: user adds another turn without repeating constraints; edits file_b.go.
+	wave2 := []*schema.Message{
+		{ID: "u2", SessionID: sid, Role: schema.RoleUser, TimeCreated: 4, Parts: []schema.Part{
+			{ID: "p6", Type: schema.PartText, Text: "Fix the failing edge case now."},
+		}},
+		{ID: "a2", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 5, Parts: []schema.Part{
+			{ID: "p7", Type: schema.PartToolCall, CallID: "c3", Tool: "edit_file", Args: map[string]any{"path": "internal/lexer.go"}},
+		}},
+		{ID: "r2", SessionID: sid, Role: schema.RoleUser, TimeCreated: 6, Parts: []schema.Part{
+			{ID: "p8", Type: schema.PartToolResult, CallID: "c3", Tool: "edit_file", Output: "ok"},
+		}},
+	}
+	for _, m := range wave2 {
+		if err := st.AppendMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Compaction #2 (no ActiveGoal passed; must carry forward from compaction #1).
+	if _, err := Compact(context.Background(), Options{
+		Store: st, SessionID: sid, ContextWindow: 32000, Summarizer: summarizer,
+	}); err != nil {
+		t.Fatalf("compact #2: %v", err)
+	}
+
+	// Wave 3: run go test again and pass, plus trigger a new edit error.
+	wave3 := []*schema.Message{
+		{ID: "u3", SessionID: sid, Role: schema.RoleUser, TimeCreated: 7, Parts: []schema.Part{
+			{ID: "p9", Type: schema.PartText, Text: "Verify tests pass."},
+		}},
+		{ID: "a3", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 8, Parts: []schema.Part{
+			{ID: "p10", Type: schema.PartToolCall, CallID: "c4", Tool: "bash", Args: map[string]any{"command": "go test ./internal/parser"}},
+			{ID: "p11", Type: schema.PartToolCall, CallID: "c5", Tool: "edit_file", Args: map[string]any{"path": "internal/other.go"}},
+		}},
+		{ID: "r3", SessionID: sid, Role: schema.RoleUser, TimeCreated: 9, Parts: []schema.Part{
+			{ID: "p12", Type: schema.PartToolResult, CallID: "c4", Tool: "bash", Output: "ok  \tinternal/parser\t0.02s"},
+			{ID: "p13", Type: schema.PartToolResult, CallID: "c5", Tool: "edit_file", Output: "file not found: internal/other.go", IsError: true},
+		}},
+	}
+	for _, m := range wave3 {
+		if err := st.AppendMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Compaction #3
+	if _, err := Compact(context.Background(), Options{
+		Store: st, SessionID: sid, ContextWindow: 32000, Summarizer: summarizer,
+	}); err != nil {
+		t.Fatalf("compact #3: %v", err)
+	}
+
+	hist3, err := st.History(sid, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt3 := textOf(hist3[0])
+
+	// Verify zero duplication of Preserved Working State block or constraints.
+	if got := strings.Count(txt3, PreservedStateMarker); got != 1 {
+		t.Fatalf("PreservedStateMarker count = %d, want 1:\n%s", got, txt3)
+	}
+	if got := strings.Count(txt3, "Do not touch go.mod"); got != 1 {
+		t.Fatalf("constraint duplicated (%d times):\n%s", got, txt3)
+	}
+	for _, want := range []string{
+		"Goal: Refactor parser safely",
+		"Do not touch go.mod",
+		"Keep CGO_ENABLED=0 and never add external dependencies",
+		"Keep constraints across compactions",
+		"internal/parser.go",
+		"internal/lexer.go",
+		"Last verification: PASS: go test ./internal/parser",
+		"edit_file: file not found: internal/other.go",
+	} {
+		if !strings.Contains(txt3, want) {
+			t.Fatalf("compaction #3 missing %q:\n%s", want, txt3)
+		}
+	}
+}

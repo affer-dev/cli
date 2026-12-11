@@ -3,8 +3,7 @@ package tools
 import (
 	"bufio"
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,9 +11,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -71,16 +72,13 @@ func (c *Context) lastReadMtimeKey(key string) (int64, bool) {
 
 func registerRead(r *Registry) {
 	r.add(Def{
-		Name: "read",
-		Description: "Read a text file (or supported image) before editing or overwriting it. Paths are absolute or project-relative. " +
-			"offset is a 1-based line number (default 1); limit is the max lines to return, 1..2000 (default 2000). " +
-			"Pages hold up to 10 KiB plus metadata; truncated reads report [showing lines A-B of N; use offset=... limit=...] with the next offset. " +
-			"Lines longer than 2000 bytes are marked as truncated. Directories return an entry preview and suggest ls; binary files are refused.",
+		Name:        "read",
+		Description: "Read a text file or image before editing. Paginates at 10 KiB; refuses binaries/dirs.",
 		Params: objSchema(map[string]any{
-			"encoding": strP("Text encoding: \"auto\" (default), \"utf-8\", \"utf-16le\", \"utf-16be\", \"windows-1252\", or \"gbk\""),
-			"path":     strP("File path, absolute or project-relative (e.g. \"internal/tools/files.go\")"),
-			"offset":   map[string]any{"type": "integer", "description": "1-based start line (default 1, e.g. 120)"},
-			"limit":    map[string]any{"type": "integer", "description": "Maximum number of lines to return, 1..2000 (default 2000, e.g. 200)"},
+			"encoding": strP("Encoding: auto, utf-8, utf-16le, utf-16be, windows-1252, gbk"),
+			"path":     strP("Absolute or project-relative file path"),
+			"offset":   map[string]any{"type": "integer", "description": "1-based start line (default 1)"},
+			"limit":    map[string]any{"type": "integer", "description": "Max lines, 1..2000 (default 2000)"},
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -95,7 +93,7 @@ func registerRead(r *Registry) {
 		}
 		info, err := os.Stat(p)
 		if err != nil {
-			return Result{IsErr: true, Output: err.Error() + similarFiles(p)}
+			return Result{IsErr: true, Output: err.Error() + similarFiles(ctx, p)}
 		}
 		if info.IsDir() {
 			return Result{IsErr: true, Output: dirReadError(p)}
@@ -210,34 +208,149 @@ func prefixRunes(s string, count int) string {
 	return s
 }
 
-func similarFiles(p string) string {
+func similarFiles(ctx *Context, p string) string {
+	const maxSimilarFiles = 8
 	dir := filepath.Dir(p)
 	base := filepath.Base(p)
 	prefix := prefixRunes(base, 3)
-	if prefix == "" {
-		return ""
+
+	if entries, err := os.ReadDir(dir); err == nil {
+		if prefix != "" {
+			var names []string
+			lowPrefix := strings.ToLower(prefix)
+			for _, e := range entries {
+				n := e.Name()
+				if ctx != nil && ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(dir, n)) {
+					continue
+				}
+				if strings.Contains(strings.ToLower(n), lowPrefix) {
+					names = append(names, n)
+				}
+			}
+			if len(names) > 0 {
+				sort.Strings(names)
+				if len(names) > maxSimilarFiles {
+					extra := len(names) - maxSimilarFiles
+					names = append(names[:maxSimilarFiles:maxSimilarFiles], fmt.Sprintf("... (+%d more)", extra))
+				}
+				return "\nDid you mean: " + strings.Join(names, ", ") + "?"
+			}
+		}
+		var out strings.Builder
+		if matches := findWorkspaceBasenameMatches(ctx, base); len(matches) > 0 {
+			out.WriteString("\nDid you mean: " + strings.Join(matches, ", ") + "?")
+		}
+		if preview := listDirPreview(ctx, dir, entries, maxSimilarFiles); len(preview) > 0 {
+			out.WriteString("\nAvailable in " + displayDirLabel(ctx, dir) + ": " + strings.Join(preview, ", "))
+		}
+		return out.String()
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
+
+	var out strings.Builder
+	if matches := findWorkspaceBasenameMatches(ctx, base); len(matches) > 0 {
+		out.WriteString("\nDid you mean: " + strings.Join(matches, ", ") + "?")
 	}
+	if anc, entries := nearestExistingWorkspaceDir(ctx, dir); anc != "" {
+		if preview := listDirPreview(ctx, anc, entries, maxSimilarFiles); len(preview) > 0 {
+			out.WriteString("\nAvailable in " + displayDirLabel(ctx, anc) + ": " + strings.Join(preview, ", "))
+		}
+	}
+	return out.String()
+}
+
+func displayDirLabel(ctx *Context, dir string) string {
+	if ctx != nil && ctx.Root != "" {
+		if rel, err := filepath.Rel(ctx.Root, dir); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(dir)
+}
+
+func listDirPreview(ctx *Context, dir string, entries []os.DirEntry, maxEntries int) []string {
 	var names []string
 	for _, e := range entries {
 		n := e.Name()
-		if strings.Contains(strings.ToLower(n), strings.ToLower(prefix)) {
-			names = append(names, n)
+		if n == ".git" || (e.IsDir() && skipDirs[n]) {
+			continue
 		}
+		if ctx != nil && ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(dir, n)) {
+			continue
+		}
+		if e.IsDir() {
+			n += "/"
+		}
+		names = append(names, n)
 	}
 	if len(names) == 0 {
-		return ""
+		return nil
 	}
 	sort.Strings(names)
-	const maxSimilarFiles = 8
-	if len(names) > maxSimilarFiles {
-		extra := len(names) - maxSimilarFiles
-		names = append(names[:maxSimilarFiles:maxSimilarFiles], fmt.Sprintf("... (+%d more)", extra))
+	if len(names) > maxEntries {
+		extra := len(names) - maxEntries
+		names = append(names[:maxEntries:maxEntries], fmt.Sprintf("... (+%d more)", extra))
 	}
-	return "\nDid you mean: " + strings.Join(names, ", ") + "?"
+	return names
+}
+
+func nearestExistingWorkspaceDir(ctx *Context, dir string) (string, []os.DirEntry) {
+	cur := filepath.Clean(dir)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", nil
+		}
+		cur = parent
+		if ctx != nil && ctx.CheckWorkspace(cur) != nil {
+			return "", nil
+		}
+		if entries, err := os.ReadDir(cur); err == nil {
+			return cur, entries
+		}
+	}
+}
+
+func findWorkspaceBasenameMatches(ctx *Context, base string) []string {
+	if ctx == nil || strings.TrimSpace(ctx.Root) == "" || base == "" || base == "." || base == string(filepath.Separator) {
+		return nil
+	}
+	const (
+		maxSuggestMatches = 5
+		maxSuggestEntries = 2000
+		suggestTimeout    = 150 * time.Millisecond
+	)
+	walkCtx, cancel := context.WithTimeout(ctx.GoContext(), suggestTimeout)
+	defer cancel()
+
+	var matches []string
+	_ = ctx.walker().Walk(walkCtx, paths.WalkRequest{
+		Root:       ctx.Root,
+		Policy:     ctx.compilePathPolicy(),
+		MaxEntries: maxSuggestEntries,
+		MaxMatches: maxSuggestMatches,
+	}, func(e paths.WalkEntry) error {
+		if e.DirEntry == nil {
+			return nil
+		}
+		name := e.DirEntry.Name()
+		if !strings.EqualFold(name, base) {
+			return nil
+		}
+		if ctx.CanReadPath != nil && !ctx.CanReadPath(e.Abs) {
+			return nil
+		}
+		rel := filepath.ToSlash(e.Rel)
+		if e.DirEntry.IsDir() {
+			rel += "/"
+		}
+		matches = append(matches, rel)
+		if len(matches) >= maxSuggestMatches {
+			return paths.ErrWalkMatchCap
+		}
+		return nil
+	})
+	sort.Strings(matches)
+	return matches
 }
 
 // staleReadError returns a non-empty error when an existing file has not
@@ -292,26 +405,8 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 // file so interruption cannot leave a truncated destination. Symlinks are
 // still written directly because replacing the link itself would change the
 // user's intended target semantics.
-func createWriteTemp(dir string, mode os.FileMode) (*os.File, string, error) {
-	var random [8]byte
-	for attempt := 0; attempt < 100; attempt++ {
-		if _, err := rand.Read(random[:]); err != nil {
-			return nil, "", err
-		}
-		name := filepath.Join(dir, ".affer-write-"+hex.EncodeToString(random[:]))
-		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
-		if os.IsExist(err) {
-			continue
-		}
-		return file, name, err
-	}
-	return nil, "", fmt.Errorf("cannot create unique temporary file in %s", dir)
-}
-
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	existed := false
 	if info, err := os.Lstat(path); err == nil {
-		existed = true
 		if info.Mode()&os.ModeSymlink != 0 {
 			return os.WriteFile(path, data, mode)
 		}
@@ -319,58 +414,16 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 			mode = info.Mode().Perm()
 		}
 	}
-	dir := filepath.Dir(path)
-	tmp, tmpName, err := createWriteTemp(dir, mode)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmpName)
-	if existed {
-		if err := tmp.Chmod(mode); err != nil {
-			_ = tmp.Close()
-			return err
-		}
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		if !existed {
-			return err
-		}
-		// Windows refuses os.Rename over an existing destination; swap via a
-		// same-directory backup and roll back if the replacement rename fails.
-		bakName := tmpName + ".bak"
-		if bakErr := os.Rename(path, bakName); bakErr != nil {
-			return err
-		}
-		if renErr := os.Rename(tmpName, path); renErr != nil {
-			_ = os.Rename(bakName, path)
-			return renErr
-		}
-		_ = os.Remove(bakName)
-	}
-	return nil
+	return fsutil.WriteFileAtomic(path, data, mode)
 }
 
 func registerWrite(r *Registry) {
 	r.add(Def{
-		Name: "write",
-		Description: "Create a new file or completely replace an existing file, creating parent directories as needed. " +
-			"For targeted changes to an existing file, prefer edit or patch. Overwriting an existing file requires a prior read " +
-			"in this session and fails if the file changed on disk (stale read) or if the content is identical. " +
-			"Preserves existing file permissions and detected text encoding.",
+		Name:        "write",
+		Description: "Create or overwrite a file (creates parent dirs). Prefer edit/patch for existing files; overwriting requires a prior read.",
 		Params: objSchema(map[string]any{
-			"path":    strP("File path, absolute or project-relative (e.g. \"internal/tools/new_file.go\")"),
-			"content": strP("Complete file content to write"),
+			"path":    strP("Absolute or project-relative file path"),
+			"content": strP("Full file content"),
 		}, "path", "content"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -417,18 +470,13 @@ func registerWrite(r *Registry) {
 }
 func registerEdit(r *Registry) {
 	r.add(Def{
-		Name: "edit",
-		Description: "Replace an exact text span in a file that was read in this session. " +
-			"Copy oldText without read's line-number prefixes and include enough surrounding lines for one unique match. " +
-			"LF and CRLF match equivalently while each match's surrounding line endings are preserved. " +
-			"replaceAll defaults to false; when multiple matches exist without replaceAll, the error lists their 1-based line numbers. " +
-			"If matching fails, diagnostics report the closest line and any CRLF/indentation drift; re-read before retrying. " +
-			"Empty oldText creates a new file and never overwrites an existing file.",
+		Name:        "edit",
+		Description: "Replace exact text in a previously read file (omit line-number prefixes; preserves line endings). Empty oldText creates a new file.",
 		Params: objSchema(map[string]any{
-			"path":       strP("File path, absolute or project-relative (e.g. \"internal/tools/files.go\")"),
-			"oldText":    strP("Exact text to replace (aliases: old_string). Empty string creates a new file."),
-			"newText":    strP("Replacement text (aliases: new_string)"),
-			"replaceAll": map[string]any{"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false; alias: replace_all)"},
+			"path":       strP("Absolute or project-relative file path"),
+			"oldText":    strP("Exact text to replace (empty creates new file)"),
+			"newText":    strP("Replacement text"),
+			"replaceAll": map[string]any{"type": "boolean", "description": "Replace all matches (default false)"},
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -463,16 +511,55 @@ func registerEdit(r *Registry) {
 		}
 
 		var updated string
+		var fallbackNote string
 		if oldText == "" {
 			if disk != nil {
 				return Result{IsErr: true, Output: "refusing to overwrite existing file with empty oldText"}
 			}
 			updated = newText
 		} else {
-			matches := textMatches(orig, oldText)
+			effOld := oldText
+			effNew := newText
+			matches := textMatches(orig, effOld)
+			reindentMatch := false
+
+			// Fallback 1: strip `read` line-number prefixes (`%6d	`) if present on every non-empty line.
+			if len(matches) == 0 {
+				if strippedOld, ok := stripReadLineNumberPrefixes(effOld); ok {
+					effOld = strippedOld
+					if strippedNew, nok := stripReadLineNumberPrefixes(effNew); nok {
+						effNew = strippedNew
+					}
+					if m := textMatches(orig, effOld); len(m) > 0 {
+						matches = m
+						fallbackNote = " [matched after stripping line-number prefixes]"
+					}
+				}
+			}
+
+			// Fallback 2: trailing-whitespace-trimmed line match (preserves leading indentation).
+			if len(matches) == 0 {
+				if m := matchLinesTrimRight(orig, effOld); len(m) > 0 {
+					matches = m
+					fallbackNote = " [matched with whitespace normalization]"
+				}
+			}
+
+			// Fallback 3: leading-indentation-normalized match (!replaceAll, strictly unique).
+			if len(matches) == 0 && !replaceAll {
+				if m := matchLinesTrimSpace(orig, effOld); len(m) > 0 {
+					if len(m) > 1 {
+						return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times after whitespace normalization (at lines %s); include more context", len(m), formatMatchLines(orig, m, 8))}
+					}
+					matches = m
+					reindentMatch = true
+					fallbackNote = " [matched with whitespace normalization]"
+				}
+			}
+
 			count := len(matches)
 			if count == 0 {
-				return Result{IsErr: true, Output: editNotFoundError(p, orig, oldText)}
+				return Result{IsErr: true, Output: editNotFoundError(p, orig, effOld)}
 			}
 			if count > 1 && !replaceAll {
 				return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times (at lines %s); include more context or pass replaceAll to replace every occurrence", count, formatMatchLines(orig, matches, 8))}
@@ -484,7 +571,11 @@ func registerEdit(r *Registry) {
 			cursor := 0
 			for _, m := range matches {
 				b.WriteString(orig[cursor:m.start])
-				b.WriteString(replacementEndings(orig, m.start, m.end, newText))
+				repl := effNew
+				if reindentMatch {
+					repl = reindentReplacement(orig[m.start:m.end], effOld, effNew)
+				}
+				b.WriteString(replacementEndings(orig, m.start, m.end, repl))
 				cursor = m.end
 			}
 			b.WriteString(orig[cursor:])
@@ -509,7 +600,7 @@ func registerEdit(r *Registry) {
 			ctx.OnFileWrite(ctx.SessionID, p)
 		}
 		diff := unifiedDiff(orig, updated, p)
-		return Result{Output: "edited " + p + "\n" + diff}
+		return Result{Output: "edited " + p + fallbackNote + "\n" + diff}
 	})
 }
 
@@ -557,8 +648,13 @@ func formatMatchLines(orig string, matches []textMatch, maxHints int) string {
 }
 
 func editNotFoundError(path, orig, oldText string) string {
+	closest := closestContext(orig, oldText)
 	var msg strings.Builder
-	fmt.Fprintf(&msg, "oldText not found in %s; re-read the target lines and copy the exact text without line-number prefixes (LF/CRLF differences are already tolerated)", path)
+	if closest != "" {
+		fmt.Fprintf(&msg, "oldText not found in %s; copy the exact text from the context below without line-number prefixes (LF/CRLF differences are already tolerated)", path)
+	} else {
+		fmt.Fprintf(&msg, "oldText not found in %s; re-read the target lines and copy the exact text without line-number prefixes (LF/CRLF differences are already tolerated)", path)
+	}
 
 	origHasCRLF := strings.Contains(orig, "\r\n")
 	oldHasCRLF := strings.Contains(oldText, "\r\n")
@@ -603,7 +699,7 @@ func editNotFoundError(path, orig, oldText string) string {
 		}
 	}
 
-	msg.WriteString(closestContext(orig, oldText))
+	msg.WriteString(closest)
 	return msg.String()
 }
 
@@ -629,17 +725,21 @@ func readStreaming(ctx *Context, p, canon string, info os.FileInfo, offset, limi
 
 	if kind := imageKind(probe); kind != "" {
 		size := info.Size()
-		if ctx.SupportsImages && size <= 10*1024*1024 {
-			mime := "image/" + strings.ToLower(kind)
-			if kind == "JPEG" {
-				mime = "image/jpeg"
-			}
-			return Result{
-				Output:      fmt.Sprintf("Image %s (%s, %d bytes) attached for visual inspection.", p, kind, size),
-				Attachments: []schema.AttachmentData{{Path: p, Mime: mime}},
-			}, true
+		const maxImageBytes = 10 * 1024 * 1024
+		if !ctx.SupportsImages {
+			return Result{IsErr: true, Output: fmt.Sprintf("cannot attach %s (%s image, %d bytes): image input is disabled for the current model/provider (do not retry by converting image formats)", p, kind, size)}, true
 		}
-		return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be a binary %s image (%d bytes); refusing to render as text", p, kind, size)}, true
+		if size > maxImageBytes {
+			return Result{IsErr: true, Output: fmt.Sprintf("cannot attach %s (%s image, %d bytes): exceeds the 10 MiB image attachment limit; resize or downscale the image before reading", p, kind, size)}, true
+		}
+		mime := "image/" + strings.ToLower(kind)
+		if kind == "JPEG" {
+			mime = "image/jpeg"
+		}
+		return Result{
+			Output:      fmt.Sprintf("Image %s (%s, %d bytes) attached for visual inspection.", p, kind, size),
+			Attachments: []schema.AttachmentData{{Path: p, Mime: mime}},
+		}, true
 	}
 
 	hint := strings.ToLower(strings.ReplaceAll(encArg, "_", "-"))

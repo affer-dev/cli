@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,19 +34,20 @@ type subscription struct {
 
 // Bus is a synchronous, non-blocking pub/sub bus with a retained ring.
 type Bus struct {
-	mu        sync.RWMutex
-	handlers  []subscription
-	nextSubID uint64
-	ring      []Event
-	ringSize  int
-	head      int
-	dropped   int64
-	logMu     sync.Mutex
-	logFile   *os.File
-	logPath   string
-	logMax    int64
-	logBytes  int64
-	closeFile func()
+	mu         sync.RWMutex
+	handlers   []subscription
+	nextSubID  uint64
+	ring       []Event
+	ringSize   int
+	head       int
+	dropped    int64
+	logMu      sync.Mutex
+	hasLogFile atomic.Bool
+	logFile    *os.File
+	logPath    string
+	logMax     int64
+	logBytes   int64
+	closeFile  func()
 }
 
 const defaultRingSize = 256
@@ -100,8 +102,12 @@ func (b *Bus) Publish(e Event) {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
-	e.Message = ScrubSecrets(e.Message)
-	e.Extra = ScrubSecrets(e.Extra)
+	if e.Message != "" {
+		e.Message = ScrubSecrets(e.Message)
+	}
+	if e.Extra != "" {
+		e.Extra = ScrubSecrets(e.Extra)
+	}
 	b.mu.Lock()
 	if b.ringSize <= 0 {
 		b.ringSize = defaultRingSize
@@ -113,9 +119,12 @@ func (b *Bus) Publish(e Event) {
 		b.head = (b.head + 1) % b.ringSize
 		b.dropped++
 	}
-	handlers := make([]Handler, len(b.handlers))
-	for i, sub := range b.handlers {
-		handlers[i] = sub.fn
+	var handlers []Handler
+	if len(b.handlers) > 0 {
+		handlers = make([]Handler, len(b.handlers))
+		for i, sub := range b.handlers {
+			handlers[i] = sub.fn
+		}
 	}
 	b.mu.Unlock()
 	for _, h := range handlers {
@@ -124,12 +133,14 @@ func (b *Bus) Publish(e Event) {
 			h(e)
 		}()
 	}
-	b.writeLogLine(fmt.Sprintf("%s [%s] %s: %s\n",
-		e.Time.Format(time.RFC3339),
-		logLineSanitizer.Replace(e.Level),
-		logLineSanitizer.Replace(e.Source),
-		logLineSanitizer.Replace(e.Message),
-	))
+	if b.hasLogFile.Load() {
+		b.writeLogLine(fmt.Sprintf("%s [%s] %s: %s\n",
+			e.Time.Format(time.RFC3339),
+			logLineSanitizer.Replace(e.Level),
+			logLineSanitizer.Replace(e.Source),
+			logLineSanitizer.Replace(e.Message),
+		))
+	}
 }
 
 func (b *Bus) writeLogLine(line string) {
@@ -152,6 +163,7 @@ func (b *Bus) writeLogLine(line string) {
 			b.closeFile = func() { _ = nf.Close() }
 		} else {
 			b.logFile = nil
+			b.hasLogFile.Store(false)
 			b.logBytes = 0
 			b.closeFile = nil
 			return
@@ -225,6 +237,7 @@ func (b *Bus) SetLogFile(path string) error {
 	}
 	b.logPath = path
 	b.logFile = f
+	b.hasLogFile.Store(true)
 	b.logBytes = initialBytes
 	b.closeFile = func() { _ = f.Close() }
 	b.logMu.Unlock()
@@ -240,6 +253,7 @@ func (b *Bus) Close() {
 	if b.closeFile != nil {
 		b.closeFile()
 		b.logFile = nil
+		b.hasLogFile.Store(false)
 		b.logBytes = 0
 		b.closeFile = nil
 	}
@@ -265,21 +279,96 @@ var (
 
 // ScrubSecrets redacts known API-key and credential formats from text.
 func ScrubSecrets(text string) string {
-	out := reOpenAI.ReplaceAllString(text, "sk-***")
-	out = reGroq.ReplaceAllString(out, "gsk_***")
-	out = reGoogle.ReplaceAllString(out, "AIza***")
-	out = reGitHub.ReplaceAllString(out, "${1}***")
-	out = reAWS.ReplaceAllString(out, "AKIA***")
-	out = reSlack.ReplaceAllString(out, "${1}***")
-	out = reHuggingFace.ReplaceAllString(out, "hf_***")
-	out = reNPM.ReplaceAllString(out, "npm_***")
-	out = reURLCreds.ReplaceAllString(out, "${1}***@")
-	out = reBearer.ReplaceAllString(out, "Bearer ***")
-	out = reBasicAuth.ReplaceAllString(out, "${1}***")
-	out = reXAPIKey.ReplaceAllString(out, "${1}***")
-	out = reGoogAPI.ReplaceAllString(out, "${1}***")
-	out = reQuerySecret.ReplaceAllString(out, "${1}***")
+	if text == "" {
+		return ""
+	}
+	out := text
+	if strings.Contains(out, "sk-") {
+		out = reOpenAI.ReplaceAllString(out, "sk-***")
+	}
+	if strings.Contains(out, "gsk_") {
+		out = reGroq.ReplaceAllString(out, "gsk_***")
+	}
+	if strings.Contains(out, "AIza") {
+		out = reGoogle.ReplaceAllString(out, "AIza***")
+	}
+	if strings.Contains(out, "gh") || strings.Contains(out, "github_pat_") {
+		out = reGitHub.ReplaceAllString(out, "${1}***")
+	}
+	if strings.Contains(out, "AKIA") {
+		out = reAWS.ReplaceAllString(out, "AKIA***")
+	}
+	if strings.Contains(out, "xox") {
+		out = reSlack.ReplaceAllString(out, "${1}***")
+	}
+	if strings.Contains(out, "hf_") {
+		out = reHuggingFace.ReplaceAllString(out, "hf_***")
+	}
+	if strings.Contains(out, "npm_") {
+		out = reNPM.ReplaceAllString(out, "npm_***")
+	}
+	if strings.Contains(out, "://") && strings.IndexByte(out, '@') >= 0 {
+		out = reURLCreds.ReplaceAllString(out, "${1}***@")
+	}
+	if containsASCIIFold(out, "bearer") {
+		out = reBearer.ReplaceAllString(out, "Bearer ***")
+	}
+	if strings.IndexByte(out, ':') >= 0 {
+		if containsASCIIFold(out, "basic") {
+			out = reBasicAuth.ReplaceAllString(out, "${1}***")
+		}
+		if containsASCIIFold(out, "x-api-key") {
+			out = reXAPIKey.ReplaceAllString(out, "${1}***")
+		}
+		if containsASCIIFold(out, "x-goog-api-key") {
+			out = reGoogAPI.ReplaceAllString(out, "${1}***")
+		}
+	}
+	if strings.IndexByte(out, '=') >= 0 && (strings.IndexByte(out, '?') >= 0 || strings.IndexByte(out, '&') >= 0) {
+		out = reQuerySecret.ReplaceAllString(out, "${1}***")
+	}
 	// collapse accidental double masks
-	out = strings.ReplaceAll(out, "******", "***")
+	if strings.Contains(out, "******") {
+		out = strings.ReplaceAll(out, "******", "***")
+	}
 	return out
+}
+
+// containsASCIIFold reports whether s contains lowerNeedle using ASCII
+// case-insensitive comparison with zero allocations.
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	firstLo := lowerNeedle[0]
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstLo && c != firstHi {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }

@@ -6,13 +6,15 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/tools"
 )
 
 func TestAgentTurnProjectionAndTaskLineage(t *testing.T) {
 	env, dir := newEnv(t)
 
 	var gotParentSess, gotParentTurn string
-	env.ag.opts.Hooks.TaskWithParent = func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+	env.ag.opts.Hooks.TaskWithParent = func(parentSessionID, parentTurnID string, req tools.TaskRequest) (string, error) {
+		description, agentName := req.Description, req.Agent
 		gotParentSess = parentSessionID
 		gotParentTurn = parentTurnID
 		childID := "child_" + description

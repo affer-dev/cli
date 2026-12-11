@@ -104,8 +104,11 @@ type compiledRegex struct {
 	err error
 }
 
+const maxRegexCacheEntries = 256
+
 var (
-	regexCache sync.Map // map[string]compiledRegex
+	regexCacheMu sync.RWMutex
+	regexCache   = make(map[string]compiledRegex)
 
 	prepareHook = func(ctx context.Context, spec procenv.Spec) (*procenv.Prepared, error) {
 		return procenv.DefaultRunner().Prepare(ctx, spec)
@@ -117,13 +120,24 @@ var (
 )
 
 func compileToolRegex(pattern string) (*regexp.Regexp, error) {
-	if cached, ok := regexCache.Load(pattern); ok {
-		entry := cached.(compiledRegex)
+	regexCacheMu.RLock()
+	entry, ok := regexCache[pattern]
+	regexCacheMu.RUnlock()
+	if ok {
 		return entry.re, entry.err
 	}
 	re, err := regexp.Compile(pattern)
-	actual, _ := regexCache.LoadOrStore(pattern, compiledRegex{re: re, err: err})
-	entry := actual.(compiledRegex)
+	entry = compiledRegex{re: re, err: err}
+	regexCacheMu.Lock()
+	if existing, exists := regexCache[pattern]; exists {
+		regexCacheMu.Unlock()
+		return existing.re, existing.err
+	}
+	if len(regexCache) >= maxRegexCacheEntries {
+		clear(regexCache)
+	}
+	regexCache[pattern] = entry
+	regexCacheMu.Unlock()
 	return entry.re, entry.err
 }
 
@@ -213,6 +227,9 @@ func (c *cappedBuffer) RawBytes() []byte {
 // / {"permissionDecision":"deny"}. First block wins. Without a block, the
 // result is nil unless some hook returned model context (Decision.Context).
 func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, projectDir string) *Decision {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var combined *Decision
 	payload.Event = string(ev)
 	payload.Cwd = projectDir
@@ -264,6 +281,9 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 }
 
 func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, projectDir string) (*Decision, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timeout := clampHookTimeout(h.Timeout)
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -304,13 +324,15 @@ func runSingleHook(ctx context.Context, h Hook, ev Event, payloadJSON []byte, pr
 	if startErr := cmd.Start(); startErr != nil {
 		err = startErr
 	} else {
+		pg := procenv.AssignProcessGroup(cmd)
+		defer pg.Release()
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
 		case err = <-done:
 		case <-hctx.Done():
 			timedOut = true
-			procenv.KillTree(cmd)
+			pg.Kill(cmd)
 			<-done
 			err = hctx.Err()
 		}

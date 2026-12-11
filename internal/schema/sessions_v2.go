@@ -2,11 +2,11 @@ package schema
 
 // SessionTurn represents a projected turn row for paginated session inspection and fork/revert boundaries.
 type SessionTurn struct {
-	SessionID string `json:"sessionID"`
-	TurnID    string `json:"turnID"`
-	Ordinal   int64  `json:"ordinal"`
-	Status    string `json:"status"` // in_progress | completed | aborted | reverted
-	UserInput string `json:"userInput,omitempty"`
+	SessionID      string `json:"sessionID"`
+	TurnID         string `json:"turnID"`
+	Ordinal        int64  `json:"ordinal"`
+	Status         string `json:"status"` // in_progress | completed | aborted | reverted
+	UserInput      string `json:"userInput,omitempty"`
 	Model          string `json:"model,omitempty"`
 	Provider       string `json:"provider,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`

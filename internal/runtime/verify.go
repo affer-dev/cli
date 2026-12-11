@@ -158,8 +158,25 @@ func RunVerify(ctx context.Context, opts VerifyOptions) (VerifyResult, error) {
 		maxOut = defaultVerifyMaxOutputBytes
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := runCtx.Err(); err != nil {
+		timedOut := errors.Is(err, context.DeadlineExceeded)
+		exitCode := 1
+		if timedOut {
+			exitCode = -1
+		}
+		return VerifyResult{
+			Command:      cmdText,
+			AutoDetected: autoDetected,
+			Passed:       false,
+			ExitCode:     exitCode,
+			TimedOut:     timedOut,
+		}, nil
+	}
 
 	spec := procenv.Spec{
 		ShellPath: strings.TrimSpace(opts.ShellPath),

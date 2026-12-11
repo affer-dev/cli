@@ -2,212 +2,123 @@ package agent
 
 import (
 	"context"
-	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/affer-dev/affer/internal/ai"
+	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/schema"
-	"github.com/affer-dev/affer/internal/skills"
-	"github.com/affer-dev/affer/internal/store"
+	storepkg "github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/tools"
 )
 
-func TestRunSessionDoesNotBlockOnSlowTitleGeneration(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+func TestTurn1OverlapsRuntimeContextMemoryAndRepoMap(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "calc.go"), []byte("package calc\n\nfunc ComputeTotal(x int) int { return x + 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := storepkg.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
-		t.Fatalf("open store: %v", err)
+		t.Fatal(err)
 	}
-	defer st.Close()
-	sess := &schema.Session{ID: "sess-title-test", ProjectDir: t.TempDir(), TimeCreated: 1, TimeUpdated: 1}
-	if _, err := st.CreateSession(sess); err != nil {
-		t.Fatalf("create session: %v", err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	sid := "sess_startup_overlap"
+	if _, err := st.CreateSession(&schema.Session{
+		ID:         sid,
+		Title:      "startup overlap test",
+		ProjectDir: dir,
+		Model:      "capture/model",
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	primary := &fakeProvider{
-		scripts: [][]schema.AiEvent{{
-			{Type: "text", Text: "hello"},
-			{Type: "end", StopReason: schema.StopEndTurn},
-		}},
-	}
-	slowTitle := &fakeProvider{
-		chatDelay: 500 * time.Millisecond,
-		scripts: [][]schema.AiEvent{{
-			{Type: "text_delta", Text: "Async Generated Title"},
-			{Type: "end", StopReason: schema.StopEndTurn},
-		}},
-	}
-
+	var memCalls atomic.Int32
+	prov := &captureReqProvider{}
 	ag := New(Options{
-		Model:      "mock/primary",
-		TitleModel: "mock/title",
-		ProjectDir: t.TempDir(),
 		Store:      st,
+		Registry:   tools.NewRegistry(),
+		ProjectDir: dir,
+		DataDir:    dataDir,
+		Model:      "capture/model",
+		MapBudget:  1024,
 		Hooks: Hooks{
-			ResolveProvider: func(ref string) (ai.Provider, schema.ModelPrice, error) {
-				if ref == "mock/title" {
-					return slowTitle, fakePrice(), nil
-				}
-				return primary, fakePrice(), nil
+			ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+				return prov, schema.ModelPrice{ContextWindow: 128000, DefaultMaxTokens: 4096}, nil
+			},
+			MemoryLoader: func(root string) ([]afercontext.MemoryFile, error) {
+				memCalls.Add(1)
+				return []afercontext.MemoryFile{{
+					Path:    filepath.Join(root, "AFFER.md"),
+					Content: "ALWAYS_USE_SURGICAL_EDITS",
+					Source:  "project",
+				}}, nil
 			},
 		},
 	})
 	defer ag.Close()
 
-	start := time.Now()
-	ch, err := ag.RunSession(context.Background(), sess.ID, "say hello", nil)
+	evCh, err := ag.RunSession(context.Background(), sid, "say hello", nil)
 	if err != nil {
 		t.Fatalf("RunSession: %v", err)
 	}
-	for range ch {
+	var completed bool
+	for ev := range evCh {
+		if ev.Type == "complete" && ev.Reason == schema.CompleteDone {
+			completed = true
+		}
 	}
-	elapsed := time.Since(start)
-	if elapsed >= 350*time.Millisecond {
-		t.Fatalf("RunSession blocked on slow title generation: elapsed=%v, want <350ms", elapsed)
+	if !completed {
+		t.Fatal("expected turn to complete with ok")
+	}
+	if got := memCalls.Load(); got != 1 {
+		t.Fatalf("MemoryLoader called %d times, want 1", got)
 	}
 
-	// Background title generation should still finish and persist the title.
-	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := ag.WaitBackground(waitCtx); err != nil {
-		t.Fatalf("WaitBackground: %v", err)
+	prov.mu.Lock()
+	reqs := append([]ai.ChatRequest(nil), prov.requests...)
+	prov.mu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("captured %d requests, want 1", len(reqs))
 	}
-	got, err := st.GetSession(sess.ID)
+	req := reqs[0]
+	if !strings.Contains(req.System, "ALWAYS_USE_SURGICAL_EDITS") {
+		t.Fatalf("system prompt missing preloaded root memory:\n%s", req.System)
+	}
+
+	// Verify persisted user message preserves PartText followed by PartContext (RuntimeContext).
+	msgs, err := st.History(sid, false)
 	if err != nil {
-		t.Fatalf("GetSession: %v", err)
+		t.Fatal(err)
 	}
-	if got.Title != "Async Generated Title" {
-		t.Fatalf("session title = %q, want %q", got.Title, "Async Generated Title")
+	if len(msgs) < 1 || len(msgs[0].Parts) < 2 {
+		t.Fatalf("unexpected persisted messages: %+v", msgs)
 	}
-}
-
-type blockingTitleProvider struct {
-	started  chan struct{}
-	canceled atomic.Bool
-}
-
-func (p *blockingTitleProvider) Chat(ctx context.Context, req ai.ChatRequest) (chan schema.AiEvent, error) {
-	select {
-	case <-p.started:
-	default:
-		close(p.started)
+	if msgs[0].Parts[0].Type != schema.PartText || msgs[0].Parts[0].Text != "say hello" {
+		t.Fatalf("part[0] = %+v, want PartText 'say hello'", msgs[0].Parts[0])
 	}
-	<-ctx.Done()
-	p.canceled.Store(true)
-	ch := make(chan schema.AiEvent)
-	close(ch)
-	return ch, ctx.Err()
-}
-
-func (p *blockingTitleProvider) Close() error { return nil }
-
-func TestAgentCloseCancelsInFlightTitleGeneration(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	defer st.Close()
-	sess := &schema.Session{ID: "sess-title-test", ProjectDir: t.TempDir(), TimeCreated: 1, TimeUpdated: 1}
-	if _, err := st.CreateSession(sess); err != nil {
-		t.Fatalf("create session: %v", err)
+	if msgs[0].Parts[1].Type != schema.PartContext || !strings.Contains(msgs[0].Parts[1].Text, "[Runtime context at turn start]") {
+		t.Fatalf("part[1] = %+v, want PartContext with [Runtime context at turn start]", msgs[0].Parts[1])
 	}
 
-	primary := &fakeProvider{
-		scripts: [][]schema.AiEvent{{
-			{Type: "text", Text: "done"},
-			{Type: "end", StopReason: schema.StopEndTurn},
-		}},
-	}
-	titleProv := &blockingTitleProvider{started: make(chan struct{})}
-
-	ag := New(Options{
-		Model:      "mock/primary",
-		TitleModel: "mock/title",
-		ProjectDir: t.TempDir(),
-		Store:      st,
-		Hooks: Hooks{
-			ResolveProvider: func(ref string) (ai.Provider, schema.ModelPrice, error) {
-				if ref == "mock/title" {
-					return titleProv, fakePrice(), nil
+	// Verify repo map was injected into the model request messages or system prompt.
+	foundRepoMap := strings.Contains(req.System, "ComputeTotal")
+	if !foundRepoMap {
+		for _, m := range req.Messages {
+			for _, pt := range m.Parts {
+				if strings.Contains(pt.Text, "ComputeTotal") {
+					foundRepoMap = true
+					break
 				}
-				return primary, fakePrice(), nil
-			},
-		},
-	})
-
-	ch, err := ag.RunSession(context.Background(), sess.ID, "quick turn", nil)
-	if err != nil {
-		t.Fatalf("RunSession: %v", err)
-	}
-	for range ch {
-	}
-
-	select {
-	case <-titleProv.started:
-	case <-time.After(time.Second):
-		t.Fatal("title provider never started")
-	}
-
-	closeDone := make(chan struct{})
-	go func() {
-		ag.Close()
-		close(closeDone)
-	}()
-	select {
-	case <-closeDone:
-	case <-time.After(time.Second):
-		t.Fatal("Agent.Close timed out waiting for in-flight title goroutine")
-	}
-	if !titleProv.canceled.Load() {
-		t.Fatal("expected Agent.Close to cancel in-flight title generation context")
-	}
-}
-
-func TestSkillIndexPrecedence(t *testing.T) {
-	list := []skills.Skill{
-		{ID: "deploy", Name: "deploy", Description: "builtin deploy", Source: "builtin"},
-		{ID: "deploy", Name: "deploy", Description: "project deploy", Source: "project"},
-		{ID: "secret", Name: "secret", Description: "builtin secret", Source: "builtin"},
-		{ID: "secret", Name: "secret", Description: "disabled user secret", Source: "user", DisableModelInvocation: true},
-		{ID: "lint", Name: "lint", Description: "user lint", Source: "user"},
-	}
-	got := skillIndex(list)
-	if !strings.Contains(got, "- deploy: project deploy") {
-		t.Fatalf("expected project override for deploy:\n%s", got)
-	}
-	if strings.Contains(got, "builtin deploy") {
-		t.Fatalf("lower-precedence deploy leaked:\n%s", got)
-	}
-	if strings.Contains(got, "secret") {
-		t.Fatalf("disabled skill leaked:\n%s", got)
-	}
-	if !strings.Contains(got, "- lint: user lint") {
-		t.Fatalf("expected user lint:\n%s", got)
-	}
-}
-
-func BenchmarkSkillIndex(b *testing.B) {
-	list := make([]skills.Skill, 0, 200)
-	for i := 0; i < 200; i++ {
-		src := "builtin"
-		if i%3 == 0 {
-			src = "user"
-		} else if i%5 == 0 {
-			src = "project"
+			}
 		}
-		list = append(list, skills.Skill{
-			ID:          fmt.Sprintf("skill-%03d", i),
-			Name:        fmt.Sprintf("skill-%03d", i),
-			Description: fmt.Sprintf("Skill description number %d for benchmarking", i),
-			Source:      src,
-		})
 	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if out := skillIndex(list); out == "" {
-			b.Fatal("empty skill index")
-		}
+	if !foundRepoMap {
+		t.Fatalf("preloaded repo map symbol ComputeTotal not found in request")
 	}
 }

@@ -2,10 +2,12 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,7 +91,7 @@ while True:
                 "diagnostics": [{
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
                     "severity": 1,
-                    "message": f"diag from spawn={spawn_num}",
+                    "message": f"diag from spawn={spawn_num} lang={td.get('languageId', '')}",
                 }],
             },
         })
@@ -242,5 +244,299 @@ func TestManagerRepeatedCrashBackoffCap(t *testing.T) {
 	// 1 initial StartAll attempt + at most lspMaxRapidRestarts restart attempts.
 	if spawns > 1+lspMaxRapidRestarts {
 		t.Fatalf("expected <= %d total spawns due to backoff cap, got %d", 1+lspMaxRapidRestarts, spawns)
+	}
+}
+
+func TestManagerDidChangeReopensWithSavedAndInferredLanguageID(t *testing.T) {
+	py := pythonForLSPTest()
+	if _, err := exec.LookPath(py); err != nil {
+		t.Skip("python not available")
+	}
+	script := writeCrashableLSPFixture(t)
+	spawnLog := filepath.Join(t.TempDir(), "spawns.log")
+
+	m := NewManager(t.TempDir())
+	defer m.Close()
+
+	errs := m.StartAll(context.Background(), []ServerConfig{{
+		Name:    "mock",
+		Command: py,
+		Args:    []string{script},
+		Env: map[string]string{
+			"LSP_MODE":  "crash_on_save_first",
+			"SPAWN_LOG": spawnLog,
+		},
+	}})
+	if len(errs) > 0 {
+		t.Fatalf("StartAll: %v", errs)
+	}
+
+	// 1. Open custom-named file with explicit languageID, crash server, then DidChangeAll.
+	root1 := t.TempDir()
+	savedPath := filepath.Join(root1, "custom_file_no_ext")
+	savedURI := PathToURI(savedPath)
+	m.DidOpenAll(savedURI, "customlang", "v1")
+	origConn := m.Conn("mock")
+	m.DidSaveAll(savedURI)
+	waitLSPDead(t, origConn)
+
+	m.DidChangeAll(savedURI, "v2")
+	deadline := time.Now().Add(3 * time.Second)
+	var gotSaved string
+	for time.Now().Before(deadline) {
+		xml := m.GetDiagnostics(savedPath)
+		if strings.Contains(xml, "spawn=2") {
+			gotSaved = xml
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(gotSaved, "lang=customlang") {
+		t.Fatalf("reopened document lost saved languageID: got %q", gotSaved)
+	}
+
+	// 2. Crash again via a fresh manager where DidChangeAll is called without prior DidOpenAll.
+	root2 := t.TempDir()
+	m2 := NewManager(root2)
+	defer m2.Close()
+	spawnLog2 := filepath.Join(t.TempDir(), "spawns2.log")
+	errs2 := m2.StartAll(context.Background(), []ServerConfig{{
+		Name:    "mock2",
+		Command: py,
+		Args:    []string{script},
+		Env: map[string]string{
+			"LSP_MODE":  "crash_on_save_first",
+			"SPAWN_LOG": spawnLog2,
+		},
+	}})
+	if len(errs2) > 0 {
+		t.Fatalf("StartAll m2: %v", errs2)
+	}
+	crashURI := PathToURI(filepath.Join(root2, "trigger.go"))
+	m2.DidOpenAll(crashURI, "go", "package main\n")
+	origConn2 := m2.Conn("mock2")
+	m2.DidSaveAll(crashURI)
+	waitLSPDead(t, origConn2)
+
+	inferredPath := filepath.Join(root2, "handler.tsx")
+	inferredURI := PathToURI(inferredPath)
+
+	m2.DidChangeAll(inferredURI, "export const X = () => <div/>;")
+	deadline2 := time.Now().Add(3 * time.Second)
+	var gotInferred string
+	for time.Now().Before(deadline2) {
+		xml := m2.GetDiagnostics(inferredPath)
+		if strings.Contains(xml, "spawn=2") {
+			gotInferred = xml
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(gotInferred, "lang=typescriptreact") {
+		t.Fatalf("inferred languageID mismatch on DidChangeAll without prior DidOpenAll: got %q", gotInferred)
+	}
+}
+
+func TestManagerLiveConnsRestartsDeadServersConcurrently(t *testing.T) {
+	oldStart := startServerWithRoot
+	t.Cleanup(func() { startServerWithRoot = oldStart })
+
+	const startDelay = 180 * time.Millisecond
+	startServerWithRoot = func(ctx context.Context, cfg ServerConfig, root string) (*Conn, error) {
+		select {
+		case <-time.After(startDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		// Return a minimal live Conn (closed=false, readErr=nil).
+		return &Conn{cfg: cfg}, nil
+	}
+
+	m := NewManager(t.TempDir())
+	defer m.Close()
+	m.mu.Lock()
+	m.cfgs["srvA"] = ServerConfig{Name: "srvA"}
+	m.cfgs["srvB"] = ServerConfig{Name: "srvB"}
+	m.mu.Unlock()
+
+	start := time.Now()
+	live, restarted := m.liveConns()
+	elapsed := time.Since(start)
+
+	if len(live) != 2 || !restarted["srvA"] || !restarted["srvB"] {
+		t.Fatalf("expected both servers restarted, got live=%d restarted=%+v", len(live), restarted)
+	}
+	if elapsed >= 2*startDelay-30*time.Millisecond {
+		t.Fatalf("dead servers restarted sequentially (%v >= ~2*%v)", elapsed, startDelay)
+	}
+}
+
+func TestManagerCloseCancelsInFlightRestartImmediately(t *testing.T) {
+	oldStart := startServerWithRoot
+	t.Cleanup(func() { startServerWithRoot = oldStart })
+
+	started := make(chan struct{}, 1)
+	observedErr := make(chan error, 1)
+	startServerWithRoot = func(ctx context.Context, cfg ServerConfig, root string) (*Conn, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		observedErr <- ctx.Err()
+		return nil, ctx.Err()
+	}
+
+	m := NewManager(t.TempDir())
+	m.mu.Lock()
+	m.cfgs["slow"] = ServerConfig{Name: "slow"}
+	m.mu.Unlock()
+
+	type res struct {
+		conn      *Conn
+		restarted bool
+	}
+	done := make(chan res, 1)
+	go func() {
+		c, ok := m.ensureAlive("slow", nil)
+		done <- res{conn: c, restarted: ok}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for in-flight restart to enter startServerWithRoot")
+	}
+
+	closeStart := time.Now()
+	_ = m.Close()
+
+	select {
+	case r := <-done:
+		elapsed := time.Since(closeStart)
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("ensureAlive took %v after Manager.Close(), want <200ms", elapsed)
+		}
+		if r.conn != nil || r.restarted {
+			t.Fatalf("ensureAlive after Close() = (%v, %v), want (nil, false)", r.conn, r.restarted)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ensureAlive did not abort after Manager.Close()")
+	}
+
+	select {
+	case err := <-observedErr:
+		if err != context.Canceled {
+			t.Fatalf("restart context error = %v, want context.Canceled", err)
+		}
+	default:
+		t.Fatal("expected startServerWithRoot to observe context cancellation")
+	}
+
+	if got := m.Conn("slow"); got != nil {
+		t.Fatalf("Manager leaked live Conn after Close(): %v", got)
+	}
+}
+
+func TestManagerCloseCancelsInFlightStartAll(t *testing.T) {
+	oldStart := startServerWithRoot
+	t.Cleanup(func() { startServerWithRoot = oldStart })
+
+	entered := make(chan string, 2)
+	observed := make(chan error, 2)
+	startServerWithRoot = func(ctx context.Context, cfg ServerConfig, root string) (*Conn, error) {
+		entered <- cfg.Name
+		<-ctx.Done()
+		observed <- ctx.Err()
+		return nil, ctx.Err()
+	}
+
+	m := NewManager(t.TempDir())
+	callerCtx, callerCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer callerCancel()
+
+	done := make(chan map[string]error, 1)
+	go func() {
+		done <- m.StartAll(callerCtx, []ServerConfig{
+			{Name: "gopls"},
+			{Name: "rust-analyzer"},
+		})
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for StartAll to enter startServerWithRoot")
+		}
+	}
+
+	closeStart := time.Now()
+	_ = m.Close()
+
+	select {
+	case errs := <-done:
+		elapsed := time.Since(closeStart)
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("StartAll took %v after Manager.Close(), want <500ms", elapsed)
+		}
+		if len(errs) != 2 {
+			t.Fatalf("expected 2 canceled errors from StartAll, got %v", errs)
+		}
+		for name, err := range errs {
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("StartAll[%q] error = %v, want context.Canceled", name, err)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartAll did not abort after Manager.Close()")
+	}
+
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-observed:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("observed context error = %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("expected startServerWithRoot to observe context cancellation")
+		}
+	}
+}
+
+func TestManagerCloseClosesConnectionsConcurrently(t *testing.T) {
+	oldClose := closeServerConn
+	t.Cleanup(func() { closeServerConn = oldClose })
+
+	const numConns = 3
+	var active atomic.Int32
+	allEntered := make(chan struct{})
+	wantErr := errors.New("shutdown failed")
+
+	closeServerConn = func(c *Conn) error {
+		if active.Add(1) == numConns {
+			close(allEntered)
+		}
+		select {
+		case <-allEntered:
+		case <-time.After(time.Second):
+			return errors.New("timed out waiting for concurrent close (closes ran sequentially)")
+		}
+		if c.cfg.Name == "srv2" {
+			return wantErr
+		}
+		return nil
+	}
+
+	m := NewManager(t.TempDir())
+	m.mu.Lock()
+	m.conns["srv1"] = &Conn{cfg: ServerConfig{Name: "srv1"}}
+	m.conns["srv2"] = &Conn{cfg: ServerConfig{Name: "srv2"}}
+	m.conns["srv3"] = &Conn{cfg: ServerConfig{Name: "srv3"}}
+	m.mu.Unlock()
+
+	errs := m.Close()
+	if len(errs) != 1 || !errors.Is(errs["srv2"], wantErr) {
+		t.Fatalf("Close() errors = %v, want only srv2=%v", errs, wantErr)
 	}
 }

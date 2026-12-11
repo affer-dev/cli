@@ -3,13 +3,14 @@ package context
 
 import (
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/affer-dev/affer/internal/fsutil"
 )
 
 const maxMemoryFileBytes = 512 << 10 // 512 KiB
@@ -19,33 +20,16 @@ var (
 	errMemoryTooLarge   = errors.New("exceeds 512 KiB size limit")
 )
 
-// readBoundedMemoryFile opens path, verifies it is a regular file within
-// maxBytes, and reads its contents without loading unbounded data into memory.
 func readBoundedMemoryFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
 	if err != nil {
+		if errors.Is(err, fsutil.ErrNotRegularFile) {
+			return nil, errMemoryNotRegular
+		}
+		if errors.Is(err, fsutil.ErrFileTooLarge) {
+			return nil, errMemoryTooLarge
+		}
 		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errMemoryNotRegular
-	}
-	if maxBytes > 0 && info.Size() > maxBytes {
-		return nil, errMemoryTooLarge
-	}
-	if maxBytes <= 0 {
-		return io.ReadAll(f)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errMemoryTooLarge
 	}
 	return data, nil
 }
@@ -195,6 +179,45 @@ func LoadSubtree(root, touchedPath string) []MemoryFile {
 	}
 	// closest to root first
 	sort.SliceStable(out, func(i, j int) bool { return len(out[i].Path) < len(out[j].Path) })
+	return out
+}
+
+// LoadSubtreeWithProjectMemory loads subtree AFFER.md/CLAUDE.md files plus any
+// [path:<prefix>] scoped project memories matching touchedPath.
+func LoadSubtreeWithProjectMemory(root, dataDir, touchedPath string) []MemoryFile {
+	out := LoadSubtree(root, touchedPath)
+	if root == "" || strings.TrimSpace(dataDir) == "" || touchedPath == "" {
+		return out
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return out
+	}
+	target := touchedPath
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(rootAbs, target)
+	}
+	rel, err := filepath.Rel(rootAbs, target)
+	if err != nil {
+		return out
+	}
+	normRel := normalizeScopePath(rel)
+	if normRel == "" {
+		return out
+	}
+	pm := NewProjectMemoryStore(dataDir, root)
+	matched, prefixes := pm.matchedScopedEntries(normRel)
+	if len(matched) == 0 {
+		return out
+	}
+	if rendered := pm.RenderForPath(normRel); rendered != "" {
+		sort.Strings(prefixes)
+		out = append(out, MemoryFile{
+			Path:    pm.Path() + "#scope:" + strings.Join(prefixes, ","),
+			Content: rendered,
+			Source:  "subtree",
+		})
+	}
 	return out
 }
 

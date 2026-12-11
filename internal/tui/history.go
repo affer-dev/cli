@@ -6,10 +6,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/tools"
@@ -87,52 +87,7 @@ func writeHistoryFileAtomic(dir string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".prompt-history-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	keepTmp := false
-	defer func() {
-		if !keepTmp {
-			_ = os.Remove(name)
-		}
-	}()
-	if runtime.GOOS != "windows" {
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			return err
-		}
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	dst := filepath.Join(dir, "prompt-history.json")
-	if err := os.Rename(name, dst); err != nil {
-		if runtime.GOOS == "windows" {
-			bak := dst + ".bak"
-			_ = os.Remove(bak)
-			if rerr := os.Rename(dst, bak); rerr == nil {
-				if rerr2 := os.Rename(name, dst); rerr2 == nil {
-					keepTmp = true
-					_ = os.Remove(bak)
-					return nil
-				}
-				_ = os.Rename(bak, dst)
-			}
-		}
-		return err
-	}
-	keepTmp = true
-	return nil
+	return fsutil.WriteFileAtomic(filepath.Join(dir, "prompt-history.json"), data, 0o600)
 }
 
 func (m model) handleHistorySearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

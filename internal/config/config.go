@@ -98,12 +98,13 @@ func (c *Config) AgentTuning(name string) AgentConfig {
 
 // ProviderConfig is one provider endpoint definition.
 type ProviderConfig struct {
-	Type     ProviderType      `json:"type,omitempty"`
-	BaseURL  string            `json:"baseURL,omitempty"`
-	APIKey   string            `json:"apiKey,omitempty"`
-	Disabled bool              `json:"disabled,omitempty"`
-	Models   []string          `json:"models,omitempty"`
-	Headers  map[string]string `json:"headers,omitempty"` // ${VAR} expanded at resolve time
+	Type           ProviderType      `json:"type,omitempty"`
+	BaseURL        string            `json:"baseURL,omitempty"`
+	APIKey         string            `json:"apiKey,omitempty"`
+	Disabled       bool              `json:"disabled,omitempty"`
+	SupportsImages *bool             `json:"supportsImages,omitempty"`
+	Models         []string          `json:"models,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"` // ${VAR} expanded at resolve time
 }
 
 // ResolveHeaders returns headers with ${VAR} references expanded from

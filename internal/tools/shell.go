@@ -149,22 +149,13 @@ func (t *ShellTable) pruneExpiredLocked(excludeID string) {
 
 func registerBash(r *Registry) {
 	r.add(Def{
-		Name: "bash",
-		Description: "Execute a Bash command, using Git Bash on Windows (not PowerShell or cmd.exe). " +
-			"Quote paths containing spaces; on Windows use forward-slash paths such as C:/project or /c/project. " +
-			"The working directory persists across calls after cd (even if a later command fails). " +
-			"Defaults & timeouts: default timeout is 60s (60000 ms); maximum is 600s (600000 ms); timeouts and cancellations kill the entire process group. " +
-			"Output & backpressure: verbose passing test/build output (>20 lines or >2048 bytes) is compacted into a summary with a saved full-log path; " +
-			"failing output (>11,500 bytes) prioritizes failure diagnostics while saving the full log; any result above 11,500 bytes is shortened with a saved-output path for read. " +
-			"Foreground capture keeps at most 5 MiB (4 MiB head + 1 MiB tail), so redirect larger output to a file. " +
-			"Prefer read/grep/glob/ls for file discovery and reading, and edit/patch for file modifications—reserve bash for builds, tests, git, and runtime commands. " +
-			"For long-running commands, set run_in_background=true and poll bash_output with the returned shell_id (stop with kill_shell). " +
-			"Banned network commands are refused. Check exit status before claiming success.",
+		Name:        "bash",
+		Description: "Run a Bash command (Git Bash on Windows; cwd persists across calls; timeout 60s default, 600s max). Prefer read/grep/glob/ls and edit/patch for files; reserve bash for builds, tests, git, and runtime commands. Large output spills to a readable log.",
 		Params: objSchema(map[string]any{
-			"command":           strP("The Bash command to execute."),
-			"timeout":           map[string]any{"type": "integer", "description": "Optional timeout in milliseconds (alias: timeout_ms). Default: 60000 (60s); max: 600000 (600s)."},
-			"run_in_background": map[string]any{"type": "boolean", "description": "Run the command detached in the background and return a shell_id for bash_output / kill_shell. Default: false."},
-			"description":       strP("Brief 3-8 word summary of what this command does."),
+			"command":           strP("Bash command to run"),
+			"timeout":           map[string]any{"type": "integer", "description": "Timeout ms (default 60000, max 600000)"},
+			"run_in_background": map[string]any{"type": "boolean", "description": "Run detached and return shell_id (default false)"},
+			"description":       strP("Short 3-8 word summary"),
 		}, "command"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx.Shells == nil {
@@ -213,6 +204,7 @@ func shellCommand(ctx *Context, command string) (*preparedShellCmd, error) {
 		Command:   command,
 	}
 	if ctx != nil {
+		spec.Dir = ctx.currentDir()
 		spec.ShellArgs = ctx.ShellArgs
 		spec.Sandbox = ctx.Sandbox
 		spec.SandboxMode = ctx.SandboxMode
@@ -504,12 +496,10 @@ func runBackground(ctx *Context, command string) Result {
 
 func registerBashOutput(r *Registry) {
 	r.add(Def{
-		Name: "bash_output",
-		Description: "Read incremental stdout/stderr from a background shell started with bash(run_in_background=true), " +
-			"along with its status (running or exited with exit code). " +
-			"Returns only new output since the last read; exited shells are retained for 5 minutes (256 KiB ring buffer).",
+		Name:        "bash_output",
+		Description: "Read new stdout/stderr and status from a background shell.",
 		Params: objSchema(map[string]any{
-			"shell_id": strP("The shell_id returned by bash when started with run_in_background=true."),
+			"shell_id": strP("Background shell_id"),
 		}, "shell_id"),
 	}, func(ctx *Context, args map[string]any) Result {
 		id := argStr(args, "shell_id")
@@ -540,11 +530,10 @@ func registerBashOutput(r *Registry) {
 
 func registerKillShell(r *Registry) {
 	r.add(Def{
-		Name: "kill_shell",
-		Description: "Terminate a background shell's entire process group and remove it from the shell table. " +
-			"Use to stop long-running servers, watchers, or stuck background commands.",
+		Name:        "kill_shell",
+		Description: "Terminate a background shell process group.",
 		Params: objSchema(map[string]any{
-			"shell_id": strP("The shell_id of the background shell to terminate."),
+			"shell_id": strP("Background shell_id"),
 		}, "shell_id"),
 	}, func(ctx *Context, args map[string]any) Result {
 		id := argStr(args, "shell_id")
@@ -552,17 +541,21 @@ func registerKillShell(r *Registry) {
 			return Result{IsErr: true, Output: "no background shells"}
 		}
 		ctx.Shells.mu.Lock()
-		defer ctx.Shells.mu.Unlock()
 		ctx.Shells.pruneExpiredLocked(id)
 		e, ok := ctx.Shells.shells[id]
 		if !ok {
+			ctx.Shells.mu.Unlock()
 			return Result{IsErr: true, Output: "unknown shell " + id}
 		}
-		e.pg.Kill(e.cmd)
-		if e.finish != nil {
-			e.finish()
-		}
+		pg, cmd, finish := e.pg, e.cmd, e.finish
 		delete(ctx.Shells.shells, id)
+		ctx.Shells.mu.Unlock()
+		if pg != nil {
+			pg.Kill(cmd)
+		}
+		if finish != nil {
+			finish()
+		}
 		return Result{Output: "killed " + id}
 	})
 }
@@ -578,6 +571,9 @@ var bannedDefault = []string{"curl", "wget", "nc", "ncat", "netcat", "telnet", "
 
 // checkBannedRe strips FD duplications like 2>&1 — but never >&file.
 var fdDupRe = regexp.MustCompile(`\d*>\s*&\s*\d+|\d*<\s*&\s*\d+`)
+
+// devNullRedirRe strips benign redirections to /dev/null before injection scanning.
+var devNullRedirRe = regexp.MustCompile(`(?:^|[ \t])[012]?>[ \t]*/dev/null(?:[ \t]|$)`)
 
 // stripFDRedup removes only true FD duplications (2>&1, 1>&2) so plain
 // redirections stay visible to banned/injection scanners.
@@ -609,7 +605,7 @@ func CheckBannedCommand(command string, banned []string) string {
 // True FD duplications (2>&1) are NOT injection; >& file IS.
 func HasBashInjection(command string) bool {
 	s := stripFDRedup(command)
-	s = regexp.MustCompile(`(?:^|[ \t])[012]?>[ \t]*/dev/null(?:[ \t]|$)`).ReplaceAllString(s, " ")
+	s = devNullRedirRe.ReplaceAllString(s, " ")
 	var inS, inD bool
 	for i := 0; i < len(s); i++ {
 		c := s[i]

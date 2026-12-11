@@ -20,7 +20,7 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 
 	th := NewTheme(builtinPalettes["affer"], false)
 	wantWarning := th.Warning.Render("⚠ bypass permissions on")
-	wantAccentTop := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Accent)).Render("╭"), "\x1b[0m")
+	wantAccentTop := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Accent)).Render("┌"), "\x1b[0m")
 	wantBlue := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Tool)).Render("Tips"), "Tips\x1b[0m")
 
 	for _, tc := range []struct {
@@ -29,6 +29,7 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 	}{
 		{"wide_160x45", 160, 45},
 		{"compact_80x24", 80, 24},
+		{"narrow_64x24", 64, 24},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := &App{
@@ -72,31 +73,37 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 			footerIdx := len(lines) - 1
 			for i, ln := range lines {
 				plain := ansi.Strip(ln)
-				if topBannerIdx < 0 && strings.Contains(plain, "╭─ affer") {
+				if topBannerIdx < 0 && strings.Contains(plain, "┌─ affer") {
 					topBannerIdx = i
 				}
-				if strings.Contains(plain, "context ") && strings.Contains(plain, "● ") {
+				if strings.Contains(plain, "context ") {
 					statusIdx = i
 				}
 			}
-			if topBannerIdx <= 0 {
+			if tc.w >= 80 && topBannerIdx <= 0 {
 				t.Fatalf("expected top banner vertically padded above row 0, got topBannerIdx=%d\n%s", topBannerIdx, ansi.Strip(out))
 			}
 			if statusIdx < 0 {
-				t.Fatalf("expected context meter and ● model on the EXACT same row:\n%s", ansi.Strip(out))
+				t.Fatalf("expected context meter row above input box:\n%s", ansi.Strip(out))
 			}
 
-			// Ensure /model does not appear above the input box (no duplicate /model hint).
+			// Top status row above input box is strictly for context meter (no model or duplicate hints).
 			statusPlain := ansi.Strip(lines[statusIdx])
-			if strings.Contains(statusPlain, "/model") || strings.Contains(statusPlain, "ctrl+p") {
-				t.Fatalf("duplicate /model or ctrl+p hint found in status row above input: %q", statusPlain)
+			if strings.Contains(statusPlain, "● ") || strings.Contains(statusPlain, "/model") || strings.Contains(statusPlain, "ctrl+p") {
+				t.Fatalf("unexpected model or hint in context row above input: %q", statusPlain)
 			}
 
-			// Bottom footer is one scannable line with bypass permissions warning + key hints.
+			// Bottom footer is one scannable line with bypass permissions warning, key hints, and right-aligned ● model.
 			footerPlain := ansi.Strip(lines[footerIdx])
-			for _, want := range []string{"⚠ bypass permissions on", "shift+tab", "/help", "ctrl+p"} {
-				if !strings.Contains(footerPlain, want) {
-					t.Errorf("footer missing %q in %q", want, footerPlain)
+			if !strings.Contains(footerPlain, "⚠ bypass permissions on") {
+				t.Errorf("footer missing bypass warning in %q", footerPlain)
+			}
+			if !strings.Contains(footerPlain, "● ") {
+				t.Errorf("footer missing active model indicator ● on bottom row: %q", footerPlain)
+			}
+			if tc.w >= 100 {
+				if !strings.Contains(footerPlain, "(shift+tab │ /help │ ctrl+p)") {
+					t.Errorf("wide footer missing full closed hints '(shift+tab │ /help │ ctrl+p)' in %q", footerPlain)
 				}
 			}
 
@@ -123,7 +130,7 @@ func TestComposerUnfocusedBorderAndPopupNoBackgroundBleed(t *testing.T) {
 	defer lipgloss.SetColorProfile(prevProfile)
 
 	th := NewTheme(builtinPalettes["affer"], false)
-	wantMutedTop := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Border)).Render("╭"), "\x1b[0m")
+	wantMutedTop := strings.TrimSuffix(lipgloss.NewStyle().Foreground(lipgloss.Color(th.Palette.Border)).Render("┌"), "\x1b[0m")
 
 	// Unfocused composer should use muted Border (#3A3F4B), not accent.
 	unfocused := renderComposer("", 0, th, 80, "openrouter/test", "auto", true, false, false, "", "context 0 tokens · $0.0000")
@@ -156,7 +163,7 @@ func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	th := NewTheme(builtinPalettes["affer"], true)
 	out := RenderBanner(BannerInfo{
 		AppName: "afference",
-		Version: "0.1-beta",
+		Version: "0.1",
 		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/ernie-5.5-flash-preview:free",
 		Cwd:     `C:\Users\devuser`,
@@ -184,5 +191,50 @@ func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	}
 	if fmt.Sprintf("%q", rightCols) != fmt.Sprintf("%q", want) {
 		t.Fatalf("right column rhythm mismatch:\ngot:  %q\nwant: %q", rightCols, want)
+	}
+}
+
+func TestFoldedWriteAndDiffPreviewFormatting(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	theme := GetTheme("affer")
+
+	for name, pal := range builtinPalettes {
+		if pal.DiffAdd == "23" || pal.DiffDel == "52" {
+			t.Fatalf("palette %q still uses harsh 256-color diff tints (%s/%s)", name, pal.DiffAdd, pal.DiffDel)
+		}
+	}
+
+	const width = 50
+	wrow := &ToolRow{
+		Tool:    "write",
+		Summary: "src/main.go",
+		Preview: []string{
+			"package main",
+			strings.Repeat("x", 120),
+		},
+	}
+	wout := ansi.Strip(renderFoldedWrite(wrow, theme, width))
+	if strings.Contains(wout, "┌ src/main.go") {
+		t.Fatalf("renderFoldedWrite repeated file path header:\n%s", wout)
+	}
+	if !strings.Contains(wout, "  1 + package main") {
+		t.Fatalf("renderFoldedWrite missing line-numbered gutter:\n%s", wout)
+	}
+	for i, line := range strings.Split(wout, "\n") {
+		if w := ansi.StringWidth(line); w > width {
+			t.Fatalf("write preview line %d width %d > %d: %q", i, w, width, line)
+		}
+	}
+
+	drow := &ToolRow{
+		Tool:       "edit",
+		DiffPath:   "src/main.go",
+		FullResult: "@@ -1,2 +1,2 @@\n-old " + strings.Repeat("a", 100) + "\n+new " + strings.Repeat("b", 100) + "\n",
+	}
+	dout := ansi.Strip(renderFoldedDiff(drow, theme, width))
+	for i, line := range strings.Split(dout, "\n") {
+		if w := ansi.StringWidth(line); w > width {
+			t.Fatalf("diff preview line %d width %d > %d: %q", i, w, width, line)
+		}
 	}
 }

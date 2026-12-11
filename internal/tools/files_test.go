@@ -145,7 +145,7 @@ func TestSimilarFilesCappedAndDeterministic(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := similarFiles(filepath.Join(dir, "target_missing.go"))
+	got := similarFiles(nil, filepath.Join(dir, "target_missing.go"))
 	want := "\nDid you mean: target_00.go, target_01.go, target_02.go, target_03.go, target_04.go, target_05.go, target_06.go, target_07.go, ... (+42 more)?"
 	if got != want {
 		t.Fatalf("similarFiles:\n got: %q\nwant: %q", got, want)
@@ -216,4 +216,193 @@ func TestUnifiedDiffTruncationNoPhantomEmptyLine(t *testing.T) {
 	if lastLine == "+" || lastLine == "-" || lastLine == " " {
 		t.Fatalf("phantom bare diff line %q emitted right before truncation marker", lastLine)
 	}
+}
+
+func TestReadAndLsWorkspaceAwarePathSuggestions(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg", "math"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "calculator.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkg", "math", "calc.go"), []byte("package math\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	ctx := &Context{Root: root}
+
+	t.Run("missing_file_different_prefix_lists_available_siblings", func(t *testing.T) {
+		res := reg.Run(ctx, "read", `{"path":"zzz_missing.go"}`)
+		if !res.IsErr {
+			t.Fatalf("expected error for missing file")
+		}
+		if !strings.Contains(res.Output, "Available in .:") || !strings.Contains(res.Output, "calculator.go") || !strings.Contains(res.Output, "pkg/") {
+			t.Fatalf("expected sibling listing in read error, got:\n%s", res.Output)
+		}
+	})
+
+	t.Run("missing_file_wrong_subdir_finds_real_workspace_file", func(t *testing.T) {
+		res := reg.Run(ctx, "read", `{"path":"src/calc.go"}`)
+		if !res.IsErr {
+			t.Fatalf("expected error for wrong subdir")
+		}
+		if !strings.Contains(res.Output, "Did you mean: pkg/math/calc.go?") {
+			t.Fatalf("expected workspace basename match in read error, got:\n%s", res.Output)
+		}
+		if !strings.Contains(res.Output, "Available in .:") {
+			t.Fatalf("expected nearest ancestor preview in read error, got:\n%s", res.Output)
+		}
+	})
+
+	t.Run("ls_missing_subdir_suggests_nearest_ancestor", func(t *testing.T) {
+		res := reg.Run(ctx, "ls", `{"path":"src/nonexistent"}`)
+		if !res.IsErr {
+			t.Fatalf("expected error for missing ls dir")
+		}
+		if !strings.Contains(res.Output, "Available in .:") || !strings.Contains(res.Output, "pkg/") {
+			t.Fatalf("expected nearest ancestor suggestions in ls error, got:\n%s", res.Output)
+		}
+	})
+}
+
+func TestEditNotFoundErrorConditionalReReadWording(t *testing.T) {
+	orig := "package demo\n\nfunc computeTotal(x int) int {\n\treturn x + 1\n}\n"
+
+	withCtx := editNotFoundError("demo.go", orig, "func computeTotl(x int) int {")
+	if !strings.Contains(withCtx, "copy the exact text from the context below") {
+		t.Fatalf("expected direct-copy guidance when closest context exists:\n%s", withCtx)
+	}
+	if strings.Contains(withCtx, "re-read the target lines") {
+		t.Fatalf("should not nudge re-read when closest context is shown:\n%s", withCtx)
+	}
+
+	withoutCtx := editNotFoundError("demo.go", orig, "zzz_completely_unrelated_xyz_999")
+	if !strings.Contains(withoutCtx, "re-read the target lines") {
+		t.Fatalf("expected re-read guidance when no closest context is found:\n%s", withoutCtx)
+	}
+}
+
+func TestEditSafeFallbackMatching(t *testing.T) {
+	t.Run("strip_line_number_prefixes_old_only_and_both", func(t *testing.T) {
+		ctx, dir := newTestCtx(t)
+		p := filepath.Join(dir, "calc.go")
+		orig := "package calc\n\nfunc Add(a, b int) int {\n\treturn a + b + 1\n}\n"
+		if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if res := run(t, ctx, "read", `{"path":"calc.go"}`); res.IsErr {
+			t.Fatalf("read: %s", res.Output)
+		}
+
+		// oldText copied with `read` line-number prefixes; newText clean.
+		res := run(t, ctx, "edit", `{"path":"calc.go","oldText":"     3\tfunc Add(a, b int) int {\n     4\t\treturn a + b + 1\n     5\t}","newText":"func Add(a, b int) int {\n\treturn a + b\n}"}`)
+		if res.IsErr {
+			t.Fatalf("edit with line-number oldText failed: %s", res.Output)
+		}
+		if !strings.Contains(res.Output, "[matched after stripping line-number prefixes]") {
+			t.Fatalf("expected prefix-strip note in output: %s", res.Output)
+		}
+		got, _ := os.ReadFile(p)
+		if !strings.Contains(string(got), "\treturn a + b\n") || strings.Contains(string(got), "     4\t") {
+			t.Fatalf("unexpected file content:\n%s", string(got))
+		}
+
+		// Both oldText and newText carry line-number prefixes.
+		res2 := run(t, ctx, "edit", `{"path":"calc.go","oldText":"     4\t\treturn a + b","newText":"     4\t\treturn a + b + 2"}`)
+		if res2.IsErr {
+			t.Fatalf("edit with line-number oldText+newText failed: %s", res2.Output)
+		}
+		got2, _ := os.ReadFile(p)
+		if !strings.Contains(string(got2), "\treturn a + b + 2\n") || strings.Contains(string(got2), "     4\t") {
+			t.Fatalf("line-number prefix leaked into newText:\n%s", string(got2))
+		}
+	})
+
+	t.Run("trailing_whitespace_mismatch", func(t *testing.T) {
+		ctx, dir := newTestCtx(t)
+		p := filepath.Join(dir, "trail.go")
+		orig := "package trail\n\nfunc F() int {   \n\treturn 1  \n}\n"
+		if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = run(t, ctx, "read", `{"path":"trail.go"}`)
+
+		res := run(t, ctx, "edit", `{"path":"trail.go","oldText":"func F() int {\n\treturn 1\n}","newText":"func F() int {\n\treturn 2\n}"}`)
+		if res.IsErr {
+			t.Fatalf("trailing whitespace fallback failed: %s", res.Output)
+		}
+		if !strings.Contains(res.Output, "[matched with whitespace normalization]") {
+			t.Fatalf("expected whitespace normalization note: %s", res.Output)
+		}
+		got, _ := os.ReadFile(p)
+		if !strings.Contains(string(got), "\treturn 2\n") {
+			t.Fatalf("unexpected file content:\n%s", string(got))
+		}
+	})
+
+	t.Run("tab_vs_space_indentation_preserved_and_crlf", func(t *testing.T) {
+		ctx, dir := newTestCtx(t)
+		p := filepath.Join(dir, "indent.go")
+		orig := "package indent\r\n\r\nfunc Work(x int) int {\r\n\tv := x + 1\r\n\treturn v\r\n}\r\n"
+		if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = run(t, ctx, "read", `{"path":"indent.go"}`)
+
+		// Model used 4 spaces instead of tabs.
+		res := run(t, ctx, "edit", `{"path":"indent.go","oldText":"    v := x + 1\n    return v","newText":"    v := x * 2\n    return v"}`)
+		if res.IsErr {
+			t.Fatalf("indentation fallback failed: %s", res.Output)
+		}
+		if !strings.Contains(res.Output, "[matched with whitespace normalization]") {
+			t.Fatalf("expected whitespace normalization note: %s", res.Output)
+		}
+		gotBytes, _ := os.ReadFile(p)
+		got := string(gotBytes)
+		want := "package indent\r\n\r\nfunc Work(x int) int {\r\n\tv := x * 2\r\n\treturn v\r\n}\r\n"
+		if got != want {
+			t.Fatalf("file content mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("ambiguous_normalized_match_rejected", func(t *testing.T) {
+		ctx, dir := newTestCtx(t)
+		p := filepath.Join(dir, "dup.go")
+		orig := "package dup\n\nfunc A() int {\n\treturn 1\n}\n\nfunc B() int {\n\treturn 1\n}\n"
+		if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = run(t, ctx, "read", `{"path":"dup.go"}`)
+
+		res := run(t, ctx, "edit", `{"path":"dup.go","oldText":"    return 1","newText":"    return 2"}`)
+		if !res.IsErr {
+			t.Fatalf("expected ambiguity error, got ok: %s", res.Output)
+		}
+		if !strings.Contains(res.Output, "matches 2 times after whitespace normalization") {
+			t.Fatalf("unexpected error message: %s", res.Output)
+		}
+		got, _ := os.ReadFile(p)
+		if string(got) != orig {
+			t.Fatalf("file was modified despite ambiguity error")
+		}
+	})
+
+	t.Run("genuine_mismatch_falls_back_to_editNotFoundError", func(t *testing.T) {
+		ctx, dir := newTestCtx(t)
+		p := filepath.Join(dir, "miss.go")
+		orig := "package miss\n\nfunc Real() int { return 1 }\n"
+		if err := os.WriteFile(p, []byte(orig), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = run(t, ctx, "read", `{"path":"miss.go"}`)
+
+		res := run(t, ctx, "edit", `{"path":"miss.go","oldText":"func DoesNotExist() int { return 99 }","newText":"func X() {}"}`)
+		if !res.IsErr || !strings.Contains(res.Output, "oldText not found") {
+			t.Fatalf("expected editNotFoundError, got: %+v", res)
+		}
+	})
 }

@@ -90,11 +90,11 @@ func closestContext(text, needle string) string {
 	if bestScore <= 0 {
 		return ""
 	}
-	lead := max(1, min(anchorOffset, 3))
+	lead := max(4, min(anchorOffset+1, 4))
 	start := max(0, best-lead)
-	end := min(len(lines), best+3)
+	end := min(len(lines), best+5)
 	var out strings.Builder
-	fmt.Fprintf(&out, "\nClosest context near line %d (re-read before retrying):\n", best+1)
+	fmt.Fprintf(&out, "\nClosest context near line %d (copy exact lines below without line-number prefixes):\n", best+1)
 	for i := start; i < end; i++ {
 		fmt.Fprintf(&out, "%6d\t%s\n", i+1, utf8Prefix(lines[i], 300))
 	}

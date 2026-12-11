@@ -261,7 +261,7 @@ func (v *validator) checkProviders(root *schema.Node) {
 		if p == nil {
 			continue
 		}
-		v.rejectUnknown(p, pp, "type", "baseURL", "apiKey", "disabled", "models", "headers")
+		v.rejectUnknown(p, pp, "type", "baseURL", "apiKey", "disabled", "supportsImages", "models", "headers")
 		if t, ok := p.Props["type"]; ok {
 			if t.Kind != schema.KindString {
 				v.ve.add(v.file, v.keyNode(p, "type"), pp+".type", "must be a string")
@@ -277,6 +277,9 @@ func (v *validator) checkProviders(root *schema.Node) {
 		}
 		if d, ok := p.Props["disabled"]; ok && d.Kind != schema.KindBool {
 			v.ve.add(v.file, v.keyNode(p, "disabled"), pp+".disabled", "must be a boolean")
+		}
+		if si, ok := p.Props["supportsImages"]; ok && si.Kind != schema.KindBool {
+			v.ve.add(v.file, v.keyNode(p, "supportsImages"), pp+".supportsImages", "must be a boolean")
 		}
 		if m, ok := p.Props["models"]; ok {
 			v.checkStringsAt(m, pp+".models", v.keyNode(p, "models"))
@@ -694,6 +697,9 @@ func decodeProvider(n *schema.Node) *ProviderConfig {
 			p.APIKey = c.Str
 		case "disabled":
 			p.Disabled = c.Bool
+		case "supportsImages":
+			b := c.Bool
+			p.SupportsImages = &b
 		case "models":
 			p.Models = nodeStrings(c)
 		case "headers":

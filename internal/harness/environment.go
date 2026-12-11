@@ -10,9 +10,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/fsutil"
 )
 
-const gitStatusCacheTTL = 10 * time.Second
+const (
+	gitStatusCacheTTL    = 10 * time.Second
+	gitStatusUnavailable = "Git status: unavailable (not a repository, git unavailable, or status timed out)."
+)
 
 type fileSig struct {
 	exists bool
@@ -51,6 +56,9 @@ func InvalidateGitStatusCache(root string) {
 // RuntimeContext records a bounded environment snapshot once per user turn.
 // Keep dynamic data separate from the versioned, cacheable harness defaults.
 func RuntimeContext(ctx context.Context, root, cwd string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	shell := "Bash"
 	if runtime.GOOS == "windows" {
 		shell = "Git Bash (Bash syntax, not PowerShell or cmd.exe)"
@@ -65,13 +73,26 @@ func RuntimeContext(ctx context.Context, root, cwd string) string {
 }
 
 func cachedGitStatus(ctx context.Context, root string, now time.Time) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return gitStatusUnavailable
+	}
 	key := filepath.Clean(root)
 	gitDir := findGitDir(key)
-	var headSig, indexSig fileSig
-	if gitDir != "" {
-		headSig = statFileSig(filepath.Join(gitDir, "HEAD"))
-		indexSig = statFileSig(filepath.Join(gitDir, "index"))
+	if gitDir == "" {
+		gitCacheMu.Lock()
+		gitCacheEntries[key] = gitStatusCacheEntry{
+			suffix:     gitStatusUnavailable,
+			capturedAt: now,
+			gitDir:     "",
+		}
+		gitCacheMu.Unlock()
+		return gitStatusUnavailable
 	}
+	headSig := statFileSig(filepath.Join(gitDir, "HEAD"))
+	indexSig := statFileSig(filepath.Join(gitDir, "index"))
 
 	gitCacheMu.Lock()
 	if entry, ok := gitCacheEntries[key]; ok {
@@ -86,6 +107,9 @@ func cachedGitStatus(ctx context.Context, root string, now time.Time) string {
 	gitCacheMu.Unlock()
 
 	suffix := gitStatusRunner(ctx, key)
+	if ctx.Err() != nil {
+		return suffix
+	}
 
 	gitCacheMu.Lock()
 	gitCacheEntries[key] = gitStatusCacheEntry{
@@ -100,6 +124,12 @@ func cachedGitStatus(ctx context.Context, root string, now time.Time) string {
 }
 
 func runGitStatus(ctx context.Context, root string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return gitStatusUnavailable
+	}
 	gitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(gitCtx, "git", "--no-optional-locks", "status", "--short", "--branch", "--untracked-files=normal", "--", ".")
@@ -107,7 +137,7 @@ func runGitStatus(ctx context.Context, root string) string {
 	var out snapshotBuffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return "Git status: unavailable (not a repository, git unavailable, or status timed out)."
+		return gitStatusUnavailable
 	}
 	text := "Git status (snapshot; recheck before committing):\n" + strings.ToValidUTF8(out.String(), "\uFFFD")
 	if out.truncated {
@@ -131,6 +161,7 @@ func statFileSig(path string) fileSig {
 // findGitDir locates the .git directory for dir (walking ancestors and
 // resolving worktree .git pointer files) without spawning git.
 func findGitDir(dir string) string {
+	const maxDotGitFileBytes = 64 << 10
 	cur := filepath.Clean(dir)
 	for {
 		dotGit := filepath.Join(cur, ".git")
@@ -139,7 +170,7 @@ func findGitDir(dir string) string {
 			if info.IsDir() {
 				return dotGit
 			}
-			data, rerr := os.ReadFile(dotGit)
+			data, _, rerr := fsutil.ReadBoundedRegularFile(dotGit, maxDotGitFileBytes)
 			if rerr == nil {
 				line := strings.TrimSpace(string(data))
 				if strings.HasPrefix(line, "gitdir:") {

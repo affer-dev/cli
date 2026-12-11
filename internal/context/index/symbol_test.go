@@ -103,3 +103,45 @@ func BenchmarkLookupSymbolWarmCache(b *testing.B) {
 		}
 	}
 }
+
+func TestLookupSymbolPythonClassMethods(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	writeFixtureFile(t, filepath.Join(root, "pkg", "client.py"), `class MyClass:
+    @classmethod
+    def fetch(cls, url):
+        def inner_helper():
+            return url
+        return inner_helper()
+
+    async def run(self):
+        return True
+`)
+	writeFixtureFile(t, filepath.Join(root, "pkg", "caller.py"), `from pkg.client import MyClass
+
+def main():
+    return MyClass.fetch("https://example.com")
+`)
+
+	opts := Options{Root: root, DataDir: dataDir}
+
+	resExact, err := LookupSymbol(context.Background(), opts, "MyClass.fetch")
+	if err != nil {
+		t.Fatalf("LookupSymbol(MyClass.fetch): %v", err)
+	}
+	if len(resExact.Matches) == 0 || resExact.Matches[0].Symbol.Name != "MyClass.fetch" || resExact.Matches[0].Symbol.Kind != "method" {
+		t.Fatalf("LookupSymbol(MyClass.fetch) = %+v, want method MyClass.fetch", resExact.Matches)
+	}
+
+	resShort, err := LookupSymbol(context.Background(), opts, "fetch")
+	if err != nil {
+		t.Fatalf("LookupSymbol(fetch): %v", err)
+	}
+	if len(resShort.Matches) == 0 || resShort.Matches[0].Symbol.Name != "MyClass.fetch" {
+		t.Fatalf("LookupSymbol(fetch) = %+v, want MyClass.fetch", resShort.Matches)
+	}
+	if !strings.Contains(resShort.Rendered, "pkg/caller.py") {
+		t.Errorf("expected pkg/caller.py as referencing file for fetch:\n%s", resShort.Rendered)
+	}
+}

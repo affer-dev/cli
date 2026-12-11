@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -169,5 +170,66 @@ func TestSetInFilePreservesUTF8AndComments(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("updated file missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestLoadRejectsOversizedConfigFile(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AFFER_CONFIG", "")
+	dir := t.TempDir()
+
+	cfgPath := filepath.Join(dir, "affer.json")
+	f, err := os.Create(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxConfigFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	_, err = Load(Options{Dir: dir})
+	if err == nil {
+		t.Fatalf("expected error loading oversized project affer.json")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected ValidationError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), ":1:1: $:") {
+		t.Fatalf("unexpected error for oversized config: %v", err)
+	}
+}
+
+func TestLoadRejectsNonRegularConfigPath(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("AFFER_CONFIG", "")
+
+	// 1. Project affer.json is a directory (non-regular file).
+	projDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projDir, "affer.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(Options{Dir: projDir})
+	if err == nil {
+		t.Fatalf("expected error when project affer.json is a directory")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected ValidationError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected regular-file error for project affer.json dir, got: %v", err)
+	}
+
+	// 2. Explicit --config ExtraPath pointing to a directory.
+	extraDir := t.TempDir()
+	_, err = Load(Options{Dir: t.TempDir(), ExtraPath: extraDir})
+	if err == nil {
+		t.Fatalf("expected error when ExtraPath is a directory")
+	}
+	if !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected regular-file error for ExtraPath dir, got: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"os/exec"
@@ -383,21 +384,24 @@ func TestReadSystemClipboardAdapters(t *testing.T) {
 }
 
 func TestReadSystemClipboardTextFallbackAndFailures(t *testing.T) {
+	t.Setenv("WSL_DISTRO_NAME", "")
+	t.Setenv("WSL_INTEROP", "")
 	for _, tc := range []struct {
-		goos    string
-		wayland bool
-		command string
-		args    []string
+		goos      string
+		wayland   bool
+		command   string
+		args      []string
+		imgChecks int
 	}{
-		{"darwin", false, "pbpaste", nil},
-		{"linux", false, "xclip", []string{"-selection", "clipboard", "-out", "-target", "UTF8_STRING"}},
-		{"linux", true, "wl-paste", []string{"--no-newline", "--type", "text"}},
+		{"darwin", false, "pbpaste", nil, 2},
+		{"linux", false, "xclip", []string{"-selection", "clipboard", "-out", "-target", "UTF8_STRING"}, 1},
+		{"linux", true, "wl-paste", []string{"--no-newline", "--type", "text"}, 1},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			calls := 0
 			got, err := readSystemClipboard(context.Background(), tc.goos, tc.wayland, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
 				calls++
-				if calls == 1 {
+				if calls <= tc.imgChecks {
 					return nil, errors.New("no image format")
 				}
 				if name != tc.command || !reflect.DeepEqual(args, tc.args) {
@@ -405,7 +409,7 @@ func TestReadSystemClipboardTextFallbackAndFailures(t *testing.T) {
 				}
 				return []byte("text\n界"), nil
 			})
-			if err != nil || got.Text != "text\n界" || calls != 2 {
+			if err != nil || got.Text != "text\n界" || calls != tc.imgChecks+1 {
 				t.Fatalf("text fallback: %+v %v calls=%d", got, err, calls)
 			}
 		})
@@ -416,7 +420,11 @@ func TestReadSystemClipboardTextFallbackAndFailures(t *testing.T) {
 			calls++
 			return nil, failure
 		})
-		if err == nil || calls > 2 || failure != context.DeadlineExceeded && calls != 1 {
+		wantMax := 1
+		if failure == exec.ErrNotFound || failure == context.DeadlineExceeded {
+			wantMax = 2
+		}
+		if err == nil || calls > wantMax {
 			t.Fatalf("helper failure swallowed: %v got=%v calls=%d", failure, err, calls)
 		}
 	}
@@ -570,5 +578,198 @@ func TestWriteClipboardCommandArgs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPasteCollapseThresholdsAndBracketedPaste(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+
+	// Small paste is inserted verbatim.
+	m.insertPastedText("line1\nline2\nline3")
+	if app.Input != "line1\nline2\nline3" || len(m.pastedBlocks) != 0 {
+		t.Fatalf("small paste collapsed unexpectedly: %q blocks=%v", app.Input, m.pastedBlocks)
+	}
+	m.setInput("", 0)
+
+	// 320-line paste via insertPastedText collapses to [Pasted text #1 +320 lines].
+	bigLines := strings.Repeat("code line\n", 320) + "last"
+	m.insertPastedText(bigLines)
+	wantToken1 := "[Pasted text #1 +320 lines]"
+	if app.Input != wantToken1 {
+		t.Fatalf("multi-line paste token = %q, want %q", app.Input, wantToken1)
+	}
+	if m.pastedBlocks[wantToken1] != bigLines {
+		t.Fatalf("stored paste block mismatch")
+	}
+
+	// Single 1500-char line via bracketed paste collapses to [Pasted text #2 +1500 chars].
+	longLine := strings.Repeat("a", 1500)
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(longLine), Paste: true})
+	m = next.(model)
+	wantToken2 := "[Pasted text #2 +1500 chars]"
+	if app.Input != wantToken1+wantToken2 {
+		t.Fatalf("bracketed paste draft = %q, want %q", app.Input, wantToken1+wantToken2)
+	}
+	if m.pastedBlocks[wantToken2] != longLine {
+		t.Fatalf("stored bracketed paste block mismatch")
+	}
+}
+
+func TestExpandPastedBlocksNoDoubleExpansion(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+
+	// Paste #1 literally contains the token string of Paste #2.
+	p1 := "header\n[Pasted text #2 +10 lines]\n" + strings.Repeat("row\n", 9) + "end1"
+	p2 := strings.Repeat("second\n", 10) + "end2"
+
+	m.insertPastedText(p1)
+	m.setInput(app.Input+" ", len([]rune(app.Input))+1)
+	m.insertPastedText(p2)
+
+	expanded := m.expandPastedBlocks(app.Input)
+	want := p1 + " " + p2
+	if expanded != want {
+		t.Fatalf("expanded mismatch (possible double expansion):\ngot:  %q\nwant: %q", expanded, want)
+	}
+}
+
+func TestPasteChipAtomicBackspaceAndDelete(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+
+	big := strings.Repeat("x\n", 320) + "y"
+	m.setInput("prefix ", len([]rune("prefix ")))
+	m.insertPastedText(big)
+	token := "[Pasted text #1 +320 lines]"
+	if app.Input != "prefix "+token {
+		t.Fatalf("draft = %q", app.Input)
+	}
+
+	// Single Backspace right after the chip removes the entire chip atomically.
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	m = next.(model)
+	if app.Input != "prefix " || m.cursor != len([]rune("prefix ")) {
+		t.Fatalf("atomic backspace failed: input=%q cursor=%d", app.Input, m.cursor)
+	}
+	if len(m.pastedBlocks) != 0 {
+		t.Fatalf("pastedBlocks not cleaned after atomic backspace: %v", m.pastedBlocks)
+	}
+
+	// Re-insert and test atomic Delete when cursor is immediately before chip.
+	m.insertPastedText(big)
+	m.cursor = len([]rune("prefix "))
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyDelete})
+	m = next.(model)
+	if app.Input != "prefix " {
+		t.Fatalf("atomic delete failed: input=%q", app.Input)
+	}
+}
+
+func TestClipboardPendingFooterIndicator(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+	m.width = 80
+	m.height = 24
+	m.clipboardPending = true
+	prefix, _ := m.renderFooterPrefix()
+	joined := strings.Join(prefix, "\n")
+	if !strings.Contains(joined, "Reading clipboard…") {
+		t.Fatalf("expected Reading clipboard… in footer prefix, got %q", joined)
+	}
+}
+
+func TestReadSystemClipboardLinuxFallbacksEmptyAndWSL(t *testing.T) {
+	// 1. Wayland wl-paste missing -> xclip missing -> xsel succeeds.
+	t.Setenv("WSL_DISTRO_NAME", "")
+	t.Setenv("WSL_INTEROP", "")
+	var called []string
+	got, err := readSystemClipboard(context.Background(), "linux", true, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+		called = append(called, name)
+		switch name {
+		case "wl-paste", "xclip":
+			return nil, exec.ErrNotFound
+		case "xsel":
+			return []byte("from xsel"), nil
+		default:
+			t.Fatalf("unexpected helper %s", name)
+			return nil, nil
+		}
+	})
+	if err != nil || got.Text != "from xsel" {
+		t.Fatalf("xsel fallback failed: %+v %v", got, err)
+	}
+	if !reflect.DeepEqual(called, []string{"wl-paste", "xclip", "xsel"}) {
+		t.Fatalf("unexpected fallback order: %v", called)
+	}
+
+	// 2. Linux empty clipboard returns (clipboardContent{}, nil) without error.
+	got, err = readSystemClipboard(context.Background(), "linux", true, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+		return nil, errors.New("wl-paste: exit status 1: Nothing is copied")
+	})
+	if err != nil || got.Text != "" || len(got.Image) != 0 {
+		t.Fatalf("empty clipboard should not error: %+v %v", got, err)
+	}
+
+	// 3. WSL falls back to powershell.exe when Linux helpers are missing.
+	t.Setenv("WSL_DISTRO_NAME", "Ubuntu")
+	called = nil
+	got, err = readSystemClipboard(context.Background(), "linux", false, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+		called = append(called, name)
+		if name == "powershell.exe" {
+			return []byte(`{"text":"from wsl"}`), nil
+		}
+		return nil, exec.ErrNotFound
+	})
+	if err != nil || got.Text != "from wsl" {
+		t.Fatalf("WSL fallback failed: %+v %v (called=%v)", got, err, called)
+	}
+	if !reflect.DeepEqual(called, []string{"xclip", "xsel", "powershell.exe"}) {
+		t.Fatalf("unexpected WSL fallback order: %v", called)
+	}
+}
+
+func TestReadSystemClipboardMacOSJPEGFallbackAndWindowsFiles(t *testing.T) {
+	// 1. macOS JPEG fallback re-encodes to valid PNG.
+	var jbuf bytes.Buffer
+	if err := jpeg.Encode(&jbuf, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	got, err := readSystemClipboard(context.Background(), "darwin", false, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("no PNGf")
+		}
+		if name == "osascript" && len(args) == 2 && strings.Contains(args[1], "«class JPEG»") {
+			return []byte("«data JPEG" + hex.EncodeToString(jbuf.Bytes()) + "»\n"), nil
+		}
+		t.Fatalf("unexpected darwin call %d: %s %v", calls, name, args)
+		return nil, nil
+	})
+	if err != nil || len(got.Image) == 0 {
+		t.Fatalf("macOS JPEG fallback failed: %+v %v", got, err)
+	}
+	if _, err := png.DecodeConfig(bytes.NewReader(got.Image)); err != nil {
+		t.Fatalf("re-encoded macOS JPEG is not valid PNG: %v", err)
+	}
+
+	// 2. Windows file drop list JSON decoding + applyClipboard attachment.
+	got, err = readSystemClipboard(context.Background(), "windows", false, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+		return []byte(`{"files":["C:\\Users\\dev\\diagram.png","C:\\Users\\dev\\spec.md"]}`), nil
+	})
+	if err != nil || len(got.Files) != 2 {
+		t.Fatalf("Windows files decode failed: %+v %v", got, err)
+	}
+
+	app, _ := newTestApp(t)
+	m := newModel(app)
+	m.setInput("review", len([]rune("review")))
+	m, msg := beginClipboardPaste(t, m, clipboardContent{Files: []string{"docs/spec.md"}}, nil)
+	next, _ := m.Update(msg)
+	m = next.(model)
+	if app.Input != `review @"docs/spec.md" ` || !m.slashDismissed {
+		t.Fatalf("file drop paste failed: input=%q slashDismissed=%v", app.Input, m.slashDismissed)
 	}
 }

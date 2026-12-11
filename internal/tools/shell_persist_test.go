@@ -2,10 +2,15 @@ package tools
 
 import (
 	"bufio"
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -387,5 +392,163 @@ func TestSummarizeSandboxFailureUTF8Safe(t *testing.T) {
 		if len(got) > 203 {
 			t.Fatalf("summary len=%d exceeds 203: %q", len(got), got)
 		}
+	}
+}
+
+func TestPersistentShellBraceGroupPwdAndExitTracking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh/bash test")
+	}
+	ctx, dir := persistentCtx(t)
+	sub := filepath.Join(dir, "brace", "dir")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify cd tracking, exit code capture, and set -e recovery with the
+	// non-forking brace-group pwd probe.
+	res := run(t, ctx, "bash", `{"command":"cd brace/dir && echo pid=$$ sub=$BASH_SUBSHELL"}`)
+	if res.IsErr || !strings.Contains(res.Output, "sub=0") {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if ctx.Cwd == nil || !strings.HasSuffix(filepath.ToSlash(*ctx.Cwd), "/brace/dir") {
+		t.Fatalf("ctx.Cwd = %v, want suffix /brace/dir", ctx.Cwd)
+	}
+
+	// Enable set -e in a succeeding command; set +e after the brace group must prevent leaking it.
+	if setERes := run(t, ctx, "bash", `{"command":"set -e; true"}`); setERes.IsErr {
+		t.Fatalf("set -e; true failed: %+v", setERes)
+	}
+
+	// Subsequent failing command must preserve exact exit code 42 and cwd without killing the shell.
+	ps := ctx.Shells.persistent(ctx.SessionID, shellFor(ctx), ctx.ShellArgs)
+	failRes, ok := ps.run(context.Background(), "(exit 42)", 5*time.Second)
+	if !ok || failRes.err != nil || failRes.rc != 42 {
+		t.Fatalf("expected rc=42 without shell error, got ok=%v res=%+v", ok, failRes)
+	}
+	if !strings.HasSuffix(filepath.ToSlash(failRes.pwd), "/brace/dir") {
+		t.Fatalf("failRes.pwd = %q, want suffix /brace/dir", failRes.pwd)
+	}
+
+	// Subsequent command runs in the same shell PID and directory.
+	after := run(t, ctx, "bash", `{"command":"echo ok-after-fail && pwd"}`)
+	if after.IsErr || !strings.Contains(after.Output, "ok-after-fail") || !strings.Contains(filepath.ToSlash(after.Output), "/brace/dir") {
+		t.Fatalf("post-failure command failed: %+v", after)
+	}
+}
+
+func BenchmarkPersistentShellRun(b *testing.B) {
+	if runtime.GOOS == "windows" {
+		b.Skip("POSIX sh/bash benchmark")
+	}
+	dir := b.TempDir()
+	st := newShellTable()
+	b.Cleanup(st.Close)
+	cwd := dir
+	ctx := &Context{Root: dir, Cwd: &cwd, Shells: st, SessionID: "bench-persist"}
+	ps := st.persistent(ctx.SessionID, shellFor(ctx), ctx.ShellArgs)
+	// Warm up shell spawn outside timed loop.
+	if r, ok := ps.run(context.Background(), "true", 5*time.Second); !ok || r.err != nil || r.rc != 0 {
+		b.Fatalf("warmup failed: ok=%v res=%+v", ok, r)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r, ok := ps.run(context.Background(), "true", 5*time.Second)
+		if !ok || r.err != nil || r.rc != 0 {
+			b.Fatalf("run failed: ok=%v res=%+v", ok, r)
+		}
+	}
+}
+
+func TestPersistentShellTimeoutKillsGrandchildTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group kill test")
+	}
+	ctx, dir := persistentCtx(t)
+	pidFile := filepath.Join(dir, "grandchild.pid")
+	cmd := fmt.Sprintf("sh -c 'sleep 60 & echo $! > %q; wait'", pidFile)
+
+	start := time.Now()
+	res := run(t, ctx, "bash", fmt.Sprintf(`{"command":%q,"timeout":400}`, cmd))
+	elapsed := time.Since(start)
+	if !strings.Contains(res.Output, "persistent shell was restarted") {
+		t.Fatalf("expected timeout restart notice, got: %+v", res)
+	}
+	if strings.Contains(res.Output, "shell kill did not drain") {
+		t.Fatalf("grandchild held pipe open and stalled drain: %q", res.Output)
+	}
+	if elapsed > 1800*time.Millisecond {
+		t.Fatalf("timeout + process-tree kill took %v (expected <1.8s without 2s drain stall)", elapsed)
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("grandchild pid file not written: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), err)
+	}
+
+	// Verify the grandchild process was terminated with the process group.
+	// In containers where PID 1 does not reap zombies, a SIGKILLed grandchild
+	// may linger in state Z; treat both missing and zombie processes as dead.
+	processAlive := func(p int) bool {
+		out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(p)).Output()
+		if err != nil {
+			return false
+		}
+		st := strings.TrimSpace(string(out))
+		return st != "" && !strings.HasPrefix(st, "Z")
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && processAlive(pid) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if processAlive(pid) {
+		_ = exec.Command("kill", "-9", strconv.Itoa(pid)).Run()
+		t.Fatalf("grandchild process %d survived persistent shell timeout kill", pid)
+	}
+
+	// Subsequent command respawns cleanly.
+	next := run(t, ctx, "bash", `{"command":"echo respawned-clean"}`)
+	if next.IsErr || !strings.Contains(next.Output, "respawned-clean") {
+		t.Fatalf("respawned shell failed: %+v", next)
+	}
+}
+
+func TestKillShellConcurrentWithBackgroundExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX background shell race test")
+	}
+	ctx, _ := newTestCtx(t)
+	reg := NewRegistry()
+	for i := 0; i < 6; i++ {
+		res := reg.Run(ctx, "bash", `{"command":"echo bg-start; sleep 0.05; echo bg-end","run_in_background":true}`)
+		if res.IsErr {
+			t.Fatalf("start bg shell %d failed: %s", i, res.Output)
+		}
+		fields := strings.Fields(res.Output)
+		var shellID string
+		for _, f := range fields {
+			if strings.HasPrefix(f, "shell_") {
+				shellID = f
+				break
+			}
+		}
+		if shellID == "" {
+			t.Fatalf("could not parse shell_id from %q", res.Output)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func(id string) {
+			defer wg.Done()
+			_ = reg.Run(ctx, "bash_output", fmt.Sprintf(`{"shell_id":%q}`, id))
+		}(shellID)
+		go func(id string) {
+			defer wg.Done()
+			_ = reg.Run(ctx, "kill_shell", fmt.Sprintf(`{"shell_id":%q}`, id))
+		}(shellID)
+		wg.Wait()
 	}
 }

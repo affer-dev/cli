@@ -133,3 +133,58 @@ func TestRunVerifyTimeoutWithGrandchildDoesNotHang(t *testing.T) {
 		t.Fatalf("unexpected timeout result: %+v", res)
 	}
 }
+
+func TestRunVerifyPreCancelledAndNilContext(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "should_not_exist.txt")
+
+	// Pre-cancelled context must return cleanly without executing the command.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := RunVerify(canceledCtx, VerifyOptions{
+		Root:    dir,
+		Command: "echo ran > " + marker,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunVerify(canceled) unexpected err: %v", err)
+	}
+	if res.Passed || res.TimedOut || res.ExitCode != 1 {
+		t.Fatalf("RunVerify(canceled) = %+v, want Passed=false TimedOut=false ExitCode=1", res)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("pre-cancelled RunVerify executed command and created %s", marker)
+	}
+
+	// Already-expired deadline context must report TimedOut=true, ExitCode=-1 without spawning.
+	expiredCtx, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expCancel()
+	resExp, err := RunVerify(expiredCtx, VerifyOptions{
+		Root:    dir,
+		Command: "echo ran > " + marker,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunVerify(expired) unexpected err: %v", err)
+	}
+	if resExp.Passed || !resExp.TimedOut || resExp.ExitCode != -1 {
+		t.Fatalf("RunVerify(expired) = %+v, want Passed=false TimedOut=true ExitCode=-1", resExp)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("expired RunVerify executed command and created %s", marker)
+	}
+
+	// nil context must default to context.Background() without panicking.
+	var nilCtx context.Context
+	resNil, err := RunVerify(nilCtx, VerifyOptions{
+		Root:    dir,
+		Command: "echo nil-ctx-ok",
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunVerify(nil) unexpected err: %v", err)
+	}
+	if !resNil.Passed || !strings.Contains(resNil.Output, "nil-ctx-ok") {
+		t.Fatalf("RunVerify(nil) = %+v, want Passed=true with nil-ctx-ok", resNil)
+	}
+}

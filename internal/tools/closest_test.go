@@ -65,3 +65,26 @@ func TestClosestContextCRLFAndBareCR(t *testing.T) {
 		t.Fatalf("bare CR match failed:\n%s", got)
 	}
 }
+
+func TestClosestContextWidenedWindowAndWording(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 15; i++ {
+		if i == 8 {
+			lines = append(lines, "func computeMonthlyRevenue(items []Item) int {")
+		} else {
+			lines = append(lines, fmt.Sprintf("// context line %02d", i))
+		}
+	}
+	got := closestContext(strings.Join(lines, "\n")+"\n", "func computeMonthlyRevenu(items []Item) int {")
+	if !strings.Contains(got, "Closest context near line 8 (copy exact lines below without line-number prefixes):") {
+		t.Fatalf("unexpected header wording:\n%s", got)
+	}
+	if strings.Contains(got, "re-read before retrying") {
+		t.Fatalf("unexpected redundant re-read nudge:\n%s", got)
+	}
+	for _, want := range []string{"4\t// context line 04", "8\tfunc computeMonthlyRevenue", "12\t// context line 12"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected widened ±4 context line %q, got:\n%s", want, got)
+		}
+	}
+}

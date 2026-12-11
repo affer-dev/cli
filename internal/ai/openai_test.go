@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -108,6 +109,61 @@ func BenchmarkOpenAIStreamToolArgs(b *testing.B) {
 	const numDeltas = 1000
 	first := `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bench","function":{"name":"write","arguments":"{\"content\":\""}}]}}]}`
 	mid := `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"abcdefghij"}}]}}]}`
+	last := `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":"tool_calls"}]}`
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		st, ch := newTestOpenAIStream(16)
+		st.HandlePayload(first)
+		for j := 0; j < numDeltas; j++ {
+			st.HandlePayload(mid)
+		}
+		st.HandlePayload(last)
+		st.Finish()
+		close(ch)
+	}
+}
+
+func TestOpenAIStreamBraceChunksInsideStringAndReuse(t *testing.T) {
+	st, ch := newTestOpenAIStream(16)
+	// Stream a single tool call whose string value contains many `{` chunks
+	// (e.g. Go/JS code), followed by a reused index for a second tool call.
+	st.HandlePayload(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_code","function":{"name":"write","arguments":"{\"path\":\"a.go\",\"content\":\"package a\\n"}}]}}]} `)
+	for i := 0; i < 200; i++ {
+		st.HandlePayload(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{ x := \\\"{}\\\" }\\n"}}]}}]}`)
+	}
+	st.HandlePayload(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]}}]}`)
+	// Now gateway reuses index 0 for a brand-new call after completion.
+	st.HandlePayload(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":\"a.go\"}"}}]},"finish_reason":"tool_calls"}]}`)
+	st.Finish()
+	close(ch)
+
+	var calls []schema.AiEvent
+	for ev := range ch {
+		if ev.Type == "tool_call" {
+			calls = append(calls, ev)
+		}
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %d: %+v", len(calls), calls)
+	}
+	if calls[0].Tool != "write" {
+		t.Fatalf("call[0].Tool = %q, want write", calls[0].Tool)
+	}
+	content, _ := calls[0].Args.(map[string]any)["content"].(string)
+	if strings.Count(content, `{ x := "{}" }`) != 200 {
+		t.Fatalf("unexpected streamed content count: %d", strings.Count(content, `{ x := "{}" }`))
+	}
+	if calls[1].Tool != "read" || calls[1].Args.(map[string]any)["path"] != "a.go" {
+		t.Fatalf("call[1] = %+v", calls[1])
+	}
+}
+
+func BenchmarkOpenAIStreamBraceHeavyToolArgs(b *testing.B) {
+	const numDeltas = 500
+	first := `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_brace","function":{"name":"write","arguments":"{\"content\":\""}}]}}]}`
+	mid := `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{ func f() { return } }\\n"}}]}}]}`
 	last := `{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"finish_reason":"tool_calls"}]}`
 
 	b.ReportAllocs()

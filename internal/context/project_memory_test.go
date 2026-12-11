@@ -1,12 +1,14 @@
 package context
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -353,5 +355,165 @@ func TestProjectMemoryNonRegularPathRejected(t *testing.T) {
 	}
 	if rendered := st.Render(); rendered != "" {
 		t.Fatalf("expected Render() to return empty string for directory path, got %q", rendered)
+	}
+}
+
+func TestProjectMemoryNormalizedDedupAndPrefixSupersede(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	// Case-insensitive + whitespace-normalized dedup.
+	idx1, err := st.Add("Use go test ./...")
+	if err != nil || idx1 != 1 {
+		t.Fatalf("Add 1 = (%d, %v)", idx1, err)
+	}
+	idxDup, err := st.Add("  use   go test ./... ")
+	if err != nil || idxDup != 1 {
+		t.Fatalf("case-insensitive dup = (%d, %v), want (1, nil)", idxDup, err)
+	}
+	if items, _ := st.List(); len(items) != 1 {
+		t.Fatalf("expected 1 item after case-insensitive dedup, got %#v", items)
+	}
+
+	// Structured key-prefix superseding replaces in place.
+	idxCmd, err := st.Add("test command: pytest")
+	if err != nil || idxCmd != 2 {
+		t.Fatalf("Add cmd = (%d, %v)", idxCmd, err)
+	}
+	idxSup, err := st.Add("Test Command: uv run pytest")
+	if err != nil || idxSup != 2 {
+		t.Fatalf("supersede = (%d, %v), want (2, nil)", idxSup, err)
+	}
+	items, _ := st.List()
+	if len(items) != 2 || items[1] != "Test Command: uv run pytest" {
+		t.Fatalf("supersede did not replace in place: %#v", items)
+	}
+
+	// URLs do NOT supersede each other.
+	idxU1, err := st.Add("https://example.com/a")
+	if err != nil || idxU1 != 3 {
+		t.Fatalf("Add url1 = (%d, %v)", idxU1, err)
+	}
+	idxU2, err := st.Add("https://example.com/b")
+	if err != nil || idxU2 != 4 {
+		t.Fatalf("Add url2 = (%d, %v), want (4, nil)", idxU2, err)
+	}
+	items, _ = st.List()
+	if len(items) != 4 {
+		t.Fatalf("URLs unexpectedly superseded each other: %#v", items)
+	}
+
+	// Superseding works even when store is at MaxProjectMemoryEntries.
+	for i := len(items) + 1; i <= MaxProjectMemoryEntries; i++ {
+		if _, err := st.Add(fmt.Sprintf("filler %d", i)); err != nil {
+			t.Fatalf("filler %d: %v", i, err)
+		}
+	}
+	idxAtCap, err := st.Add("test command: go test -race ./...")
+	if err != nil || idxAtCap != 2 {
+		t.Fatalf("supersede at cap failed: (%d, %v), want (2, nil)", idxAtCap, err)
+	}
+}
+
+func TestProjectMemoryUpdateAndStaleLockRecovery(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	_, _ = st.Add("build: go build")
+	_, _ = st.Add("lint: golangci-lint")
+
+	// Update by 1-based index.
+	idx, old, err := st.Update("1", "build: CGO_ENABLED=0 go build ./...")
+	if err != nil || idx != 1 || old != "build: go build" {
+		t.Fatalf("Update by index = (%d, %q, %v)", idx, old, err)
+	}
+
+	// Update by case-insensitive substring.
+	idx, old, err = st.Update("GOLANGCI", "lint: go vet ./...")
+	if err != nil || idx != 2 || old != "lint: golangci-lint" {
+		t.Fatalf("Update by substring = (%d, %q, %v)", idx, old, err)
+	}
+
+	// Error cases.
+	if _, _, err := st.Update("1", "   "); !errors.Is(err, ErrEmptyMemoryNote) {
+		t.Fatalf("expected ErrEmptyMemoryNote, got %v", err)
+	}
+	if _, _, err := st.Update("nonexistent", "note"); !errors.Is(err, ErrMemoryNotFound) {
+		t.Fatalf("expected ErrMemoryNotFound, got %v", err)
+	}
+
+	// Stale lock file recovery on Add.
+	lockPath := st.Path() + ".lock"
+	if err := os.WriteFile(lockPath, []byte("pid=999999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staleTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(lockPath, staleTime, staleTime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Add("after stale lock"); err != nil {
+		t.Fatalf("Add failed to recover stale lock: %v", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock file left behind after Add: %v", err)
+	}
+}
+
+func TestProjectMemoryScopedRenderAndPathMatching(t *testing.T) {
+	dataDir := t.TempDir()
+	proj := t.TempDir()
+	st := NewProjectMemoryStore(dataDir, proj)
+
+	if _, err := st.Add("Core rule: keep CGO_ENABLED=0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Add("[path:internal/tui] Keep straight-line borders only"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Add("[path:./internal/] Follow Go idioms"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Add(`[path:internal\tuix\] Do not leak into tui`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Render() includes ONLY unscoped core entries.
+	core := st.Render()
+	if !strings.Contains(core, "Core rule: keep CGO_ENABLED=0") {
+		t.Fatalf("core Render() missing unscoped entry:\n%s", core)
+	}
+	for _, excluded := range []string{"Keep straight-line borders only", "Follow Go idioms", "Do not leak into tui"} {
+		if strings.Contains(core, excluded) {
+			t.Fatalf("core Render() must not include scoped entry %q:\n%s", excluded, core)
+		}
+	}
+
+	// RenderForPath("internal/tui/orb.go") matches internal/tui and internal, NOT internal/tuix.
+	tuiRendered := st.RenderForPath("internal/tui/orb.go")
+	if !strings.Contains(tuiRendered, "# Scoped Project Memory (internal/tui)") {
+		t.Fatalf("expected scoped header for internal/tui, got:\n%s", tuiRendered)
+	}
+	if !strings.Contains(tuiRendered, "Keep straight-line borders only") || !strings.Contains(tuiRendered, "Follow Go idioms") {
+		t.Fatalf("missing expected scoped entries:\n%s", tuiRendered)
+	}
+	if strings.Contains(tuiRendered, "Do not leak into tui") {
+		t.Fatalf("boundary check failed: internal/tuix matched internal/tui/orb.go:\n%s", tuiRendered)
+	}
+
+	// Unrelated path returns "".
+	if got := st.RenderForPath("cmd/afference/main.go"); got != "" {
+		t.Fatalf("expected empty RenderForPath for unrelated path, got:\n%s", got)
+	}
+
+	// LoadSubtreeWithProjectMemory returns scoped memory for matching path only.
+	files := LoadSubtreeWithProjectMemory(proj, dataDir, filepath.Join(proj, "internal", "tui", "orb.go"))
+	if len(files) != 1 || !strings.Contains(files[0].Content, "Keep straight-line borders only") {
+		t.Fatalf("LoadSubtreeWithProjectMemory matching path = %#v", files)
+	}
+	unrelated := LoadSubtreeWithProjectMemory(proj, dataDir, filepath.Join(proj, "cmd", "afference", "main.go"))
+	if len(unrelated) != 0 {
+		t.Fatalf("LoadSubtreeWithProjectMemory unrelated path = %#v, want empty", unrelated)
 	}
 }

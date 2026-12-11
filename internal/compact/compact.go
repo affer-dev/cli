@@ -11,6 +11,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -52,6 +53,85 @@ func EstimateTokens(s string) int64 {
 		return 0
 	}
 	return int64((len(s) + charsPerToken - 1) / charsPerToken)
+}
+
+const (
+	minCharsPerToken     = 2.0
+	maxCharsPerToken     = 6.0
+	defaultCharsPerToken = float64(charsPerToken)
+	calibratorMinChars   = 1000
+	calibratorEMAAlpha   = 0.3
+)
+
+// TokenCalibrator maintains a thread-safe exponential moving average of
+// observed characters-per-token for a session. Unobserved calibrators default
+// to 4.0 chars/token, matching EstimateTokens.
+type TokenCalibrator struct {
+	mu            sync.RWMutex
+	charsPerToken float64
+	observations  int
+}
+
+// Observe incorporates one provider-reported (renderedChars, actualTokens)
+// sample into the EMA, clamping ratios to [2.0, 6.0] and ignoring tiny or
+// invalid samples (< 1000 chars or <= 0 tokens).
+func (c *TokenCalibrator) Observe(renderedChars int, actualTokens int64) {
+	if c == nil || renderedChars < calibratorMinChars || actualTokens <= 0 {
+		return
+	}
+	sample := clampCharsPerToken(float64(renderedChars) / float64(actualTokens))
+	c.mu.Lock()
+	if c.observations == 0 {
+		c.charsPerToken = sample
+	} else {
+		c.charsPerToken = clampCharsPerToken(calibratorEMAAlpha*sample + (1-calibratorEMAAlpha)*c.charsPerToken)
+	}
+	c.observations++
+	c.mu.Unlock()
+}
+
+// CharsPerToken returns the current calibrated characters-per-token ratio
+// (defaulting to 4.0 before any valid observation).
+func (c *TokenCalibrator) CharsPerToken() float64 {
+	if c == nil {
+		return defaultCharsPerToken
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.observations == 0 || c.charsPerToken <= 0 {
+		return defaultCharsPerToken
+	}
+	return c.charsPerToken
+}
+
+// EstimateTokens estimates tokens for s using the calibrated ratio.
+func (c *TokenCalibrator) EstimateTokens(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	return c.EstimateChars(len(s))
+}
+
+// EstimateChars estimates tokens for a rendered character length using the
+// calibrated ratio.
+func (c *TokenCalibrator) EstimateChars(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return int64(math.Ceil(float64(n) / c.CharsPerToken()))
+}
+
+func clampCharsPerToken(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return defaultCharsPerToken
+	}
+	if v < minCharsPerToken {
+		return minCharsPerToken
+	}
+	if v > maxCharsPerToken {
+		return maxCharsPerToken
+	}
+	return v
 }
 
 // Window is the result of BuildSummarizerWindow.
@@ -169,6 +249,16 @@ func buildSummarizerWindowWithin(msgs []schema.Message, maxChars int) Window {
 		maxChars = 1
 	}
 
+	rendered := make([]string, len(msgs))
+	hasRendered := make([]bool, len(msgs))
+	renderAt := func(i int) string {
+		if !hasRendered[i] {
+			rendered[i] = messageChars(msgs[i])
+			hasRendered[i] = true
+		}
+		return rendered[i]
+	}
+
 	// Walk backwards, keeping as many recent messages as fit. Prior
 	// summaries are always retained regardless of budget.
 	used := 0
@@ -177,10 +267,10 @@ func buildSummarizerWindowWithin(msgs []schema.Message, maxChars int) Window {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := msgs[i]
 		if isSummary(msg) {
-			used += len(messageChars(msg))
+			used += len(renderAt(i))
 			continue
 		}
-		c := len(messageChars(msg))
+		c := len(renderAt(i))
 		if used+c > maxChars && hasNonSummaryKept {
 			break
 		}
@@ -190,26 +280,31 @@ func buildSummarizerWindowWithin(msgs []schema.Message, maxChars int) Window {
 	}
 
 	var kept []schema.Message
+	var keptIdx []int
 	var dropped []schema.Message
 	for i := 0; i < cutoff; i++ {
 		if isSummary(msgs[i]) {
 			kept = append(kept, msgs[i])
+			keptIdx = append(keptIdx, i)
 		} else {
 			dropped = append(dropped, msgs[i])
 		}
 	}
-	kept = append(kept, msgs[cutoff:]...)
+	for i := cutoff; i < len(msgs); i++ {
+		kept = append(kept, msgs[i])
+		keptIdx = append(keptIdx, i)
+	}
 
 	var b strings.Builder
 	if len(dropped) > 0 {
 		fmt.Fprintf(&b, "[Omitted context notice] %d earlier message(s) were dropped before this summary window. "+
 			"They are NOT included below; the digest may be incomplete.\n\n", len(dropped))
 	}
-	for i, msg := range kept {
-		if i > 0 {
+	for pos, idx := range keptIdx {
+		if pos > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(messageChars(msg))
+		b.WriteString(renderAt(idx))
 	}
 	w := Window{Transcript: b.String(), Kept: kept, Dropped: dropped, DroppedCount: len(dropped)}
 	if len(kept) == 0 {
@@ -264,7 +359,7 @@ func TruncateSessionContext(dropped, recent []schema.Message) string {
 	if len(prompts) > 0 {
 		b.WriteString("\nDropped user prompts:\n")
 		if len(prompts) > 20 {
-			prompts = prompts[len(prompts)-20:]
+			prompts = append([]string{prompts[0]}, prompts[len(prompts)-19:]...)
 		}
 		for _, p := range prompts {
 			b.WriteString("- " + strings.ReplaceAll(p, "\n", " ") + "\n")
@@ -314,17 +409,7 @@ func collectPaths(args any, into map[string]bool) {
 			into[v] = true
 		}
 	}
-	if v, ok := m["patch"].(string); ok && v != "" {
-		for _, line := range strings.Split(v, "\n") {
-			for _, pfx := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
-				if strings.HasPrefix(line, pfx) {
-					if fp := strings.TrimSpace(strings.TrimPrefix(line, pfx)); fp != "" {
-						into[fp] = true
-					}
-				}
-			}
-		}
-	}
+	collectPatchPaths(args, into)
 	if v, ok := m["command"].(string); ok {
 		_ = v // commands are not scanned for paths
 	}
@@ -347,19 +432,123 @@ type Options struct {
 	// ActiveGoal optionally carries the session's active /goal objective so
 	// compaction preserves it even if no user turn has re-injected it yet.
 	ActiveGoal string
+	// KeepTailTurns preserves the most recent N user turns (and their assistant
+	// / tool exchanges) verbatim after [Conversation Summary]. Default 0 folds
+	// the entire history for backwards compatibility.
+	KeepTailTurns int
 }
 
 // Compact summarizes the session history, stores the summary as an
 // assistant message starting with [Conversation Summary], updates
 // summary_message_id, records summarizer usage with updateLastInput=false
-// and sets last_input_tokens to the summary token estimate.
-// Returns the summary message ID.
+// and sets last_input_tokens to the summary (plus any preserved tail) token
+// estimate. Returns the summary message ID.
 func Compact(ctx context.Context, opts Options) (string, error) {
 	msgs, err := opts.Store.History(opts.SessionID, true)
 	if err != nil {
 		return "", err
 	}
-	return compactMessages(ctx, opts, msgs)
+	splitIdx := selectTailSplit(msgs, opts.KeepTailTurns, opts.ContextWindow)
+	if splitIdx >= len(msgs) {
+		return compactMessages(ctx, opts, msgs)
+	}
+	toSummarize, trailing := msgs[:splitIdx], msgs[splitIdx:]
+	id, summaryTokens, err := compactMessagesWithTokens(ctx, opts, toSummarize)
+	if err != nil {
+		return id, err
+	}
+	if err := reappendMessages(opts.Store, opts.SessionID, trailing); err != nil {
+		return id, err
+	}
+	tailTokens := estimateMessagesTokens(trailing)
+	opts.Store.SetLastInputTokens(opts.SessionID, summaryTokens+tailTokens)
+	return id, nil
+}
+
+func estimateMessagesTokens(msgs []schema.Message) int64 {
+	chars := EstimateMessagesChars("", msgs)
+	if chars <= 0 {
+		return 0
+	}
+	return int64((chars + charsPerToken - 1) / charsPerToken)
+}
+
+// selectTailSplit returns the index into msgs where the preserved tail begins,
+// or len(msgs) when the full history should be summarized.
+func selectTailSplit(msgs []schema.Message, keepTailTurns, contextWindow int) int {
+	if keepTailTurns <= 0 || len(msgs) == 0 {
+		return len(msgs)
+	}
+	var userIndices []int
+	for i, m := range msgs {
+		if isUserTurn(m) {
+			userIndices = append(userIndices, i)
+		}
+	}
+	if len(userIndices) < 2 {
+		return len(msgs)
+	}
+	maxKeep := keepTailTurns
+	if maxKeep >= len(userIndices) {
+		maxKeep = len(userIndices) - 1
+	}
+	for k := maxKeep; k > 0; k-- {
+		idx := userIndices[len(userIndices)-k]
+		if idx <= 0 {
+			continue
+		}
+		if splitsToolPair(msgs[:idx], msgs[idx:]) {
+			continue
+		}
+		if contextWindow > 0 && estimateMessagesTokens(msgs[idx:]) > int64(contextWindow)/2 {
+			continue
+		}
+		return idx
+	}
+	return len(msgs)
+}
+
+// splitsToolPair reports whether any tool result in tail references a CallID
+// emitted in head.
+func splitsToolPair(head, tail []schema.Message) bool {
+	headCalls := make(map[string]struct{})
+	for _, m := range head {
+		for _, p := range m.Parts {
+			if p.Type == schema.PartToolCall && p.CallID != "" {
+				headCalls[p.CallID] = struct{}{}
+			}
+		}
+	}
+	if len(headCalls) == 0 {
+		return false
+	}
+	for _, m := range tail {
+		for _, p := range m.Parts {
+			if p.Type == schema.PartToolResult && p.CallID != "" {
+				if _, ok := headCalls[p.CallID]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// reappendMessages appends copies of trailing with fresh message and part IDs.
+func reappendMessages(st *store.Store, sessionID string, trailing []schema.Message) error {
+	now := time.Now().UnixMilli()
+	for _, src := range trailing {
+		parts := make([]schema.Part, len(src.Parts))
+		for i, p := range src.Parts {
+			p.ID = newID("part")
+			parts[i] = p
+		}
+		msg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: src.Role, TimeCreated: now, Parts: parts}
+		if err := st.AppendMessage(msg); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // isUserTurn reports whether m carries user input. A user-role message that
@@ -427,17 +616,8 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 		return "", err
 	}
 	// Re-append the trailing turn (fresh IDs) so the retry round has valid pairs.
-	now := time.Now().UnixMilli()
-	for _, src := range trailing {
-		parts := make([]schema.Part, len(src.Parts))
-		for i, p := range src.Parts {
-			p.ID = newID("part")
-			parts[i] = p
-		}
-		msg := &schema.Message{ID: newID("msg"), SessionID: opts.SessionID, Role: src.Role, TimeCreated: now, Parts: parts}
-		if err := opts.Store.AppendMessage(msg); err != nil {
-			return id, err
-		}
+	if err := reappendMessages(opts.Store, opts.SessionID, trailing); err != nil {
+		return id, err
 	}
 	return id, nil
 }
@@ -472,11 +652,16 @@ func summarizeWithRetry(ctx context.Context, opts Options, msgs []schema.Message
 }
 
 func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (string, error) {
+	id, _, err := compactMessagesWithTokens(ctx, opts, msgs)
+	return id, err
+}
+
+func compactMessagesWithTokens(ctx context.Context, opts Options, msgs []schema.Message) (string, int64, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if opts.Summarizer == nil {
-		return "", fmt.Errorf("compact: no summarizer configured")
+		return "", 0, fmt.Errorf("compact: no summarizer configured")
 	}
 	stateBlock := FormatWorkingState(extractWorkingState(opts, msgs))
 	w := BuildSummarizerWindow(msgs, opts.ContextWindow)
@@ -487,7 +672,7 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 
 	summary, err := summarizeWithRetry(ctx, opts, msgs, w)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return "", err
+		return "", 0, err
 	}
 	if err != nil || strings.TrimSpace(summary) == "" {
 		summary = TruncateSessionContext(w.Dropped, w.Kept)
@@ -500,7 +685,7 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 		summary = summary + "\n\n" + stateBlock
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	now := time.Now().UnixMilli()
@@ -512,11 +697,11 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 		Parts:       []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: SummaryMarker + "\n" + summary}},
 	}
 	if err := opts.Store.AppendMessage(msg); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	// Update only summary_message_id so model, todos, and finished_at remain untouched.
 	if err := opts.Store.SetSessionSummary(opts.SessionID, msg.ID); err != nil {
-		return msg.ID, err
+		return msg.ID, 0, err
 	}
 	if opts.SummarizerUsage != nil {
 		u := *opts.SummarizerUsage
@@ -524,8 +709,9 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 		u.Cost = u.ComputeCost(opts.Price)
 		opts.Store.AddUsageRecord(opts.SessionID, u, false)
 	}
-	opts.Store.SetLastInputTokens(opts.SessionID, EstimateTokens(summary))
-	return msg.ID, nil
+	summaryTokens := EstimateTokens(summary)
+	opts.Store.SetLastInputTokens(opts.SessionID, summaryTokens)
+	return msg.ID, summaryTokens, nil
 }
 
 func newID(prefix string) string {

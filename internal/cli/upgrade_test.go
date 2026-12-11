@@ -2,10 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFetchLatestReleaseUsesAFFERCLIRepoAndLimitsBody(t *testing.T) {
@@ -182,5 +186,78 @@ func TestCmdUpgradeHandlesBetaVersion(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("cmdUpgrade(same) stdout = %q, want %q", out.String(), want)
 		}
+	}
+}
+
+func TestFetchLatestReleaseContextCancellationAbortsPromptly(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	old := githubAPIBase
+	githubAPIBase = srv.URL
+	defer func() { githubAPIBase = old }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	got := fetchLatestReleaseContext(ctx)
+	elapsed := time.Since(start)
+
+	if got != "" {
+		t.Fatalf("fetchLatestReleaseContext(canceled) = %q, want empty", got)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("context cancellation took %v, want < 1s", elapsed)
+	}
+}
+
+func TestFetchLatestReleaseReusesKeepAliveConnection(t *testing.T) {
+	var newConns atomic.Int32
+	var reqCount atomic.Int32
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"message":"rate limited","detail":"` + strings.Repeat("a", 512) + `"}`))
+		case 2:
+			_, _ = w.Write([]byte(`{"tag_name":"v3.1.4"}   ` + "\n"))
+		default:
+			_, _ = w.Write([]byte(`{"tag_name":"v3.1.5"}`))
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	old := githubAPIBase
+	githubAPIBase = srv.URL
+	defer func() { githubAPIBase = old }()
+
+	ctx := context.Background()
+	if got := fetchLatestReleaseContext(ctx); got != "" {
+		t.Fatalf("call 1 (503) = %q, want empty", got)
+	}
+	if got := fetchLatestReleaseContext(ctx); got != "3.1.4" {
+		t.Fatalf("call 2 (200) = %q, want 3.1.4", got)
+	}
+	if got := fetchLatestReleaseContext(ctx); got != "3.1.5" {
+		t.Fatalf("call 3 (200) = %q, want 3.1.5", got)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TCP connection across 3 requests (503 + 200 + 200), got %d", got)
 	}
 }

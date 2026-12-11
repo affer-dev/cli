@@ -117,16 +117,22 @@ func TestScaffoldPreservesDefaultVersionUntilEdited(t *testing.T) {
 }
 
 func TestDefaultBasePromptCompactTokenBudget(t *testing.T) {
-	// Keep DefaultBasePrompt tight and high-signal (<= 550 est tokens / <= 2200 chars).
+	// Keep DefaultBasePrompt tight and high-signal (<= 1000 est tokens / <= 4000 chars).
 	estTokens := len(DefaultBasePrompt) / 4
-	if len(DefaultBasePrompt) > 2200 || estTokens > 550 {
-		t.Fatalf("DefaultBasePrompt bloated: %d chars (~%d est tokens), want <= 2200 chars (~550 tokens)", len(DefaultBasePrompt), estTokens)
+	if len(DefaultBasePrompt) > 4000 || estTokens > 1000 {
+		t.Fatalf("DefaultBasePrompt bloated: %d chars (~%d est tokens), want <= 4000 chars (~1000 tokens)", len(DefaultBasePrompt), estTokens)
 	}
 	for _, want := range []string{
+		"Core workflow:",
+		"Tools & efficiency:",
+		"Repository safety & specialized work:",
+		"Communication:",
 		"root cause",
 		"parallel",
-		"surgical edits",
+		"smallest correct change",
 		"Verify",
+		"Implemented:",
+		"Verification:",
 	} {
 		if !strings.Contains(strings.ToLower(DefaultBasePrompt), strings.ToLower(want)) {
 			t.Errorf("DefaultBasePrompt missing core guidance %q", want)
@@ -177,5 +183,31 @@ func TestScaffoldNoOverwriteConcurrentPreservesExisting(t *testing.T) {
 	}
 	if string(got) != custom {
 		t.Fatalf("existing base.md was overwritten: got %q, want %q", string(got), custom)
+	}
+}
+
+func TestReadHarnessFileSkipsOversizedAndDirectory(t *testing.T) {
+	dir := t.TempDir()
+
+	sub := filepath.Join(dir, "dir.md")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readHarnessFile(sub); ok {
+		t.Fatalf("expected directory to be skipped by readHarnessFile")
+	}
+
+	big := filepath.Join(dir, "big.md")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxHarnessFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, ok := readHarnessFile(big); ok {
+		t.Fatalf("expected oversized file to be skipped by readHarnessFile")
 	}
 }

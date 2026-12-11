@@ -151,7 +151,7 @@ func TestMultilineVisualColumnsWrappingAndGraphemes(t *testing.T) {
 	}
 	text := strings.Repeat("界👩‍💻é", 40)
 	lines := visibleComposerLines(text, len([]rune(text)), 18)
-	if len(lines) > 6 || !strings.Contains(strings.Join(lines, "\n"), "▏") {
+	if len(lines) > composerMaxRows || !strings.Contains(strings.Join(lines, "\n"), "▏") {
 		t.Fatalf("cursor is not in visible composer: %q", lines)
 	}
 	for _, line := range lines {

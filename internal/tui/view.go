@@ -39,69 +39,84 @@ type diffDoneMsg struct {
 
 // model is the Bubble Tea model wrapping App.
 type model struct {
-	readClipboard      func(context.Context) (clipboardContent, error)
-	clipboardPending   bool
-	inputRevision      uint64
-	spinnerScheduled   bool
-	historySearch      bool
-	historyQuery       string
-	historyMatch       int
-	initialPrompt      string
-	showSessionPicker  bool
-	app                *App
-	evCh               <-chan schema.AgentEvent // active run's event channel, nil if idle
-	spinner            int
-	width              int
-	height             int
-	scrollOffset       int // lines scrolled up from bottom (0 = follow latest)
-	cursor             int // rune offset inside m.app.Input
-	history            []string
-	histIdx            int // -1 when not browsing history
-	askBuf             string
-	runStart           time.Time // current run's start, zero when idle
-	confirm            bool      // ctrl+c quit confirmation pending
-	confirmAt          time.Time
-	escapeAt           time.Time
-	inputColumn        int
-	verticalInput      bool
-	compacting         bool
-	customBusy         bool
-	scrollTop          int
-	scrollPinned       bool
-	req                *uiRequestMsg
-	reqWaiting         bool
-	renderCache        *RenderCache
-	quitting           bool
-	slashIdx           int
-	slashDismissed     bool
-	modal              modalKind
-	modalQuery         string
-	modalIdx           int
-	modalScroll        int
-	connectTarget      string
-	connectKeyBuf      string
-	themeBackup        string
-	sessionAllProjects bool
-	renameTarget       string
-	renameBuf          string
-	infoKind           string
-	rewindMode         checkpoint.RewindMode
-	vimNormal          bool
-	vimPending         string
-	diffReport         DiffReport
-	diffFileIdx        int
-	diffScroll         int
-	diffHoriz          int
-	diffSideTop        int
-	diffSingle         bool
-	diffShowHelp       bool
-	animFrame          int  // monotonically increasing animation frame (spinner ticks)
-	introFrame         int  // logo intro progress, 0..introFrames
-	introActive        bool // logo intro is playing
-	frame              *FrameSnapshot
-	pendingScrollDelta int
-	needsClamp         bool
-	metrics            *frameMetrics
+	readClipboard        func(context.Context) (clipboardContent, error)
+	clipboardPending     bool
+	pastedSeq            int
+	pastedBlocks         map[string]string
+	inputRevision        uint64
+	spinnerScheduled     bool
+	historySearch        bool
+	historyQuery         string
+	historyMatch         int
+	initialPrompt        string
+	showSessionPicker    bool
+	app                  *App
+	evCh                 <-chan schema.AgentEvent // active run's event channel, nil if idle
+	spinner              int
+	width                int
+	height               int
+	scrollOffset         int // lines scrolled up from bottom (0 = follow latest)
+	cursor               int // rune offset inside m.app.Input
+	history              []string
+	histIdx              int // -1 when not browsing history
+	askBuf               string
+	askCursor            int
+	permIdx              int
+	permFeedback         string
+	runStart             time.Time // current run's start, zero when idle
+	confirm              bool      // ctrl+c quit confirmation pending
+	confirmAt            time.Time
+	escapeAt             time.Time
+	inputColumn          int
+	verticalInput        bool
+	compacting           bool
+	customBusy           bool
+	scrollTop            int
+	scrollPinned         bool
+	req                  *uiRequestMsg
+	reqWaiting           bool
+	renderCache          *RenderCache
+	quitting             bool
+	slashIdx             int
+	slashScroll          int
+	slashDismissed       bool
+	modal                modalKind
+	modalQuery           string
+	modalIdx             int
+	modalScroll          int
+	modalRev             uint64
+	modalItemsCache      *modalItemsCache
+	modalBgCache         *modalBgCache
+	connectTarget        string
+	connectKeyBuf        string
+	themeBackup          string
+	sessionAllProjects   bool
+	renameTarget         string
+	renameBuf            string
+	infoKind             string
+	rewindMode           checkpoint.RewindMode
+	vimNormal            bool
+	vimPending           string
+	diffReport           DiffReport
+	diffRev              uint64
+	diffDocCache         *diffDocCache
+	completionCache      *completionCache
+	diffFileIdx          int
+	diffScroll           int
+	diffHoriz            int
+	diffSideTop          int
+	diffSingle           bool
+	diffShowHelp         bool
+	subagentIdx          int
+	subagentScroll       int
+	subagentShowInactive bool
+	animFrame            int  // monotonically increasing animation frame (spinner ticks)
+	introFrame           int  // logo intro progress, 0..introFrames
+	introActive          bool // logo intro is playing
+	frame                *FrameSnapshot
+	pendingScrollDelta   int
+	needsClamp           bool
+	metrics              *frameMetrics
 }
 
 func newModel(app *App) model {
@@ -113,15 +128,19 @@ func newModel(app *App) model {
 		}
 	}
 	return model{
-		readClipboard: readClipboard,
-		history:       promptHistory(app),
-		app:           app,
-		width:         defaultWidth,
-		height:        defaultHeight,
-		histIdx:       -1,
-		renderCache:   NewRenderCache(),
-		introActive:   app != nil && app.AnimationsEnabled(),
-		reqWaiting:    app != nil && app.reqCh != nil,
+		readClipboard:   readClipboard,
+		history:         promptHistory(app),
+		app:             app,
+		width:           defaultWidth,
+		height:          defaultHeight,
+		histIdx:         -1,
+		renderCache:     NewRenderCache(),
+		diffDocCache:    &diffDocCache{},
+		completionCache: &completionCache{},
+		modalItemsCache: &modalItemsCache{},
+		modalBgCache:    &modalBgCache{},
+		introActive:     app != nil && app.AnimationsEnabled(),
+		reqWaiting:      app != nil && app.reqCh != nil,
 	}
 }
 
@@ -219,11 +238,15 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.Height > 0 {
 			m.height = msg.Height
 		}
+		if m.modal != modalNone {
+			m.syncModalScroll()
+		}
 		m.queueClamp()
 		return m, nil
 	case spinnerTickMsg:
 		m.spinnerScheduled = false
-		if m.evCh == nil && !m.app.IsRunning() {
+		hasSubRunning := m.app != nil && m.app.Subagents != nil && m.app.Subagents.HasRunning()
+		if m.evCh == nil && !m.app.IsRunning() && !hasSubRunning {
 			return m, nil
 		}
 		m.spinnerScheduled = true
@@ -241,6 +264,7 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, introTick()
 	case catalogRefreshedMsg:
+		m.modalRev++
 		return m, nil
 	case compactDoneMsg:
 		m.compacting = false
@@ -261,6 +285,7 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.diffReport = msg.report
+		m.diffRev++
 		if m.diffFileIdx >= len(msg.report.Files) || m.diffFileIdx < 0 {
 			m.diffFileIdx = 0
 		}
@@ -300,6 +325,8 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			dismissUIRequest(m.req.req)
 			m.req = nil // drop any prompt orphaned by an aborted run
 			m.askBuf = ""
+			m.askCursor = 0
+			m.askCursor = 0
 			cmd = m.armWaitRequest()
 		}
 		m.queueClamp()
@@ -337,6 +364,9 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.askBuf = ""
+		m.askCursor = 0
+		m.permIdx = 0
+		m.permFeedback = ""
 		m.req = &msg
 		// Keep the listener paused while this prompt is on screen so queued
 		// requests remain buffered in reqCh and cannot clobber m.req.
@@ -349,6 +379,15 @@ func (m model) updateState(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.scrollDiffBy(-3)
 			case tea.MouseButtonWheelDown:
 				m.scrollDiffBy(3)
+			}
+			return m, nil
+		}
+		if m.modal == modalSubagents {
+			switch msg.Button {
+			case tea.MouseButtonWheelUp:
+				m.scrollSubagentBy(3)
+			case tea.MouseButtonWheelDown:
+				m.scrollSubagentBy(-3)
 			}
 			return m, nil
 		}

@@ -92,7 +92,7 @@ func TestEditMultipleMatchLineNumbersAndNearMatchDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	run(t, ctx, "read", `{"path":"drift.txt"}`)
-	driftRes := run(t, ctx, "edit", `{"path":"drift.txt","oldText":"func computeValue() int {\n    return 42\n}","newText":"func computeValue() int {\n    return 99\n}"}`)
+	driftRes := run(t, ctx, "edit", `{"path":"drift.txt","oldText":"func computeValue() int {\n    return 43\n}","newText":"func computeValue() int {\n    return 99\n}"}`)
 	if !driftRes.IsErr {
 		t.Fatalf("expected failed match on indentation drift, got %+v", driftRes)
 	}

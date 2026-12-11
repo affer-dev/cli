@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -124,7 +125,7 @@ func CollectDiff(root, homeDir string) DiffReport {
 		return rep
 	}
 	topLevel := strings.TrimSpace(string(topOut))
-	_, _, headErr := gitCmdOutput(ctx, root, "rev-parse", "--verify", "HEAD")
+	headOut, _, headErr := gitCmdOutput(ctx, root, "rev-parse", "--abbrev-ref", "HEAD")
 	hasHEAD := headErr == nil
 
 	isHomeRoot := sameDirPath(topLevel, homeDir)
@@ -135,10 +136,8 @@ func CollectDiff(root, homeDir string) DiffReport {
 
 	if hasHEAD {
 		rep.BaseLabel = "HEAD"
-		if bOut, _, berr := gitCmdOutput(ctx, root, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
-			if br := strings.TrimSpace(string(bOut)); br != "" && br != "HEAD" {
-				rep.Branch = br
-			}
+		if br := strings.TrimSpace(string(headOut)); br != "" && br != "HEAD" {
+			rep.Branch = br
 		}
 	} else {
 		rep.BaseLabel = "unborn"
@@ -150,7 +149,43 @@ func CollectDiff(root, homeDir string) DiffReport {
 	} else {
 		statusArgs = append(statusArgs, "--untracked-files=all")
 	}
-	stOut, stTrunc, stErr := gitCmdOutput(ctx, topLevel, statusArgs...)
+
+	var (
+		stOut   []byte
+		stTrunc bool
+		stErr   error
+		dOut1   []byte
+		dTrunc1 bool
+		dErr1   error
+		dOut2   []byte
+		dTrunc2 bool
+		dErr2   error
+		wg      sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		stOut, stTrunc, stErr = gitCmdOutput(ctx, topLevel, statusArgs...)
+	}()
+	if hasHEAD {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dOut1, dTrunc1, dErr1 = gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD")
+		}()
+	} else {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			dOut1, dTrunc1, dErr1 = gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached")
+		}()
+		go func() {
+			defer wg.Done()
+			dOut2, dTrunc2, dErr2 = gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color")
+		}()
+	}
+	wg.Wait()
+
 	if stErr != nil {
 		rep.StatusMsg = "diff unavailable (not a git repository or git not installed)"
 		return rep
@@ -178,25 +213,16 @@ func CollectDiff(root, homeDir string) DiffReport {
 	}
 
 	var diffParts []string
-	if hasHEAD {
-		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"); derr == nil {
-			rep.Truncated = rep.Truncated || truncated
-			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
-				diffParts = append(diffParts, s)
-			}
+	if dErr1 == nil {
+		rep.Truncated = rep.Truncated || dTrunc1
+		if s := strings.TrimRight(string(dOut1), "\r\n"); s != "" {
+			diffParts = append(diffParts, s)
 		}
-	} else {
-		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"); derr == nil {
-			rep.Truncated = rep.Truncated || truncated
-			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
-				diffParts = append(diffParts, s)
-			}
-		}
-		if dOut, truncated, derr := gitCmdOutput(ctx, topLevel, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-color"); derr == nil {
-			rep.Truncated = rep.Truncated || truncated
-			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
-				diffParts = append(diffParts, s)
-			}
+	}
+	if !hasHEAD && dErr2 == nil {
+		rep.Truncated = rep.Truncated || dTrunc2
+		if s := strings.TrimRight(string(dOut2), "\r\n"); s != "" {
+			diffParts = append(diffParts, s)
 		}
 	}
 	rep.RawDiff = strings.Join(diffParts, "\n")

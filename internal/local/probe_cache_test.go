@@ -299,3 +299,50 @@ func TestShowOllamaModelDeterministicContextLength(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeNilContextDoesNotPanic(t *testing.T) {
+	InvalidateProbeCache()
+	t.Cleanup(InvalidateProbeCache)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3:8b"}]}`))
+		case "/api/show":
+			_, _ = w.Write([]byte(`{"details":{"parameter_size":"8B"},"model_info":{"general.context_length":32768}}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo-model"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. ProbeServer with nil ctx.
+	st := ProbeServer(nil, "ollama", "ollama", srv.URL)
+	if !st.Reachable || len(st.Models) != 1 || st.Models[0].ModelID != "qwen3:8b" {
+		t.Fatalf("ProbeServer(nil, ...) = %+v, want reachable with qwen3:8b", st)
+	}
+
+	// 2. ProbeModel with nil ctx.
+	dm, err := ProbeModel(nil, "ollama", srv.URL, "qwen3:8b")
+	if err != nil || dm == nil || dm.ContextWindow != 32768 {
+		t.Fatalf("ProbeModel(nil, ...) = (%+v, %v), want ContextWindow=32768", dm, err)
+	}
+
+	// 3. ProbeAll with nil ctx (override all 3 default providers to local httptest server).
+	results := ProbeAll(nil, map[string]string{
+		"ollama":   srv.URL,
+		"llamacpp": srv.URL,
+		"vllm":     srv.URL,
+	})
+	if len(results) != 3 {
+		t.Fatalf("ProbeAll(nil, ...) len = %d, want 3", len(results))
+	}
+	for _, r := range results {
+		if !r.Reachable {
+			t.Errorf("ProbeAll(nil, ...) provider %q unreachable: %+v", r.Provider, r)
+		}
+	}
+}

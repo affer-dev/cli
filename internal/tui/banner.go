@@ -312,14 +312,14 @@ func RenderBannerAnimated(in BannerInfo, t Theme, width int, phase float64) stri
 		}
 	}
 
-	// Build outer rounded frame with consistent 1-row top/bottom and 2-3 col horizontal padding.
+	// Build outer sharp frame with consistent 1-row top/bottom and 2-3 col horizontal padding.
 	innerSpan := cardW - 2
 	titleClip := ansi.Truncate(title, maxInt(4, innerSpan-6), "…")
 	dashes := maxInt(innerSpan-3-ansi.StringWidth(titleClip), 0)
 
 	prefix := strings.Repeat(" ", marginLeft)
-	top := prefix + borderStyle.Render("╭─ ") + titleStyle.Render(titleClip) + borderStyle.Render(" "+strings.Repeat("─", dashes)+"╮")
-	bottom := prefix + borderStyle.Render("╰"+strings.Repeat("─", innerSpan)+"╯")
+	top := prefix + borderStyle.Render("┌─ ") + titleStyle.Render(titleClip) + borderStyle.Render(" "+strings.Repeat("─", dashes)+"┐")
+	bottom := prefix + borderStyle.Render("└"+strings.Repeat("─", innerSpan)+"┘")
 	side := borderStyle.Render("│")
 	blankRow := prefix + side + strings.Repeat(" ", innerSpan) + side
 	hPad := strings.Repeat(" ", padX)

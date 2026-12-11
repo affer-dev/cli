@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +17,44 @@ import (
 
 const maxMCPHTTPBodyBytes = 8 * 1024 * 1024
 
+// errMCPSessionExpired signals that the server rejected an existing
+// Mcp-Session-Id with HTTP 404 per the MCP Streamable HTTP specification.
+var errMCPSessionExpired = errors.New("mcp: http session expired")
+
+// mcpHTTPTransport is shared across MCP Streamable HTTP connections so parallel
+// tool calls reuse keep-alive HTTP/1.1 & HTTP/2 connections instead of hitting
+// http.DefaultTransport's MaxIdleConnsPerHost=2 cap.
+var mcpHTTPTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	MaxIdleConns:          32,
+	MaxIdleConnsPerHost:   8,
+	IdleConnTimeout:       90 * time.Second,
+	ForceAttemptHTTP2:     true,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+	TLSClientConfig: &tls.Config{
+		ClientSessionCache: tls.NewLRUClientSessionCache(32),
+	},
+}
+
+func (c *Conn) newHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: mcpHTTPTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if len(via) > 0 && !sameMCPOrigin(req.URL, via[0].URL) {
+				for key := range c.cfg.Headers {
+					req.Header.Del(key)
+				}
+				req.Header.Del("Mcp-Session-Id")
+			}
+			return nil
+		},
+	}
+}
+
 // startHTTP prepares the Streamable HTTP/SSE transport state.
 func (c *Conn) startHTTP() error {
 	if c.cfg.URL == "" {
@@ -24,6 +64,11 @@ func (c *Conn) startHTTP() error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("http transport requires valid http(s) url: %q", c.cfg.URL)
 	}
+	c.mu.Lock()
+	if c.httpClient == nil {
+		c.httpClient = c.newHTTPClient()
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -62,24 +107,14 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 	}
 	c.mu.Lock()
 	sid := c.sessionID
+	client := c.httpClient
+	if client == nil {
+		client = c.newHTTPClient()
+		c.httpClient = client
+	}
 	c.mu.Unlock()
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
-	}
-	client := &http.Client{
-		Timeout: callTimeout + 5*time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			if len(via) > 0 && !sameMCPOrigin(req.URL, via[0].URL) {
-				for key := range c.cfg.Headers {
-					req.Header.Del(key)
-				}
-				req.Header.Del("Mcp-Session-Id")
-			}
-			return nil
-		},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -90,6 +125,18 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 		c.mu.Lock()
 		c.sessionID = newSID
 		c.mu.Unlock()
+	}
+	if resp.StatusCode == http.StatusNotFound && sid != "" {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		c.mu.Lock()
+		if c.sessionID == sid {
+			c.sessionID = ""
+		}
+		c.mu.Unlock()
+		if detail := strings.TrimSpace(string(b)); detail != "" {
+			return fmt.Errorf("%w (http 404: %s)", errMCPSessionExpired, detail)
+		}
+		return fmt.Errorf("%w (http 404)", errMCPSessionExpired)
 	}
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -110,6 +157,10 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 	if err != nil {
 		return err
 	}
+	// Drain any short trailing bytes (e.g. final blank lines, [DONE] frames, or
+	// chunked-encoding trailer) so HTTP/1.1 keep-alive connections return cleanly
+	// to mcpHTTPTransport's idle pool instead of being torn down on Close.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if expectReply && !delivered {
 		return fmt.Errorf("mcp: http response did not include result for rpc id %d", reqID)
 	}

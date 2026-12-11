@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/procenv"
 )
 
@@ -93,29 +94,8 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file")
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
-	}
-	return data, nil
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return data, err
 }
 
 func normalizeLineEndings(s string) string {
@@ -542,6 +522,9 @@ func runShell(parent context.Context, command, dir string, timeout time.Duration
 	if parent == nil {
 		parent = context.Background()
 	}
+	if err := parent.Err(); err != nil {
+		return fmt.Sprintf("[command error: %v]", err)
+	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	prep, prepErr := prepareShell(ctx, command, dir)
@@ -560,12 +543,14 @@ func runShell(parent context.Context, command, dir string, timeout time.Duration
 	if startErr := c.Start(); startErr != nil {
 		err = startErr
 	} else {
+		pg := procenv.AssignProcessGroup(c)
+		defer pg.Release()
 		done := make(chan error, 1)
 		go func() { done <- c.Wait() }()
 		select {
 		case err = <-done:
 		case <-ctx.Done():
-			procenv.KillTree(c)
+			pg.Kill(c)
 			<-done
 			err = ctx.Err()
 		}

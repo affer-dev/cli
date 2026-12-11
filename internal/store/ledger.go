@@ -80,19 +80,20 @@ func (s *Store) appendMessageLedgerLocked(msg *schema.Message, writeRollout bool
 		if err != nil {
 			return err
 		}
-		ord := st.NextRolloutOrdinal
-		off := st.NextRolloutByteOffset
-		for _, payload := range payloads {
-			rec, nOrd, nOff, aerr := rollout.AppendRecordDetail(sess.RolloutPath, ord, rollout.TypeResponseItem, payload)
-			if aerr != nil {
-				return aerr
-			}
-			appendedRecs = append(appendedRecs, rec)
-			ord = nOrd
-			off = nOff
+		batchPayloads := make([]any, len(payloads))
+		for i, payload := range payloads {
+			batchPayloads[i] = payload
 		}
-		nextOrd = ord
-		nextOff = off
+		recs, nOrd, nOff, aerr := rollout.AppendRecordsBatch(sess.RolloutPath, st.NextRolloutOrdinal, rollout.TypeResponseItem, batchPayloads)
+		if aerr != nil {
+			return aerr
+		}
+		appendedRecs = recs
+		nextOrd = nOrd
+		nextOff = nOff
+		if len(payloads) == 0 {
+			nextOff = st.NextRolloutByteOffset
+		}
 	}
 
 	tx, err := s.db.Begin()
@@ -226,6 +227,9 @@ func (s *Store) reconcileSessionLocked(sessionID string) (*schema.ProjectionStat
 	}
 	if sess.RolloutPath == "" || sess.Ephemeral {
 		return st, nil
+	}
+	if _, err := rollout.RepairTornTail(sess.RolloutPath); err != nil {
+		return nil, err
 	}
 	recs, nextOff, nextOrd, err := rollout.ReadFromOffset(sess.RolloutPath, st.NextRolloutByteOffset, st.NextRolloutOrdinal)
 	if err != nil {

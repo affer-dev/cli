@@ -19,6 +19,7 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/telemetry"
+	"github.com/affer-dev/affer/internal/tools"
 )
 
 // fakeProvider replays scripted event slices per Chat call.
@@ -225,7 +226,8 @@ func TestParallelReadBatchConcurrent(t *testing.T) {
 	defer cancel()
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
-	env.ag.opts.Hooks.Task = func(desc, prompt, agentName string) (string, error) {
+	env.ag.opts.Hooks.Task = func(req tools.TaskRequest) (string, error) {
+		desc := req.Description
 		started <- struct{}{}
 		select {
 		case <-release:
@@ -487,13 +489,13 @@ func TestAutoCompactRecoversFromProviderOverflow(t *testing.T) {
 
 func TestMaxTokensCompletion(t *testing.T) {
 	env, _ := newEnv(t)
-	env.fp.scripts = [][]schema.AiEvent{
-		{
-			{Type: "text_delta", Text: "partial"},
-			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 4096}},
-			{Type: "end", StopReason: schema.StopMaxTokens},
-		},
+	truncScript := []schema.AiEvent{
+		{Type: "text_delta", Text: "partial"},
+		{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 4096}},
+		{Type: "end", StopReason: schema.StopMaxTokens},
 	}
+	// Initial attempt + 3 silent continuations all hit max_tokens -> fails cleanly.
+	env.fp.scripts = [][]schema.AiEvent{truncScript, truncScript, truncScript, truncScript}
 	ch, _ := env.ag.RunSession(context.Background(), "s1", "hi", nil)
 	evs := drain(t, ch)
 	done := findEvent(evs, "complete")
@@ -503,6 +505,76 @@ func TestMaxTokensCompletion(t *testing.T) {
 	errEv := findEvent(evs, "error")
 	if errEv == nil || !strings.Contains(errEv.Message, "max_tokens") {
 		t.Fatalf("expected explicit truncation error, got %+v", errEv)
+	}
+	for _, ev := range evs {
+		if ev.Type == "notice" {
+			t.Fatalf("expected silent continuations without notice events, got %+v", ev)
+		}
+	}
+	if env.fp.call != 4 {
+		t.Fatalf("provider calls = %d, want 4 (1 initial + 3 continuations)", env.fp.call)
+	}
+}
+
+func TestMaxTokensAutoContinueRecovers(t *testing.T) {
+	env, _ := newEnv(t)
+	env.fp.scripts = [][]schema.AiEvent{
+		{
+			{Type: "text_delta", Text: "part 1 "},
+			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 4096}},
+			{Type: "end", StopReason: schema.StopMaxTokens},
+		},
+		{
+			{Type: "text_delta", Text: "part 2"},
+			{Type: "usage", Usage: &schema.Usage{Input: 120, Output: 30}},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+	}
+	ch, _ := env.ag.RunSession(context.Background(), "s1", "hi", nil)
+	evs := drain(t, ch)
+	done := findEvent(evs, "complete")
+	if done == nil || done.Reason != schema.CompleteDone {
+		t.Fatalf("expected complete done after continuation, got %+v", done)
+	}
+	for _, ev := range evs {
+		if ev.Type == "notice" || ev.Type == "error" {
+			t.Fatalf("expected silent recovery with zero notice/error events, got %+v", ev)
+		}
+	}
+}
+
+func TestMaxTokensAutoContinueRecoversUpToThree(t *testing.T) {
+	env, _ := newEnv(t)
+	trunc := func(part string) []schema.AiEvent {
+		return []schema.AiEvent{
+			{Type: "text_delta", Text: part},
+			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 4096}},
+			{Type: "end", StopReason: schema.StopMaxTokens},
+		}
+	}
+	env.fp.scripts = [][]schema.AiEvent{
+		trunc("p1 "),
+		trunc("p2 "),
+		trunc("p3 "),
+		{
+			{Type: "text_delta", Text: "p4"},
+			{Type: "usage", Usage: &schema.Usage{Input: 200, Output: 25}},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+	}
+	ch, _ := env.ag.RunSession(context.Background(), "s1", "hi", nil)
+	evs := drain(t, ch)
+	done := findEvent(evs, "complete")
+	if done == nil || done.Reason != schema.CompleteDone {
+		t.Fatalf("expected complete done after 3 continuations, got %+v", done)
+	}
+	for _, ev := range evs {
+		if ev.Type == "notice" || ev.Type == "error" {
+			t.Fatalf("expected zero notice/error events across 3 silent continuations, got %+v", ev)
+		}
+	}
+	if env.fp.call != 4 {
+		t.Fatalf("provider calls = %d, want 4", env.fp.call)
 	}
 }
 

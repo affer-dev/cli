@@ -269,3 +269,108 @@ func TestBusMultilineLogSanitizationPreservesInMemoryEvent(t *testing.T) {
 		t.Fatalf("expected escaped CRLF/LF in log line, got %q", lines[0])
 	}
 }
+
+func TestScrubSecretsMixedCaseAndEdgeCases(t *testing.T) {
+	cases := []struct {
+		name           string
+		in             string
+		wantExact      string
+		mustNotContain string
+	}{
+		{
+			name:           "empty string",
+			in:             "",
+			wantExact:      "",
+			mustNotContain: "***",
+		},
+		{
+			name:           "mixed-case bearer",
+			in:             "header BeArEr secret.jwt.token123",
+			wantExact:      "header Bearer ***",
+			mustNotContain: "secret.jwt.token123",
+		},
+		{
+			name:           "uppercase basic auth",
+			in:             "AUTHORIZATION: BASIC dXNlcjpwYXNzMTIz",
+			wantExact:      "AUTHORIZATION: BASIC ***",
+			mustNotContain: "dXNlcjpwYXNzMTIz",
+		},
+		{
+			name:           "mixed-case X-Api-Key header",
+			in:             `{"X-Api-Key": "sk-live-secret-999"}`,
+			mustNotContain: "sk-live-secret-999",
+		},
+		{
+			name:           "mixed-case X-Goog-Api-Key header",
+			in:             "X-Goog-Api-Key: goog_secret_value_123",
+			wantExact:      "X-Goog-Api-Key: ***",
+			mustNotContain: "goog_secret_value_123",
+		},
+		{
+			name:           "uppercase HTTPS url creds",
+			in:             "HTTPS://alice:TopSecret99@example.com/repo.git",
+			wantExact:      "HTTPS://***@example.com/repo.git",
+			mustNotContain: "TopSecret99",
+		},
+		{
+			name:           "uppercase query API_KEY",
+			in:             "GET https://api.example.com/v1?API_KEY=upperSecret42&ok=1",
+			wantExact:      "GET https://api.example.com/v1?API_KEY=***&ok=1",
+			mustNotContain: "upperSecret42",
+		},
+		{
+			name:           "mixed-case query Access_Token",
+			in:             "https://api.example.com/v1?x=1&Access_Token=tok_mixed_42",
+			wantExact:      "https://api.example.com/v1?x=1&Access_Token=***",
+			mustNotContain: "tok_mixed_42",
+		},
+		{
+			name:           "mixed-case query Auth_Token",
+			in:             "https://api.example.com/v1?Auth_Token=auth_mixed_99",
+			wantExact:      "https://api.example.com/v1?Auth_Token=***",
+			mustNotContain: "auth_mixed_99",
+		},
+		{
+			name:      "collapses double masks",
+			in:        "already ****** masked",
+			wantExact: "already *** masked",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ScrubSecrets(tc.in)
+			if tc.wantExact != "" || tc.in == "" {
+				if got != tc.wantExact {
+					t.Errorf("ScrubSecrets(%q) = %q, want %q", tc.in, got, tc.wantExact)
+				}
+			}
+			if tc.mustNotContain != "" && strings.Contains(got, tc.mustNotContain) {
+				t.Errorf("ScrubSecrets(%q) = %q, still contains %q", tc.in, got, tc.mustNotContain)
+			}
+		})
+	}
+}
+
+func BenchmarkBusPublishNoLogFile(b *testing.B) {
+	bus := NewBus()
+	ev := Event{
+		Source:  "agent",
+		Level:   "info",
+		Message: "completed tool call read_file on internal/tui/view.go in 12ms",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		bus.Publish(ev)
+	}
+}
+
+func BenchmarkScrubSecretsCleanText(b *testing.B) {
+	msg := "completed tool call read_file on internal/tui/view.go (256 lines, 4.2 KiB) in 12ms"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ScrubSecrets(msg)
+	}
+}

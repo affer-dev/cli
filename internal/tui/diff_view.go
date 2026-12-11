@@ -11,22 +11,32 @@ import (
 )
 
 func (m model) diffLayoutDims() (w, h, sidebarW, mainW, cardW, viewH int) {
-	w = max(40, m.width)
-	h = max(10, m.height)
+	w = m.width
+	if w <= 0 {
+		w = 80
+	}
+	h = m.height
+	if h <= 0 {
+		h = 24
+	}
 	helpRows := 0
-	if m.diffShowHelp {
+	if m.diffShowHelp && h > 1 {
 		helpRows = 1
 	}
 	if w >= 72 {
 		sidebarW = min(34, max(24, w/4))
-		mainW = max(24, w-sidebarW-1) // 1 col divider
-		viewH = max(4, h-helpRows)
+		mainW = max(1, w-sidebarW-1) // 1 col divider
+		viewH = max(1, h-helpRows)
 	} else {
 		sidebarW = 0
 		mainW = w
-		viewH = max(4, h-2-helpRows) // 2-row compact top bar when narrow
+		topRows := 2
+		if h-helpRows <= 2 {
+			topRows = 0
+		}
+		viewH = max(1, h-topRows-helpRows)
 	}
-	cardW = max(20, mainW-2) // 1 space horizontal margin on each side
+	cardW = max(1, mainW-2) // 1 space horizontal margin on each side
 	return
 }
 
@@ -110,6 +120,7 @@ func (m model) handleDiffKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case " ":
 		m.diffReport.Files[m.diffFileIdx].Reviewed = !m.diffReport.Files[m.diffFileIdx].Reviewed
+		m.diffRev++
 		if m.diffReport.Files[m.diffFileIdx].Reviewed && n > 1 {
 			for step := 1; step < n; step++ {
 				cand := (m.diffFileIdx + step) % n
@@ -191,7 +202,7 @@ func (m *model) scrollDiffBy(deltaLines int) {
 
 func (m model) renderDiffViewer() string {
 	t := m.app.Theme
-	w, _, sidebarW, mainW, cardW, viewH := m.diffLayoutDims()
+	w, h, sidebarW, mainW, cardW, viewH := m.diffLayoutDims()
 
 	docLines, _ := m.buildDiffDoc(cardW)
 	bodyH := max(3, viewH-2)
@@ -273,10 +284,11 @@ func (m model) renderDiffViewer() string {
 		body = strings.Join(append(topBar, rightRows...), "\n")
 	}
 
-	if !m.diffShowHelp {
-		return body
+	rendered := body
+	if m.diffShowHelp && h > 1 {
+		rendered = body + "\n" + m.renderDiffHelpBar(w)
 	}
-	return body + "\n" + m.renderDiffHelpBar(w)
+	return clampExactFrame(rendered, w, h)
 }
 
 func (m model) renderCompactDiffTopBar(w int) []string {
@@ -491,8 +503,38 @@ func (m model) renderDiffHelpBar(w int) string {
 		Render(help)
 }
 
+type diffDocCacheKey struct {
+	diffRev     uint64
+	cardW       int
+	diffSingle  bool
+	diffFileIdx int
+	diffHoriz   int
+	themeName   string
+	noColor     bool
+}
+
+type diffDocCache struct {
+	valid       bool
+	key         diffDocCacheKey
+	lines       []string
+	fileOffsets []int
+}
+
 func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 	t := m.app.Theme
+	key := diffDocCacheKey{
+		diffRev:     m.diffRev,
+		cardW:       cardW,
+		diffSingle:  m.diffSingle,
+		diffFileIdx: m.diffFileIdx,
+		diffHoriz:   m.diffHoriz,
+		themeName:   t.Palette.Name,
+		noColor:     t.NoColor,
+	}
+	if m.diffDocCache != nil && m.diffDocCache.valid && m.diffDocCache.key == key {
+		return m.diffDocCache.lines, m.diffDocCache.fileOffsets
+	}
+
 	files := m.diffReport.Files
 	fileOffsets = make([]int, len(files))
 
@@ -501,7 +543,38 @@ func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 	addBg := lipgloss.Color(t.Palette.DiffAdd)
 	delBg := lipgloss.Color(t.Palette.DiffDel)
 
-	padCard := func(s string, bg lipgloss.Color) string {
+	// Hoist invariant styles outside the file and line loops.
+	var (
+		surfPadSt  = lipgloss.NewStyle().Background(surf)
+		hdrPadSt   = lipgloss.NewStyle().Background(hdrBg)
+		addPadSt   = lipgloss.NewStyle().Background(addBg)
+		delPadSt   = lipgloss.NewStyle().Background(delBg)
+		barDimSt   = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Dim))
+		barSelSt   = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true)
+		hdrTitleSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Text)).Bold(true)
+		hdrAddSt   = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Success)).Bold(true)
+		hdrDelSt   = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Error)).Bold(true)
+		badgeAddSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Success)).Bold(true)
+		badgeDelSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Error)).Bold(true)
+		badgeRenSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Tool)).Bold(true)
+		badgeModSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true)
+		emptyDimSt = lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Dim))
+		hunkSt     = lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Tool))
+		addNumSt   = lipgloss.NewStyle().Background(addBg).Foreground(lipgloss.Color(t.Palette.Dim))
+		addTextSt  = lipgloss.NewStyle().Background(addBg).Foreground(lipgloss.Color(t.Palette.Success))
+		delNumSt   = lipgloss.NewStyle().Background(delBg).Foreground(lipgloss.Color(t.Palette.Dim))
+		delTextSt  = lipgloss.NewStyle().Background(delBg).Foreground(lipgloss.Color(t.Palette.Error))
+		ctxNumSt   = lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Dim))
+		ctxTextSt  = lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Text))
+	)
+	ruleLine := strings.Repeat("─", cardW)
+	var ruleStyled, hdrSpace string
+	if !t.NoColor {
+		ruleStyled = lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Border)).Render(ruleLine)
+		hdrSpace = hdrPadSt.Render(" ")
+	}
+
+	padCard := func(s string, padSt lipgloss.Style) string {
 		cur := ansi.StringWidth(s)
 		if t.NoColor {
 			if cur < cardW {
@@ -510,7 +583,7 @@ func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 			return ansi.Truncate(s, cardW, "")
 		}
 		if cur < cardW {
-			s += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", cardW-cur))
+			s += padSt.Render(strings.Repeat(" ", cardW-cur))
 		} else if cur > cardW {
 			s = ansi.Truncate(s, cardW, "")
 		}
@@ -549,27 +622,36 @@ func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 			if selected {
 				marker = "> "
 			}
-			lines = append(lines, padCard(marker+badge+" "+titlePath+strings.Repeat(" ", gap)+addStat+" "+delStat+" ", ""))
-			lines = append(lines, strings.Repeat("─", cardW))
+			lines = append(lines, padCard(marker+badge+" "+titlePath+strings.Repeat(" ", gap)+addStat+" "+delStat+" ", hdrPadSt))
+			lines = append(lines, ruleLine)
 		} else {
-			barSt := lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Dim))
+			barSt := barDimSt
 			barCh := " "
 			if selected {
-				barSt = lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true)
+				barSt = barSelSt
 				barCh = "▌"
 			}
+			badgeSt := badgeModSt
+			switch badge {
+			case "A":
+				badgeSt = badgeAddSt
+			case "D":
+				badgeSt = badgeDelSt
+			case "R":
+				badgeSt = badgeRenSt
+			}
 			hdr := barSt.Render(barCh) +
-				lipgloss.NewStyle().Background(hdrBg).Render(" ") +
-				lipgloss.NewStyle().Background(hdrBg).Foreground(diffStatusColor(t.Palette, badge)).Bold(true).Render(badge) +
-				lipgloss.NewStyle().Background(hdrBg).Render(" ") +
-				lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(titlePath) +
-				lipgloss.NewStyle().Background(hdrBg).Render(strings.Repeat(" ", gap)) +
-				lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Success)).Bold(true).Render(addStat) +
-				lipgloss.NewStyle().Background(hdrBg).Render(" ") +
-				lipgloss.NewStyle().Background(hdrBg).Foreground(lipgloss.Color(t.Palette.Error)).Bold(true).Render(delStat) +
-				lipgloss.NewStyle().Background(hdrBg).Render(" ")
-			lines = append(lines, padCard(hdr, hdrBg))
-			lines = append(lines, lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Border)).Render(strings.Repeat("─", cardW)))
+				hdrSpace +
+				badgeSt.Render(badge) +
+				hdrSpace +
+				hdrTitleSt.Render(titlePath) +
+				hdrPadSt.Render(strings.Repeat(" ", gap)) +
+				hdrAddSt.Render(addStat) +
+				hdrSpace +
+				hdrDelSt.Render(delStat) +
+				hdrSpace
+			lines = append(lines, padCard(hdr, hdrPadSt))
+			lines = append(lines, ruleStyled)
 		}
 
 		if len(f.Lines) == 0 {
@@ -578,9 +660,9 @@ func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 				msg = "  (new untracked file)"
 			}
 			if t.NoColor {
-				lines = append(lines, padCard(msg, ""))
+				lines = append(lines, padCard(msg, surfPadSt))
 			} else {
-				lines = append(lines, padCard(lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Dim)).Render(msg), surf))
+				lines = append(lines, padCard(emptyDimSt.Render(msg), surfPadSt))
 			}
 			lines = append(lines, "")
 			continue
@@ -594,42 +676,45 @@ func (m model) buildDiffDoc(cardW int) (lines []string, fileOffsets []int) {
 			case DiffLineHunk:
 				hunkTxt := "  " + ansi.Truncate(dl.Text, max(8, cardW-3), "…")
 				if t.NoColor {
-					lines = append(lines, padCard(hunkTxt, ""))
+					lines = append(lines, padCard(hunkTxt, surfPadSt))
 				} else {
-					lines = append(lines, padCard(lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Tool)).Render(hunkTxt), surf))
+					lines = append(lines, padCard(hunkSt.Render(hunkTxt), surfPadSt))
 				}
 			case DiffLineAdd:
 				numStr := fmt.Sprintf("%*d", gutterW, dl.NewNum)
 				if t.NoColor {
-					lines = append(lines, padCard(numStr+" + "+text, ""))
+					lines = append(lines, padCard(numStr+" + "+text, addPadSt))
 				} else {
-					row := lipgloss.NewStyle().Background(addBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(numStr) +
-						lipgloss.NewStyle().Background(addBg).Foreground(lipgloss.Color(t.Palette.Success)).Render(" + "+text)
-					lines = append(lines, padCard(row, addBg))
+					row := addNumSt.Render(numStr) + addTextSt.Render(" + "+text)
+					lines = append(lines, padCard(row, addPadSt))
 				}
 			case DiffLineDel:
 				numStr := fmt.Sprintf("%*d", gutterW, dl.OldNum)
 				if t.NoColor {
-					lines = append(lines, padCard(numStr+" - "+text, ""))
+					lines = append(lines, padCard(numStr+" - "+text, delPadSt))
 				} else {
-					row := lipgloss.NewStyle().Background(delBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(numStr) +
-						lipgloss.NewStyle().Background(delBg).Foreground(lipgloss.Color(t.Palette.Error)).Render(" - "+text)
-					lines = append(lines, padCard(row, delBg))
+					row := delNumSt.Render(numStr) + delTextSt.Render(" - "+text)
+					lines = append(lines, padCard(row, delPadSt))
 				}
 			default:
 				numStr := fmt.Sprintf("%*d", gutterW, dl.NewNum)
 				if t.NoColor {
-					lines = append(lines, padCard(numStr+"   "+text, ""))
+					lines = append(lines, padCard(numStr+"   "+text, surfPadSt))
 				} else {
-					row := lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Dim)).Render(numStr+"   ") +
-						lipgloss.NewStyle().Background(surf).Foreground(lipgloss.Color(t.Palette.Text)).Render(text)
-					lines = append(lines, padCard(row, surf))
+					row := ctxNumSt.Render(numStr+"   ") + ctxTextSt.Render(text)
+					lines = append(lines, padCard(row, surfPadSt))
 				}
 			}
 		}
 
 		// Trailing card spacer row.
 		lines = append(lines, "")
+	}
+	if m.diffDocCache != nil {
+		m.diffDocCache.valid = true
+		m.diffDocCache.key = key
+		m.diffDocCache.lines = lines
+		m.diffDocCache.fileOffsets = fileOffsets
 	}
 	return lines, fileOffsets
 }

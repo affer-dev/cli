@@ -2,13 +2,21 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
 	afercontext "github.com/affer-dev/affer/internal/context"
+	repoindex "github.com/affer-dev/affer/internal/context/index"
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
@@ -42,23 +50,30 @@ type sessionRunState struct {
 	modelID        string
 	cwd            *string
 
-	histMsgs        []schema.Message
-	histCount       int64
-	memText         string
-	repoMapText     string
-	rootMemory      map[string]bool
-	memoryLoaded    bool
-	repoMapLoaded   bool
-	recoveryLevel   int
-	turnLimitStreak int
-	invalidRounds   int
-	contextTokens   int64
-	summaryID       string
-	lastErrTool     string
-	errToolStreak   int
-	lastFailKey     string
-	sameFailStreak  int
-	stopHookActive  bool
+	histMsgs               []schema.Message
+	histCount              int64
+	memText                string
+	repoMapText            string
+	rootMemory             map[string]bool
+	memoryLoaded           bool
+	repoMapLoaded          bool
+	cachedSystem           string
+	cachedTools            []ai.ToolDef
+	cachedPromptReady      bool
+	cachedPlanMode         bool
+	cachedDeferredCount    int
+	recoveryLevel          int
+	turnLimitStreak        int
+	invalidRounds          int
+	contextTokens          int64
+	calibrator             compact.TokenCalibrator
+	summaryID              string
+	lastErrTool            string
+	errToolStreak          int
+	lastFailKey            string
+	sameFailStreak         int
+	stopHookActive         bool
+	maxTokensContinuations int
 
 	turnInTok      int64
 	turnOutTok     int64
@@ -73,7 +88,140 @@ type sessionRunState struct {
 	roundDeniedMu sync.Mutex
 	roundDenied   bool
 
+	editMu             sync.Mutex
+	editedFiles        map[string]struct{}
+	editGen            uint64
+	verifiedAfterEdit  bool
+	verifyGateAttempts int
+
+	initialPrompt   string
+	readOnlyStreak  int
+	scopeGuardFired bool
+
 	reloadHistory func()
+}
+
+func (st *sessionRunState) recordEditedFile(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	st.editMu.Lock()
+	if st.editedFiles == nil {
+		st.editedFiles = map[string]struct{}{}
+	}
+	st.editedFiles[clean] = struct{}{}
+	st.editGen++
+	st.verifiedAfterEdit = false
+	st.editMu.Unlock()
+}
+
+func (st *sessionRunState) removeEditedFile(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	st.editMu.Lock()
+	delete(st.editedFiles, clean)
+	st.editGen++
+	st.editMu.Unlock()
+}
+
+func fileContentHash(projectDir, p string) ([32]byte, bool) {
+	full := p
+	if !filepath.IsAbs(full) && strings.TrimSpace(projectDir) != "" {
+		full = filepath.Join(projectDir, full)
+	}
+	info, err := os.Stat(full)
+	if err != nil || !info.Mode().IsRegular() {
+		return [32]byte{}, false
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return [32]byte{}, false
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, false
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, true
+}
+
+func (st *sessionRunState) verificationSnapshot(projectDir string) (uint64, map[string][32]byte) {
+	st.editMu.Lock()
+	gen := st.editGen
+	paths := make([]string, 0, len(st.editedFiles))
+	for p := range st.editedFiles {
+		paths = append(paths, p)
+	}
+	st.editMu.Unlock()
+	if len(paths) == 0 {
+		return gen, nil
+	}
+	hashes := make(map[string][32]byte, len(paths))
+	for _, p := range paths {
+		if sum, ok := fileContentHash(projectDir, p); ok {
+			hashes[p] = sum
+		}
+	}
+	return gen, hashes
+}
+
+func (st *sessionRunState) markVerifiedIfFresh(projectDir string, startGen uint64, startHashes map[string][32]byte) bool {
+	st.editMu.Lock()
+	if len(st.editedFiles) == 0 {
+		st.editMu.Unlock()
+		return true
+	}
+	if st.editGen != startGen {
+		st.editMu.Unlock()
+		return false
+	}
+	paths := make([]string, 0, len(st.editedFiles))
+	for p := range st.editedFiles {
+		paths = append(paths, p)
+	}
+	st.editMu.Unlock()
+
+	for _, p := range paths {
+		before, hadBefore := startHashes[p]
+		now, hasNow := fileContentHash(projectDir, p)
+		if !hadBefore || !hasNow || now != before {
+			return false
+		}
+	}
+
+	st.editMu.Lock()
+	if st.editGen != startGen {
+		st.editMu.Unlock()
+		return false
+	}
+	st.verifiedAfterEdit = true
+	st.editMu.Unlock()
+	return true
+}
+
+func (st *sessionRunState) editedFilesSnapshot() ([]string, bool) {
+	st.editMu.Lock()
+	defer st.editMu.Unlock()
+	if len(st.editedFiles) == 0 {
+		return nil, st.verifiedAfterEdit
+	}
+	out := make([]string, 0, len(st.editedFiles))
+	for p := range st.editedFiles {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, st.verifiedAfterEdit
 }
 
 // RunSession runs one user prompt through the agent loop. Returns an
@@ -168,6 +316,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		spec:           spec,
 		harnessVersion: harnessVersion,
 		permModeStr:    permModeStr,
+		initialPrompt:  truncatePromptPreview(prompt, 240),
 		turnStatus:     "error",
 		finalReason:    string(schema.CompleteError),
 	}
@@ -213,48 +362,11 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}
 	}()
 
-	// Persist the user message: prompt text, this turn's runtime context, hook
-	// output, then attachments.
-	cwd := a.cwdFor(sessionID)
-	st.cwd = cwd
-	parts := []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: prompt}}
-	parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartContext,
-		Text: harness.RuntimeContext(ctx, opts.ProjectDir, *cwd)})
-	parts = append(parts, a.contextParts(sessionID, promptNotes)...)
-	for _, att := range attachments {
-		parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: att.Path, Mime: att.Mime, Text: att.Text})
-	}
-	userMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: parts}
-	if err := store.AppendMessage(userMsg); err != nil {
-		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
-		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
-		return
-	}
-	ev(schema.AgentEvent{Type: "user_message", MessageID: userMsg.ID, Text: prompt})
-
-	// Title generation runs asynchronously (separate resolution; never reuses
-	// the primary provider unless the refs are identical) and never blocks
-	// turn completion. Agent.Close cancels and drains any in-flight task.
-	if opts.TitleModel != "" && opts.Hooks.ResolveProvider != nil {
-		if sess, err := store.GetSession(sessionID); err == nil && sess.Title == "" {
-			resolveProvider := opts.Hooks.ResolveProvider
-			titleModel := opts.TitleModel
-			a.startBackground(func(bgCtx context.Context) {
-				titleCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
-				defer cancel()
-				title := GenerateTitle(titleCtx, resolveProvider, titleModel, prompt)
-				if title != "" && bgCtx.Err() == nil {
-					_ = store.SetTitle(sessionID, title, time.Now().UnixMilli())
-				}
-			})
-		}
-	}
-
 	st.maxTokens = opts.MaxTokens
 	if st.maxTokens <= 0 {
 		st.maxTokens = price.DefaultMaxTokens
 		if st.maxTokens <= 0 {
-			st.maxTokens = 8192
+			st.maxTokens = 131072
 		}
 	}
 	st.memBudget = afercontext.ComputeContextBudget(price.ContextWindow, st.maxTokens)
@@ -289,6 +401,95 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		st.localHint = local.PromptHint(*activeLocalProfile)
 		if activeLocalProfile.CompactThresholdRatio > 0 && activeLocalProfile.CompactThresholdRatio < st.compactRatio {
 			st.compactRatio = activeLocalProfile.CompactThresholdRatio
+		}
+	}
+
+	// Overlap turn-1 runtime context (git status) with root memory loading and
+	// initial repo-map indexing so cold startup hides subprocess latency.
+	cwd := a.cwdFor(sessionID)
+	st.cwd = cwd
+	cwdVal := *cwd
+	needMem := opts.Hooks.MemoryLoader != nil
+	needMap := st.effMapBudget > 0 && strings.TrimSpace(opts.ProjectDir) != ""
+	var (
+		startupWG      sync.WaitGroup
+		runtimeCtxText string
+		memText        string
+		rootMemory     map[string]bool
+		repoMapText    string
+	)
+	if needMem {
+		startupWG.Add(1)
+		go func() {
+			defer startupWG.Done()
+			if files, merr := opts.Hooks.MemoryLoader(opts.ProjectDir); merr == nil {
+				memText = afercontext.Render(files, st.memBudget)
+				rootMemory = make(map[string]bool, len(files))
+				for _, f := range files {
+					rootMemory[memoryKey(f.Path)] = true
+				}
+			}
+		}()
+	}
+	if needMap {
+		recent := a.recentFiles(sessionID)
+		startupWG.Add(1)
+		go func() {
+			defer startupWG.Done()
+			if rm, rerr := repoindex.Build(ctx, repoindex.Options{
+				Root:         opts.ProjectDir,
+				DataDir:      opts.DataDir,
+				BudgetTokens: st.effMapBudget,
+				RecentFiles:  recent,
+			}); rerr == nil {
+				repoMapText = rm.Rendered
+			}
+		}()
+	}
+	runtimeCtxText = harness.RuntimeContext(ctx, opts.ProjectDir, cwdVal)
+	startupWG.Wait()
+	if needMem {
+		st.memText = memText
+		st.rootMemory = rootMemory
+		st.memoryLoaded = true
+	}
+	if needMap {
+		st.repoMapText = repoMapText
+		st.repoMapLoaded = true
+	}
+
+	// Persist the user message: prompt text, this turn's runtime context, hook
+	// output, then attachments.
+	parts := []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: prompt}}
+	parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartContext,
+		Text: runtimeCtxText})
+	parts = append(parts, a.contextParts(sessionID, promptNotes)...)
+	for _, att := range attachments {
+		parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: att.Path, Mime: att.Mime, Text: att.Text})
+	}
+	userMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: parts}
+	if err := store.AppendMessage(userMsg); err != nil {
+		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
+		return
+	}
+	ev(schema.AgentEvent{Type: "user_message", MessageID: userMsg.ID, Text: prompt})
+
+	// Title generation runs asynchronously (separate resolution; never reuses
+	// the primary provider unless the refs are identical) and never blocks
+	// turn completion. Agent.Close cancels and drains any in-flight task.
+	if opts.TitleModel != "" && opts.Hooks.ResolveProvider != nil {
+		if sess, err := store.GetSession(sessionID); err == nil && sess.Title == "" {
+			resolveProvider := opts.Hooks.ResolveProvider
+			titleModel := opts.TitleModel
+			a.startBackground(func(bgCtx context.Context) {
+				titleCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
+				defer cancel()
+				title := GenerateTitle(titleCtx, resolveProvider, titleModel, prompt)
+				if title != "" && bgCtx.Err() == nil {
+					_ = store.SetTitle(sessionID, title, time.Now().UnixMilli())
+				}
+			})
 		}
 	}
 
@@ -351,8 +552,13 @@ func (a *Agent) buildToolContext(ctx context.Context, st *sessionRunState) *tool
 		Ask:               opts.Hooks.Ask,
 		Diagnostics:       opts.Hooks.Diagnostics,
 		OnBeforeFileWrite: opts.Hooks.OnBeforeFileWrite,
-		OnFileWrite:       opts.Hooks.OnFileWrite,
-		OnFileTouch:       func(p string) { a.touchFile(st.sessionID, p) },
+		OnFileWrite: func(sessionID, path string) {
+			st.recordEditedFile(path)
+			if opts.Hooks.OnFileWrite != nil {
+				opts.Hooks.OnFileWrite(sessionID, path)
+			}
+		},
+		OnFileTouch: func(p string) { a.touchFile(st.sessionID, p) },
 		Todos: func(todosJSON string) error {
 			return opts.Store.SetSessionTodos(st.sessionID, todosJSON)
 		},
@@ -397,16 +603,38 @@ func (a *Agent) buildToolContext(ctx context.Context, st *sessionRunState) *tool
 	}
 	if !opts.IsSubagent {
 		if opts.Hooks.TaskWithContext != nil {
-			tctx.Task = func(description, taskPrompt, agentName string) (string, error) {
-				return opts.Hooks.TaskWithContext(ctx, st.sessionID, st.turnID, description, taskPrompt, agentName)
+			tctx.Task = func(req tools.TaskRequest) (string, error) {
+				return opts.Hooks.TaskWithContext(ctx, st.sessionID, st.turnID, req)
 			}
 		} else if opts.Hooks.TaskWithParent != nil {
-			tctx.Task = func(description, taskPrompt, agentName string) (string, error) {
-				return opts.Hooks.TaskWithParent(st.sessionID, st.turnID, description, taskPrompt, agentName)
+			tctx.Task = func(req tools.TaskRequest) (string, error) {
+				return opts.Hooks.TaskWithParent(st.sessionID, st.turnID, req)
 			}
 		} else {
 			tctx.Task = opts.Hooks.Task
 		}
 	}
 	return tctx
+}
+
+func truncatePromptPreview(prompt string, maxBytes int) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + "..."
+}
+
+func effectiveStagnationThreshold(configured int) int {
+	if configured < 0 {
+		return 0
+	}
+	if configured == 0 {
+		return DefaultStagnationThreshold
+	}
+	return configured
 }

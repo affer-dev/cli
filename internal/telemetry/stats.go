@@ -2,9 +2,11 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -98,6 +100,39 @@ type LocalReport struct {
 	Hotspots        []HotspotStat        `json:"hotspots,omitempty"`
 }
 
+const maxTelemetryLineBytes = 4 * 1024 * 1024
+
+// readBoundedLine reads a single '\n'-delimited line up to maxBytes. If a line
+// exceeds maxBytes, the remainder of that line is discarded cleanly until '\n'
+// (or EOF) and oversized=true is returned so subsequent lines can still be read.
+func readBoundedLine(r *bufio.Reader, maxBytes int) (line []byte, oversized bool, err error) {
+	chunk, err := r.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return chunk, false, err
+	}
+	var buf []byte
+	if len(chunk) > maxBytes {
+		oversized = true
+	} else {
+		buf = append(buf, chunk...)
+	}
+	for err == bufio.ErrBufferFull {
+		chunk, err = r.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(chunk) > maxBytes {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+	}
+	if oversized {
+		return nil, true, err
+	}
+	return buf, false, err
+}
+
 // ReadEvents reads stored JSONL telemetry oldest-first, including one rotated .1 archive if present.
 func ReadEvents(eventsPath string) ([]Event, error) {
 	if strings.TrimSpace(eventsPath) == "" {
@@ -112,23 +147,29 @@ func ReadEvents(eventsPath string) ([]Event, error) {
 		if err != nil {
 			return nil, fmt.Errorf("telemetry: open %s: %w", p, err)
 		}
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			ln := strings.TrimSpace(sc.Text())
-			if ln == "" {
-				continue
+		r := bufio.NewReaderSize(f, 64*1024)
+		var readErr error
+		for {
+			rawLine, oversized, lerr := readBoundedLine(r, maxTelemetryLineBytes)
+			if !oversized {
+				ln := bytes.TrimSpace(rawLine)
+				if len(ln) > 0 {
+					var ev Event
+					if json.Unmarshal(ln, &ev) == nil {
+						out = append(out, ev)
+					}
+				}
 			}
-			var ev Event
-			if err := json.Unmarshal([]byte(ln), &ev); err != nil {
-				continue
+			if lerr != nil {
+				if !errors.Is(lerr, io.EOF) {
+					readErr = lerr
+				}
+				break
 			}
-			out = append(out, ev)
 		}
-		scanErr := sc.Err()
 		_ = f.Close()
-		if scanErr != nil {
-			return nil, fmt.Errorf("telemetry: scan %s: %w", p, scanErr)
+		if readErr != nil {
+			return nil, fmt.Errorf("telemetry: scan %s: %w", p, readErr)
 		}
 	}
 	return out, nil
@@ -209,12 +250,17 @@ func Summarize(eventsPath string, opts StatsOptions) (*LocalReport, error) {
 		if minTS > 0 && ev.Timestamp > 0 && ev.Timestamp < minTS {
 			continue
 		}
-		if provFilter != "" && ev.Provider != "" && !strings.EqualFold(ev.Provider, provFilter) {
+		if provFilter != "" && (ev.Provider == "" || !strings.EqualFold(ev.Provider, provFilter)) {
 			continue
 		}
-		if modelFilter != "" && ev.ModelID != "" {
-			full := ev.Provider + "/" + ev.ModelID
-			if !strings.Contains(strings.ToLower(full), modelFilter) {
+		if modelFilter != "" {
+			var modelTarget string
+			if ev.ModelID != "" {
+				modelTarget = strings.ToLower(formatModelRef(ev.Provider, ev.ModelID))
+			} else if ev.ModelFamily != "" {
+				modelTarget = strings.ToLower(ev.ModelFamily)
+			}
+			if modelTarget == "" || !strings.Contains(modelTarget, modelFilter) {
 				continue
 			}
 		}

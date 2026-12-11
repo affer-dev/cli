@@ -3,10 +3,13 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -183,5 +186,84 @@ func TestRunSingleHookErrorFormattingAndTruncatedJSONGuard(t *testing.T) {
 	}, UserPromptSubmit, Payload{Prompt: "hi"}, dir)
 	if decPlain == nil || decPlain.Context != "plain context line" {
 		t.Fatalf("plain-text UserPromptSubmit Context = %+v, want 'plain context line'", decPlain)
+	}
+}
+
+func TestDispatchNilContextExecutesMatchingHookWithoutPanic(t *testing.T) {
+	dir := t.TempDir()
+	hooks := []Hook{{Event: PreToolUse, ToolName: "^bash$", Command: "exit 2"}}
+	dec := Dispatch(nil, hooks, PreToolUse, Payload{ToolName: "bash"}, dir)
+	if dec == nil || !dec.Blocked {
+		t.Fatalf("Dispatch(nil, ...) expected block decision, got: %+v", dec)
+	}
+}
+
+func TestCompileToolRegexBoundedCacheConcurrent(t *testing.T) {
+	regexCacheMu.Lock()
+	clear(regexCache)
+	regexCacheMu.Unlock()
+
+	const workers = 8
+	const perWorker = 80
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				pat := fmt.Sprintf("^tool_%d_%d$", id, i)
+				re, err := compileToolRegex(pat)
+				if err != nil || re == nil || !re.MatchString(fmt.Sprintf("tool_%d_%d", id, i)) {
+					t.Errorf("compileToolRegex(%q) failed: re=%v err=%v", pat, re, err)
+					return
+				}
+			}
+			// Also exercise invalid regex caching under concurrency.
+			if _, err := compileToolRegex(fmt.Sprintf("[invalid_%d", id)); err == nil {
+				t.Errorf("expected error for invalid regex")
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	regexCacheMu.RLock()
+	size := len(regexCache)
+	regexCacheMu.RUnlock()
+	if size == 0 || size > maxRegexCacheEntries {
+		t.Fatalf("regexCache size = %d, want 1..%d", size, maxRegexCacheEntries)
+	}
+}
+
+func TestDispatchCanceledContextShortCircuitsAndTimeoutKillsTree(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran.txt")
+
+	// 1. Pre-canceled context must not execute the hook.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dec := Dispatch(canceledCtx, []Hook{{
+		Event:   PreToolUse,
+		Command: fmt.Sprintf("echo ran > %q && exit 2", marker),
+	}}, PreToolUse, Payload{ToolName: "bash"}, dir)
+	if dec != nil {
+		t.Fatalf("expected nil decision on pre-canceled ctx, got %+v", dec)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("hook should not have executed on pre-canceled ctx")
+	}
+
+	// 2. Timeout must kill descendant process tree promptly via ProcessGroup.
+	start := time.Now()
+	dec = Dispatch(context.Background(), []Hook{{
+		Event:   PreToolUse,
+		Command: "sleep 15 & wait",
+		Timeout: 150,
+	}}, PreToolUse, Payload{ToolName: "bash"}, dir)
+	elapsed := time.Since(start)
+	if dec == nil || !dec.Blocked {
+		t.Fatalf("timed-out hook must block, got %+v", dec)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("timed-out hook took too long (%v), descendant tree may not have been killed", elapsed)
 	}
 }

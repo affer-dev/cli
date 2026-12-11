@@ -167,3 +167,88 @@ func TestResolveInitialWithMissingAuthFile(t *testing.T) {
 		t.Fatalf("ResolveInitial with missing auth.json = %q, want %q", got, want)
 	}
 }
+
+func TestLocalNoAuthProviderDisconnectedUnlessConfigured(t *testing.T) {
+	cfg, _ := isolateModelEnv(t)
+	auth := config.AuthStore{}
+	for _, prov := range []string{"ollama", "llamacpp", "vllm"} {
+		if IsProviderConnected(cfg, auth, prov) {
+			t.Fatalf("IsProviderConnected(%q) = true with unconfigured local preset, want false", prov)
+		}
+	}
+	if cfg.Providers == nil {
+		cfg.Providers = map[string]*config.ProviderConfig{}
+	}
+	cfg.Providers["ollama"] = &config.ProviderConfig{
+		Models: []string{"qwen3:8b"},
+	}
+	if !IsProviderConnected(cfg, auth, "ollama") {
+		t.Fatal("IsProviderConnected(ollama) = false when explicit models configured, want true")
+	}
+	cfg.Providers["ollama"].Disabled = true
+	if IsProviderConnected(cfg, auth, "ollama") {
+		t.Fatal("IsProviderConnected(ollama) = true when Disabled == true, want false")
+	}
+}
+
+func TestDeletedCustomProviderRejectedWithStaleAuth(t *testing.T) {
+	cfg, dataDir := isolateModelEnv(t)
+	// Simulate leftover key in auth.json for a removed custom provider "freepi".
+	auth := config.AuthStore{"freepi": "stale-key"}
+	if IsProviderKnown(cfg, "freepi") {
+		t.Fatal("expected deleted custom provider freepi to be unknown")
+	}
+	if IsProviderConnected(cfg, auth, "freepi") {
+		t.Fatal("expected deleted custom provider freepi with stale auth key to be disconnected")
+	}
+
+	// Once re-added to cfg.Providers (enabled), it becomes known and connected.
+	cfg.Providers = map[string]*config.ProviderConfig{}
+	cfg.Providers["freepi"] = &config.ProviderConfig{BaseURL: "https://freepi.example/v1"}
+	if !IsProviderKnown(cfg, "freepi") || !IsProviderConnected(cfg, auth, "freepi") {
+		t.Fatal("expected configured custom provider freepi with auth key to be connected")
+	}
+
+	// Disabling it makes it unknown and disconnected again.
+	cfg.Providers["freepi"].Disabled = true
+	if IsProviderKnown(cfg, "freepi") || IsProviderConnected(cfg, auth, "freepi") {
+		t.Fatal("expected disabled custom provider freepi to be unknown and disconnected")
+	}
+
+	// Disabling a built-in preset also makes it unknown/disconnected.
+	cfg.Providers["openai"] = &config.ProviderConfig{Disabled: true}
+	if IsProviderKnown(cfg, "openai") || IsProviderConnected(cfg, config.AuthStore{"openai": "sk-test"}, "openai") {
+		t.Fatal("expected disabled preset openai to be unknown and disconnected")
+	}
+	_ = dataDir
+}
+
+func TestResolveInitialSkipsDeletedOrDisabledCfgModel(t *testing.T) {
+	cfg, dataDir := isolateModelEnv(t)
+	// Leftover cfg.Model referencing deleted custom provider freepi.
+	cfg.Model = config.ModelRef{Provider: "freepi", ID: "deepseek-v4.1-flash"}
+
+	// With no other connected providers, ResolveInitial returns "" instead of dead freepi model.
+	if got := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir}); got != "" {
+		t.Fatalf("expected empty model when cfg.Model references deleted provider and none connected, got %q", got)
+	}
+
+	// With a connected preset provider, ResolveInitial falls through to it.
+	t.Setenv("GEMINI_API_KEY", "gem-key")
+	if got := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir}); got != ai.DefaultModelForProvider("gemini") {
+		t.Fatalf("expected fallback to connected gemini starter %q, got %q", ai.DefaultModelForProvider("gemini"), got)
+	}
+
+	// Disabled preset in cfg.Model is also skipped in favor of connected gemini.
+	cfg.Model = config.ModelRef{Provider: "openai", ID: "gpt-4o"}
+	cfg.Providers = map[string]*config.ProviderConfig{}
+	cfg.Providers["openai"] = &config.ProviderConfig{Disabled: true}
+	if got := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir}); got != ai.DefaultModelForProvider("gemini") {
+		t.Fatalf("expected disabled preset cfg.Model to fall through to gemini, got %q", got)
+	}
+
+	// Explicit CLI override (--model) still takes precedence unchanged.
+	if got := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir, ExplicitModel: "freepi/deepseek-v4.1-flash"}); got != "freepi/deepseek-v4.1-flash" {
+		t.Fatalf("expected ExplicitModel override to remain unchanged, got %q", got)
+	}
+}

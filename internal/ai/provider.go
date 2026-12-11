@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -49,7 +50,14 @@ func ThinkingBudget(effort string, maxTokens int) int {
 	if budget == 0 || maxTokens <= 1024 {
 		return 0
 	}
-	if available := maxTokens - 1024; budget > available {
+	headroom := maxTokens / 4
+	if headroom > 4096 {
+		headroom = 4096
+	}
+	if headroom < 1024 {
+		headroom = 1024
+	}
+	if available := maxTokens - headroom; budget > available {
 		budget = available
 		if budget < 1024 {
 			budget = 1024
@@ -140,9 +148,35 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 	}
 }
 
-// baseProvider carries immutable configuration shared across concurrent Chat calls.
+// baseProvider carries configuration and learned per-model output ceilings
+// shared across concurrent Chat calls.
 type baseProvider struct {
-	cfg ProviderConfig
+	cfg              ProviderConfig
+	learnedMaxMu     sync.Mutex
+	learnedMaxTokens map[string]int
+}
+
+func (b *baseProvider) learnedMaxTokensFor(model string) int {
+	if model == "" {
+		return 0
+	}
+	b.learnedMaxMu.Lock()
+	defer b.learnedMaxMu.Unlock()
+	return b.learnedMaxTokens[model]
+}
+
+func (b *baseProvider) recordLearnedMaxTokens(model string, capTok int) {
+	if model == "" || capTok < minMaxTokens {
+		return
+	}
+	b.learnedMaxMu.Lock()
+	defer b.learnedMaxMu.Unlock()
+	if b.learnedMaxTokens == nil {
+		b.learnedMaxTokens = map[string]int{}
+	}
+	if prev, ok := b.learnedMaxTokens[model]; !ok || capTok < prev {
+		b.learnedMaxTokens[model] = capTok
+	}
 }
 
 func (b *baseProvider) Close() error { return nil }

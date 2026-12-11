@@ -95,6 +95,9 @@ type RuntimeStatus struct {
 
 // ProbeAll checks Ollama, llama.cpp, vLLM, and any custom local endpoints in parallel.
 func ProbeAll(ctx context.Context, customBaseURLs map[string]string) []RuntimeStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	type target struct {
 		provider string
 		kind     string
@@ -165,6 +168,9 @@ func normalizeLocalProviderKey(name string) string {
 
 // ProbeServer inspects one local runtime endpoint.
 func ProbeServer(ctx context.Context, providerName, kind, baseURL string) RuntimeStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if kind == "" {
 		kind = inferKindFromNameOrURL(providerName, baseURL)
 	}
@@ -210,6 +216,9 @@ func ProbeServer(ctx context.Context, providerName, kind, baseURL string) Runtim
 // ProbeModel inspects live metadata for one specific model on a local server,
 // caching results in memory for 60s to avoid redundant per-turn HTTP probes.
 func ProbeModel(ctx context.Context, providerName, baseURL, modelID string) (*DiscoveredModel, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(modelID) == "" || strings.TrimSpace(baseURL) == "" {
 		return nil, fmt.Errorf("missing modelID or baseURL")
 	}
@@ -286,6 +295,14 @@ func probeModelUncached(ctx context.Context, providerName, baseURL, root, modelI
 	}
 }
 
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
 func probeOllama(ctx context.Context, client *http.Client, provider, root string) ([]DiscoveredModel, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root+"/api/tags", nil)
 	if err != nil {
@@ -295,8 +312,8 @@ func probeOllama(ctx context.Context, client *http.Client, provider, root string
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		drainAndClose(resp.Body)
 		return nil, fmt.Errorf("ollama /api/tags HTTP %d", resp.StatusCode)
 	}
 	var tags struct {
@@ -309,7 +326,9 @@ func probeOllama(ctx context.Context, client *http.Client, provider, root string
 			} `json:"details"`
 		} `json:"models"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&tags); err != nil {
+	err = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&tags)
+	drainAndClose(resp.Body)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]DiscoveredModel, 0, len(tags.Models))
@@ -366,7 +385,7 @@ func showOllamaModel(ctx context.Context, client *http.Client, provider, root, m
 	if err != nil {
 		return DiscoveredModel{}, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return DiscoveredModel{}, fmt.Errorf("ollama /api/show HTTP %d", resp.StatusCode)
 	}
@@ -453,7 +472,7 @@ func probeLlamaCpp(ctx context.Context, client *http.Client, provider, root stri
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		if modelsErr == nil {
 			return models, nil
@@ -510,7 +529,7 @@ func probeOpenAIModels(ctx context.Context, client *http.Client, provider, root 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("/v1/models HTTP %d", resp.StatusCode)
 	}

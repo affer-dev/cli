@@ -6,6 +6,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/checkpoint"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // frameMetrics holds optional test-only counters tracking how many times
@@ -21,65 +22,75 @@ type frameMetrics struct {
 // without re-running layout or footer rendering, while still rebuilding on
 // demand if a test mutates model or App fields directly outside Update().
 type frameStamp struct {
-	width              int
-	height             int
-	scrollOffset       int
-	scrollTop          int
-	scrollPinned       bool
-	cursor             int
-	input              string
-	inputRevision      uint64
-	spinner            int
-	animFrame          int
-	introFrame         int
-	introActive        bool
-	confirm            bool
-	historySearch      bool
-	historyQuery       string
-	historyMatch       int
-	req                *uiRequestMsg
-	askBuf             string
-	slashIdx           int
-	slashDismissed     bool
-	modal              modalKind
-	modalQuery         string
-	modalIdx           int
-	modalScroll        int
-	connectTarget      string
-	connectKeyBuf      string
-	sessionAllProjects bool
-	renameTarget       string
-	renameBuf          string
-	infoKind           string
-	rewindMode         checkpoint.RewindMode
-	vimNormal          bool
-	vimPending         string
-	diffFileIdx        int
-	diffScroll         int
-	diffHoriz          int
-	diffSideTop        int
-	diffSingle         bool
-	diffShowHelp       bool
-	diffFilesLen       int
-	vm                 *ViewModel
-	vmRev              uint64
-	vmMsgCount         int
-	vmNotice           string
-	vmError            string
-	running            bool
-	elapsedSec         int
-	modelRef           string
-	permMode           string
-	themeName          string
-	noColor            bool
-	rawMode            bool
-	hideThinking       bool
-	vimMode            bool
-	hasAuth            bool
-	usedTok            int
-	limitTok           int
-	cost               float64
-	pricingUnknown     bool
+	width                int
+	height               int
+	scrollOffset         int
+	scrollTop            int
+	scrollPinned         bool
+	cursor               int
+	input                string
+	inputRevision        uint64
+	spinner              int
+	animFrame            int
+	introFrame           int
+	introActive          bool
+	confirm              bool
+	historySearch        bool
+	historyQuery         string
+	historyMatch         int
+	req                  *uiRequestMsg
+	askBuf               string
+	askCursor            int
+	permIdx              int
+	permFeedback         string
+	slashIdx             int
+	slashScroll          int
+	slashDismissed       bool
+	modal                modalKind
+	modalQuery           string
+	modalIdx             int
+	modalScroll          int
+	modalRev             uint64
+	connectTarget        string
+	connectKeyBuf        string
+	sessionAllProjects   bool
+	renameTarget         string
+	renameBuf            string
+	infoKind             string
+	rewindMode           checkpoint.RewindMode
+	vimNormal            bool
+	vimPending           string
+	diffRev              uint64
+	diffFileIdx          int
+	diffScroll           int
+	diffHoriz            int
+	diffSideTop          int
+	diffSingle           bool
+	diffShowHelp         bool
+	diffFilesLen         int
+	subagentRev          uint64
+	subagentIdx          int
+	subagentScroll       int
+	subagentShowInactive bool
+	vm                   *ViewModel
+	vmRev                uint64
+	vmMsgCount           int
+	vmNotice             string
+	vmError              string
+	running              bool
+	elapsedSec           int
+	modelRef             string
+	permMode             string
+	themeName            string
+	noColor              bool
+	rawMode              bool
+	hideThinking         bool
+	vimMode              bool
+	hasAuth              bool
+	usedTok              int
+	limitTok             int
+	cost                 float64
+	pricingUnknown       bool
 }
 
 // bodyCacheKey captures all inputs that determine the rendered banner +
@@ -103,11 +114,15 @@ type bodyCacheKey struct {
 	vmMsgCount   int
 	vmNotice     string
 	vmError      string
+	subagentRev  uint64
 }
 
 func vmHasRunningTool(vm *ViewModel) bool {
 	if vm == nil {
 		return false
+	}
+	if vm.Subagents != nil && vm.Subagents.HasRunning() {
+		return true
 	}
 	for i := len(vm.Messages) - 1; i >= 0; i-- {
 		for _, r := range vm.Messages[i].ToolRows {
@@ -148,6 +163,9 @@ func (m model) currentBodyKey(t Theme, spin string) bodyCacheKey {
 		key.vmMsgCount = len(m.app.VM.Messages)
 		key.vmNotice = m.app.VM.Notice
 		key.vmError = m.app.VM.Error
+		if m.app.VM.Subagents != nil {
+			key.subagentRev = m.app.VM.Subagents.Rev()
+		}
 	}
 	return key
 }
@@ -175,50 +193,62 @@ type FrameSnapshot struct {
 
 func (m model) currentStamp() frameStamp {
 	st := frameStamp{
-		width:              m.width,
-		height:             m.height,
-		scrollOffset:       m.scrollOffset,
-		scrollTop:          m.scrollTop,
-		scrollPinned:       m.scrollPinned,
-		cursor:             m.cursor,
-		inputRevision:      m.inputRevision,
-		spinner:            m.spinner,
-		animFrame:          m.animFrame,
-		introFrame:         m.introFrame,
-		introActive:        m.introActive,
-		confirm:            m.confirm,
-		historySearch:      m.historySearch,
-		historyQuery:       m.historyQuery,
-		historyMatch:       m.historyMatch,
-		req:                m.req,
-		askBuf:             m.askBuf,
-		slashIdx:           m.slashIdx,
-		slashDismissed:     m.slashDismissed,
-		modal:              m.modal,
-		modalQuery:         m.modalQuery,
-		modalIdx:           m.modalIdx,
-		modalScroll:        m.modalScroll,
-		connectTarget:      m.connectTarget,
-		connectKeyBuf:      m.connectKeyBuf,
-		sessionAllProjects: m.sessionAllProjects,
-		renameTarget:       m.renameTarget,
-		renameBuf:          m.renameBuf,
-		infoKind:           m.infoKind,
-		rewindMode:         m.rewindMode,
-		vimNormal:          m.vimNormal,
-		vimPending:         m.vimPending,
-		diffFileIdx:        m.diffFileIdx,
-		diffScroll:         m.diffScroll,
-		diffHoriz:          m.diffHoriz,
-		diffSideTop:        m.diffSideTop,
-		diffSingle:         m.diffSingle,
-		diffShowHelp:       m.diffShowHelp,
-		diffFilesLen:       len(m.diffReport.Files),
-		elapsedSec:         int(m.elapsed() / time.Second),
+		width:                m.width,
+		height:               m.height,
+		scrollOffset:         m.scrollOffset,
+		scrollTop:            m.scrollTop,
+		scrollPinned:         m.scrollPinned,
+		cursor:               m.cursor,
+		inputRevision:        m.inputRevision,
+		spinner:              m.spinner,
+		animFrame:            m.animFrame,
+		introFrame:           m.introFrame,
+		introActive:          m.introActive,
+		confirm:              m.confirm,
+		historySearch:        m.historySearch,
+		historyQuery:         m.historyQuery,
+		historyMatch:         m.historyMatch,
+		req:                  m.req,
+		askBuf:               m.askBuf,
+		askCursor:            m.askCursor,
+		permIdx:              m.permIdx,
+		permFeedback:         m.permFeedback,
+		slashIdx:             m.slashIdx,
+		slashScroll:          m.slashScroll,
+		slashDismissed:       m.slashDismissed,
+		modal:                m.modal,
+		modalQuery:           m.modalQuery,
+		modalIdx:             m.modalIdx,
+		modalScroll:          m.modalScroll,
+		modalRev:             m.modalRev,
+		connectTarget:        m.connectTarget,
+		connectKeyBuf:        m.connectKeyBuf,
+		sessionAllProjects:   m.sessionAllProjects,
+		renameTarget:         m.renameTarget,
+		renameBuf:            m.renameBuf,
+		infoKind:             m.infoKind,
+		rewindMode:           m.rewindMode,
+		vimNormal:            m.vimNormal,
+		vimPending:           m.vimPending,
+		diffRev:              m.diffRev,
+		diffFileIdx:          m.diffFileIdx,
+		diffScroll:           m.diffScroll,
+		diffHoriz:            m.diffHoriz,
+		diffSideTop:          m.diffSideTop,
+		diffSingle:           m.diffSingle,
+		diffShowHelp:         m.diffShowHelp,
+		diffFilesLen:         len(m.diffReport.Files),
+		subagentIdx:          m.subagentIdx,
+		subagentScroll:       m.subagentScroll,
+		subagentShowInactive: m.subagentShowInactive,
+		elapsedSec:           int(m.elapsed() / time.Second),
 	}
 	if m.app != nil {
 		st.input = m.app.Input
 		st.vm = m.app.VM
+		if m.app.Subagents != nil {
+			st.subagentRev = m.app.Subagents.Rev()
+		}
 		if m.app.VM != nil {
 			st.vmRev = m.app.VM.rev
 			st.vmMsgCount = len(m.app.VM.Messages)
@@ -320,13 +350,22 @@ func (m *model) buildFrameMut() *FrameSnapshot {
 		m.metrics.layoutPasses++
 	}
 	if m.modal == modalDiff {
-		rendered := m.renderDiffViewer()
+		rendered := clampFrame(m.renderDiffViewer(), m.width, m.height)
 		return &FrameSnapshot{
 			Stamp:        m.currentStamp(),
 			Width:        m.width,
 			Height:       m.height,
 			DiffRendered: rendered,
 			Rendered:     rendered,
+		}
+	}
+	if m.modal == modalSubagents {
+		rendered := clampFrame(m.renderSubagentView(), m.width, m.height)
+		return &FrameSnapshot{
+			Stamp:    m.currentStamp(),
+			Width:    m.width,
+			Height:   m.height,
+			Rendered: rendered,
 		}
 	}
 
@@ -340,18 +379,31 @@ func (m *model) buildFrameMut() *FrameSnapshot {
 	if m.renderCache != nil && m.renderCache.bodyValid && m.renderCache.bodyKey == bodyKey {
 		bodyLines = m.renderCache.bodyLines
 	} else {
-		var topBuf strings.Builder
 		// Keep the welcome banner at the top of the scrollable transcript so
 		// scrolling up always reaches the header cleanly.
-		topBuf.WriteString(m.renderBanner(t))
-		conv := RenderConversationCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
-		if conv != "" {
-			topBuf.WriteString("\n\n")
-			topBuf.WriteString(conv)
+		banner := m.renderBanner(t)
+		var bannerLines []string
+		if m.renderCache != nil && m.renderCache.bannerText == banner && m.renderCache.bannerLines != nil {
+			bannerLines = m.renderCache.bannerLines
+		} else {
+			bannerLines = strings.Split(banner, "\n")
+			if m.renderCache != nil {
+				m.renderCache.bannerText = banner
+				m.renderCache.bannerLines = bannerLines
+			}
 		}
-		bodyStrRaw := strings.TrimSuffix(topBuf.String(), "\n")
-		if bodyStrRaw != "" {
-			bodyLines = strings.Split(bodyStrRaw, "\n")
+		convLines := RenderConversationLinesCached(m.app.VM, t, m.width, spin, m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
+		if len(convLines) > 0 {
+			bodyLines = make([]string, 0, len(bannerLines)+1+len(convLines))
+			bodyLines = append(bodyLines, bannerLines...)
+			bodyLines = append(bodyLines, "")
+			bodyLines = append(bodyLines, convLines...)
+		} else if trimmed := strings.TrimSuffix(banner, "\n"); trimmed != "" {
+			if len(trimmed) < len(banner) {
+				bodyLines = bannerLines[:len(bannerLines)-1]
+			} else {
+				bodyLines = bannerLines
+			}
 		}
 		if m.renderCache != nil {
 			m.renderCache.bodyKey = bodyKey
@@ -364,14 +416,14 @@ func (m *model) buildFrameMut() *FrameSnapshot {
 	// The scroll indicator shares the single composer status bar row, so
 	// footer height is invariant to maxOff — eliminating the 2-pass footer render.
 	prefixParts, statusLine := m.renderFooterPrefix()
-	footLines := countJoinedLines(prefixParts) + composerLineCount(m.app.Input, m.cursor, m.width)
+	footLines := countJoinedLines(prefixParts) + composerLineCountWithHeight(m.app.Input, m.cursor, m.width, m.height)
 
 	vpH := 0
 	maxOff := 0
 	if m.height > 0 {
 		vpH = m.height - footLines
-		if vpH < 3 {
-			vpH = 3
+		if vpH < 0 {
+			vpH = 0
 		}
 		maxOff = max(0, len(bodyLines)-vpH)
 	}
@@ -436,7 +488,9 @@ func (m *model) buildFrameMut() *FrameSnapshot {
 	rendered := base
 	if m.modal != modalNone {
 		modalBox = m.renderModalBox()
-		rendered = compositeModal(base, modalBox, m.width, m.height, t)
+		rendered = compositeModalCached(m.modalBgCache, base, modalBox, m.width, m.height, t)
+	} else {
+		rendered = clampFrame(base, m.width, m.height)
 	}
 
 	return &FrameSnapshot{
@@ -471,6 +525,10 @@ func countJoinedLines(parts []string) int {
 // without allocating or styling strings. The scroll indicator shares the single
 // status bar row above the input card, so height depends only on input/cursor/width.
 func composerLineCount(input string, cursor, width int) int {
+	return composerLineCountWithHeight(input, cursor, width, 0)
+}
+
+func composerLineCountWithHeight(input string, cursor, width, height int) int {
 	if width < 24 {
 		width = 24
 	}
@@ -481,8 +539,52 @@ func composerLineCount(input string, cursor, width int) int {
 	}
 	cardLines := 1
 	if input != "" {
-		cardLines = len(visibleComposerLines(input, cursor, max(4, innerW-2)))
+		cardLines = len(visibleComposerLinesCapped(input, cursor, max(4, innerW-2), composerMaxVisibleRows(height)))
 	}
 	// 1 status bar + (cardLines + 2 border lines) + 1 mode/hints row.
 	return cardLines + 4
+}
+
+// clampFrame enforces global terminal width and height invariants on any
+// rendered frame so no line can wrap or scroll the terminal buffer (critical
+// on Windows PowerShell 5.1 / ConPTY).
+func clampFrame(rendered string, width, height int) string {
+	if width <= 0 && height <= 0 {
+		return rendered
+	}
+	lines := strings.Split(rendered, "\n")
+	if height > 0 && len(lines) > height {
+		// Keep the bottom `height` lines so the anchored composer/footer stays visible.
+		lines = lines[len(lines)-height:]
+	}
+	if width > 0 {
+		for i, ln := range lines {
+			if ansi.StringWidth(ln) > width {
+				lines[i] = ansi.Truncate(ln, width, "")
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// clampExactFrame enforces exact height lines (padding with blank rows if short
+// and truncating if tall) and width <= w on every line.
+func clampExactFrame(rendered string, width, height int) string {
+	lines := strings.Split(rendered, "\n")
+	if height > 0 {
+		if len(lines) > height {
+			lines = lines[:height]
+		}
+		for len(lines) < height {
+			lines = append(lines, "")
+		}
+	}
+	if width > 0 {
+		for i, ln := range lines {
+			if ansi.StringWidth(ln) > width {
+				lines[i] = ansi.Truncate(ln, width, "")
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }

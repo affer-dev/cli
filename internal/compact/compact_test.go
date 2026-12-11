@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,12 +152,6 @@ func TestCompactStoresSummaryAndMeta(t *testing.T) {
 	if got.SummaryMessageID != id {
 		t.Fatalf("summary_message_id = %q, want %q", got.SummaryMessageID, id)
 	}
-	wantTokens := EstimateTokens(SummaryMarker + "\nthe user asked four prompts")
-	// SetLastInputTokens estimates the summary body only.
-	if got.LastInputTokens != EstimateTokens("the user asked four prompts") {
-		t.Fatalf("last_input_tokens = %d, want %d (summary estimate)", got.LastInputTokens, EstimateTokens("the user asked four prompts"))
-	}
-	_ = wantTokens
 	// Usage recorded with updateLastInput=false: prompt tokens include the
 	// summarizer call, but last_input_tokens was overwritten to the estimate.
 	if got.PromptTokens < 500 {
@@ -165,13 +160,19 @@ func TestCompactStoresSummaryAndMeta(t *testing.T) {
 	// Summary stored as assistant message with marker.
 	msgs, _ := st.History("s1", true)
 	found := false
+	var storedBody string
 	for _, m := range msgs {
 		if m.ID == id {
 			found = true
 			if m.Role != schema.RoleAssistant || !strings.HasPrefix(m.Parts[0].Text, SummaryMarker) {
 				t.Fatalf("summary message wrong: %+v", m)
 			}
+			storedBody = strings.TrimPrefix(m.Parts[0].Text, SummaryMarker+"\n")
 		}
+	}
+	// SetLastInputTokens estimates the stored summary body only (excluding marker).
+	if got.LastInputTokens != EstimateTokens(storedBody) {
+		t.Fatalf("last_input_tokens = %d, want %d (summary estimate)", got.LastInputTokens, EstimateTokens(storedBody))
 	}
 	if !found {
 		t.Fatalf("summary message %q not in history", id)
@@ -509,4 +510,315 @@ func TestCompactOverflowShrinkWithCorrectedTokenBudget(t *testing.T) {
 	if len(recent) != 1 || !strings.Contains(recent[0].Parts[0].Text, "shrunk summary") {
 		t.Fatalf("expected shrunk summary stored, got %+v", recent)
 	}
+}
+
+func TestTruncateSessionContextExtractsPatchTextPaths(t *testing.T) {
+	patchText := "*** Begin Patch\r\n" +
+		"*** Update File: internal/foo/bar.go\r\n" +
+		"@@\r\n-old\r\n+new\r\n" +
+		"*** Add File: internal/foo/added.go\r\n" +
+		"+package foo\r\n" +
+		"*** Move to: internal/foo/moved.go\r\n" +
+		"*** End Patch\r\n"
+	msgs := []schema.Message{
+		msg("u1", schema.RoleUser, "refactor foo"),
+		{
+			ID:   "a1",
+			Role: schema.RoleAssistant,
+			Parts: []schema.Part{{
+				Type: schema.PartToolCall,
+				Tool: "patch",
+				Args: map[string]any{"patch_text": patchText},
+			}},
+		},
+		{
+			ID:   "a2",
+			Role: schema.RoleAssistant,
+			Parts: []schema.Part{{
+				Type: schema.PartToolCall,
+				Tool: "patch",
+				Args: map[string]any{"patch": "*** Delete File: internal/foo/legacy.go\n"},
+			}},
+		},
+	}
+	out := TruncateSessionContext(msgs, nil)
+	for _, want := range []string{
+		"internal/foo/bar.go",
+		"internal/foo/added.go",
+		"internal/foo/moved.go",
+		"internal/foo/legacy.go",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("TruncateSessionContext missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func buildBenchMessages(n int) []schema.Message {
+	msgs := make([]schema.Message, 0, n+2)
+	msgs = append(msgs, schema.Message{
+		ID:          "sum0",
+		SessionID:   "s",
+		Role:        schema.RoleAssistant,
+		TimeCreated: 1,
+		Parts:       []schema.Part{{ID: "ps0", Type: schema.PartText, Text: SummaryMarker + "\nEarlier summary of repo layout and prior decisions."}},
+	})
+	for i := 0; i < n; i++ {
+		idx := strconv.Itoa(i)
+		switch i % 3 {
+		case 0:
+			msgs = append(msgs, msg("u"+idx, schema.RoleUser, "Please inspect and update module "+idx+" "+strings.Repeat("context ", 30)))
+		case 1:
+			msgs = append(msgs, schema.Message{
+				ID:          "a" + idx,
+				SessionID:   "s",
+				Role:        schema.RoleAssistant,
+				TimeCreated: int64(i + 2),
+				Parts: []schema.Part{
+					{ID: "pt" + idx, Type: schema.PartText, Text: "Checking file " + idx},
+					{
+						ID:   "tc" + idx,
+						Type: schema.PartToolCall,
+						Tool: "edit",
+						Args: map[string]any{
+							"path":       "internal/pkg/file_" + idx + ".go",
+							"old_string": strings.Repeat("old_line_"+idx+"\n", 8),
+							"new_string": strings.Repeat("new_line_"+idx+"\n", 8),
+						},
+					},
+				},
+			})
+		default:
+			msgs = append(msgs, schema.Message{
+				ID:          "r" + idx,
+				SessionID:   "s",
+				Role:        schema.RoleUser,
+				TimeCreated: int64(i + 2),
+				Parts: []schema.Part{
+					{ID: "tr" + idx, Type: schema.PartToolResult, Tool: "edit", Text: "ok: updated file_" + idx + ".go " + strings.Repeat("diff ", 25)},
+				},
+			})
+		}
+	}
+	return msgs
+}
+
+func TestBuildSummarizerWindowCachedRenderParity(t *testing.T) {
+	msgs := buildBenchMessages(50)
+	// Insert a second earlier summary in the middle so both pre-cutoff and
+	// post-cutoff summaries are exercised alongside dropped messages and tool calls.
+	midSum := schema.Message{
+		ID:          "sum_mid",
+		SessionID:   "s",
+		Role:        schema.RoleAssistant,
+		TimeCreated: 15,
+		Parts:       []schema.Part{{ID: "pm", Type: schema.PartText, Text: SummaryMarker + "\nMid-session summary checkpoint."}},
+	}
+	msgs = append(msgs[:10], append([]schema.Message{midSum}, msgs[10:]...)...)
+
+	// Compare against an independent reference implementation that renders directly
+	// from Kept/Dropped using messageChars.
+	for _, budget := range []int{2000, 8000, 32000, 100000} {
+		got := buildSummarizerWindowWithin(msgs, budget)
+		var wantB strings.Builder
+		if got.DroppedCount > 0 {
+			wantB.WriteString("[Omitted context notice] " + strconv.Itoa(got.DroppedCount) +
+				" earlier message(s) were dropped before this summary window. " +
+				"They are NOT included below; the digest may be incomplete.\n\n")
+		}
+		for i, m := range got.Kept {
+			if i > 0 {
+				wantB.WriteString("\n")
+			}
+			wantB.WriteString(messageChars(m))
+		}
+		want := wantB.String()
+		if len(got.Kept) == 0 {
+			want = "(no messages)"
+		}
+		want = boundTranscript(want, budget)
+		if got.Transcript != want {
+			t.Fatalf("budget=%d transcript mismatch:\ngot:  %q\nwant: %q", budget, got.Transcript, want)
+		}
+		if budget == 8000 {
+			if got.DroppedCount == 0 {
+				t.Fatalf("expected dropped messages at budget=8000")
+			}
+			if !strings.Contains(got.Transcript, "Earlier summary of repo layout") {
+				t.Fatalf("expected earlier summary retained in transcript")
+			}
+			if !strings.Contains(got.Transcript, "Mid-session summary checkpoint.") {
+				t.Fatalf("expected mid summary retained in transcript")
+			}
+			if !strings.Contains(got.Transcript, "[tool_call edit(") {
+				t.Fatalf("expected tool_call rendering in transcript")
+			}
+		}
+	}
+}
+
+func BenchmarkBuildSummarizerWindow(b *testing.B) {
+	msgs := buildBenchMessages(120)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		w := buildSummarizerWindowWithin(msgs, 64000)
+		if len(w.Transcript) == 0 {
+			b.Fatal("empty transcript")
+		}
+	}
+}
+
+func TestCompact_KeepTailTurns(t *testing.T) {
+	openTestSession := func(t *testing.T) (*store.Store, string) {
+		t.Helper()
+		st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		sess := &schema.Session{ID: "sess-tail", ProjectDir: t.TempDir(), Model: "mock/m"}
+		if _, err := st.CreateSession(sess); err != nil {
+			t.Fatal(err)
+		}
+		return st, sess.ID
+	}
+
+	seedThreeTurns := func(t *testing.T, st *store.Store, sid string, turn3Body string) {
+		t.Helper()
+		msgs := []*schema.Message{
+			{ID: "u1", SessionID: sid, Role: schema.RoleUser, TimeCreated: 1, Parts: []schema.Part{{ID: "p1", Type: schema.PartText, Text: "turn 1 prompt"}}},
+			{ID: "a1", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 2, Parts: []schema.Part{{ID: "p2", Type: schema.PartText, Text: "turn 1 reply"}}},
+			{ID: "u2", SessionID: sid, Role: schema.RoleUser, TimeCreated: 3, Parts: []schema.Part{{ID: "p3", Type: schema.PartText, Text: "turn 2 prompt"}}},
+			{ID: "a2", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 4, Parts: []schema.Part{{ID: "p4", Type: schema.PartToolCall, CallID: "call-t2", Tool: "read_file", Args: map[string]any{"path": "a.go"}}}},
+			{ID: "r2", SessionID: sid, Role: schema.RoleUser, TimeCreated: 5, Parts: []schema.Part{{ID: "p5", Type: schema.PartToolResult, CallID: "call-t2", Tool: "read_file", Output: "package a"}}},
+			{ID: "a2b", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 6, Parts: []schema.Part{{ID: "p6", Type: schema.PartText, Text: "turn 2 done"}}},
+			{ID: "u3", SessionID: sid, Role: schema.RoleUser, TimeCreated: 7, Parts: []schema.Part{{ID: "p7", Type: schema.PartText, Text: "turn 3 prompt"}}},
+			{ID: "a3", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 8, Parts: []schema.Part{{ID: "p8", Type: schema.PartToolCall, CallID: "call-t3", Tool: "read_file", Args: map[string]any{"path": "b.go"}}}},
+			{ID: "r3", SessionID: sid, Role: schema.RoleUser, TimeCreated: 9, Parts: []schema.Part{{ID: "p9", Type: schema.PartToolResult, CallID: "call-t3", Tool: "read_file", Output: turn3Body}}},
+			{ID: "a3b", SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 10, Parts: []schema.Part{{ID: "p10", Type: schema.PartText, Text: "turn 3 done"}}},
+		}
+		for _, m := range msgs {
+			if err := st.AppendMessage(m); err != nil {
+				t.Fatalf("append %s: %v", m.ID, err)
+			}
+		}
+	}
+
+	summarizer := func(_ context.Context, _ string) (string, error) {
+		return "Concise summary of earlier turns.", nil
+	}
+
+	t.Run("KeepTailTurns_0_backwards_compatible", func(t *testing.T) {
+		st, sid := openTestSession(t)
+		seedThreeTurns(t, st, sid, "package b")
+		sumID, err := Compact(context.Background(), Options{
+			Store: st, SessionID: sid, ContextWindow: 10000, Summarizer: summarizer, KeepTailTurns: 0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hist, err := st.History(sid, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hist) != 1 || hist[0].ID != sumID {
+			t.Fatalf("KeepTailTurns=0 history len=%d, want 1 summary message", len(hist))
+		}
+	})
+
+	t.Run("KeepTailTurns_1_preserves_last_turn_with_fresh_IDs", func(t *testing.T) {
+		st, sid := openTestSession(t)
+		seedThreeTurns(t, st, sid, "package b // verbatim content")
+		sumID, err := Compact(context.Background(), Options{
+			Store: st, SessionID: sid, ContextWindow: 10000, Summarizer: summarizer, KeepTailTurns: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hist, err := st.History(sid, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Expect: [Summary, u3', a3', r3', a3b'] = 5 messages
+		if len(hist) != 5 || hist[0].ID != sumID {
+			t.Fatalf("KeepTailTurns=1 history len=%d, want 5", len(hist))
+		}
+		if hist[1].ID == "u3" || hist[1].Parts[0].Text != "turn 3 prompt" {
+			t.Fatalf("tail user turn not re-appended with fresh ID: id=%s text=%q", hist[1].ID, hist[1].Parts[0].Text)
+		}
+		if hist[2].Parts[0].CallID != "call-t3" || hist[3].Parts[0].CallID != "call-t3" || hist[3].Parts[0].Output != "package b // verbatim content" {
+			t.Fatalf("tail tool call/result pairing damaged: %+v / %+v", hist[2].Parts, hist[3].Parts)
+		}
+		sess, err := st.GetSession(sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.LastInputTokens <= EstimateTokens("Concise summary of earlier turns.") {
+			t.Fatalf("LastInputTokens (%d) did not include preserved tail estimate", sess.LastInputTokens)
+		}
+	})
+
+	t.Run("KeepTailTurns_2_preserves_last_two_turns", func(t *testing.T) {
+		st, sid := openTestSession(t)
+		seedThreeTurns(t, st, sid, "package b")
+		if _, err := Compact(context.Background(), Options{
+			Store: st, SessionID: sid, ContextWindow: 10000, Summarizer: summarizer, KeepTailTurns: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		hist, err := st.History(sid, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Expect: [Summary] + 4 msgs from turn 2 + 4 msgs from turn 3 = 9 messages
+		if len(hist) != 9 {
+			t.Fatalf("KeepTailTurns=2 history len=%d, want 9", len(hist))
+		}
+		if hist[1].Parts[0].Text != "turn 2 prompt" || hist[5].Parts[0].Text != "turn 3 prompt" {
+			t.Fatalf("unexpected preserved tail boundaries: %q / %q", hist[1].Parts[0].Text, hist[5].Parts[0].Text)
+		}
+	})
+
+	t.Run("Oversized_tail_reduces_kept_turns", func(t *testing.T) {
+		st, sid := openTestSession(t)
+		// Turn 3 has ~4000 bytes (~1000 tokens), exceeding 50% of a 1000-token window.
+		seedThreeTurns(t, st, sid, strings.Repeat("huge line\n", 400))
+		sumID, err := Compact(context.Background(), Options{
+			Store: st, SessionID: sid, ContextWindow: 1000, Summarizer: summarizer, KeepTailTurns: 2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hist, err := st.History(sid, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hist) != 1 || hist[0].ID != sumID {
+			t.Fatalf("oversized tail was not dropped to reclaim headroom: len=%d", len(hist))
+		}
+	})
+
+	t.Run("Single_turn_session_falls_back_cleanly", func(t *testing.T) {
+		st, sid := openTestSession(t)
+		if err := st.AppendMessage(&schema.Message{
+			ID: "only-u1", SessionID: sid, Role: schema.RoleUser, TimeCreated: 1,
+			Parts: []schema.Part{{ID: "p1", Type: schema.PartText, Text: "only turn"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sumID, err := Compact(context.Background(), Options{
+			Store: st, SessionID: sid, ContextWindow: 10000, Summarizer: summarizer, KeepTailTurns: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hist, err := st.History(sid, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hist) != 1 || hist[0].ID != sumID {
+			t.Fatalf("single-turn session history len=%d, want 1", len(hist))
+		}
+	})
 }

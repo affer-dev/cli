@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -440,6 +441,9 @@ var sharedFetchTransport = &http.Transport{
 	MaxIdleConnsPerHost:   8,
 	IdleConnTimeout:       60 * time.Second,
 	ForceAttemptHTTP2:     true,
+	TLSClientConfig: &tls.Config{
+		ClientSessionCache: tls.NewLRUClientSessionCache(32),
+	},
 }
 
 func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *http.Client {
@@ -468,17 +472,12 @@ func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *ht
 
 func registerFetch(r *Registry) {
 	r.add(Def{
-		Name: "fetch",
-		Description: "Fetch a web page or HTTP resource over HTTP/HTTPS (5MB cap, 15m cache, SSRF-protected). " +
-			"Strips boilerplate (<nav>, <footer>, <aside>, <header>, <svg>, <script>, <style>) and extracts the HTML <title>. " +
-			"Examples:\n" +
-			`  {"url": "https://go.dev/doc/effective_go"}` + "\n" +
-			`  {"url": "https://example.com/api/data.json", "format": "raw", "timeout_s": 10}` + "\n" +
-			"Return shape: \"HTTP <status> (<content-type>)\\n[Title: <title>\\n\\n]<body content>\".",
+		Name:        "fetch",
+		Description: "Fetch an HTTP/HTTPS URL (5MB cap, 15m cache, SSRF-protected).",
 		Params: objSchema(map[string]any{
-			"url":       strP("HTTP or HTTPS URL to fetch (loopback, private, and link-local addresses are blocked)."),
-			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "raw"}, "description": "Output format: \"markdown\" (default, converts HTML to clean Markdown), \"text\" (plain text), or \"raw\" (unmodified response body)."},
-			"timeout_s": map[string]any{"type": "integer", "description": "Request timeout in seconds, 1..30 (default 20)."},
+			"url":       strP("Public HTTP/HTTPS URL"),
+			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "raw"}, "description": "markdown (default), text, or raw"},
+			"timeout_s": map[string]any{"type": "integer", "description": "Timeout seconds, 1..30 (default 20)"},
 		}, "url"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx != nil && ctx.Offline {
@@ -543,6 +542,7 @@ func registerFetch(r *Registry) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			return Result{IsErr: true, Output: fmt.Sprintf("fetch: HTTP %d (%s) from %s", resp.StatusCode, http.StatusText(resp.StatusCode), rawURL)}
 		}
 		limited := io.LimitReader(resp.Body, fetchMaxBytes+1)
@@ -603,19 +603,12 @@ type searchResult struct {
 
 func registerWebSearch(r *Registry) {
 	r.add(Def{
-		Name: "web_search",
-		Description: "Search the web and return compact numbered Markdown results (title, URL, and snippet). " +
-			"Uses DuckDuckGo HTML search by default, or AFFER_SEARCH_ENDPOINT if configured. SSRF-protected.\n" +
-			"Examples:\n" +
-			`  {"query": "golang io.LimitReader example"}` + "\n" +
-			`  {"query": "http.NewRequestWithContext", "limit": 3, "domains": ["pkg.go.dev", "go.dev"]}` + "\n" +
-			"Return shape:\n" +
-			"  1. [Result Title](https://example.com/page)\n" +
-			"     Concise snippet from the page...",
+		Name:        "web_search",
+		Description: "Search the web and return numbered Markdown links with snippets.",
 		Params: objSchema(map[string]any{
-			"query":   strP("Search query string (required)."),
-			"limit":   map[string]any{"type": "integer", "description": "Maximum number of results to return, clamped to 1..10 (default 5)."},
-			"domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed domains filter (e.g. [\"go.dev\", \"pkg.go.dev\"]). Matches exact host or subdomains. Also accepts a comma-separated string."},
+			"query":   strP("Search query"),
+			"limit":   map[string]any{"type": "integer", "description": "Max results, 1..10 (default 5)"},
+			"domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed domains"},
 		}, "query"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx != nil && ctx.Offline {
@@ -679,6 +672,7 @@ func registerWebSearch(r *Registry) {
 		defer resp.Body.Close()
 
 		if resp.StatusCode >= 400 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			return Result{IsErr: true, Output: fmt.Sprintf("web_search: HTTP %d (%s) from search endpoint", resp.StatusCode, http.StatusText(resp.StatusCode))}
 		}
 

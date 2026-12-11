@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -64,6 +65,7 @@ type Conn struct {
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
 	cmd    *exec.Cmd
+	pg     *procenv.ProcessGroup
 
 	docMu       sync.Mutex
 	docWriteMu  sync.Mutex
@@ -180,6 +182,9 @@ func Start(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 
 // StartWithRoot is Start with an explicit project root for URI normalization.
 func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg.Command == "" {
 		return nil, fmt.Errorf("lsp server %q: empty command", cfg.Name)
 	}
@@ -201,13 +206,20 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		if stderr != nil {
+			_ = stderr.Close()
+		}
 		return nil, fmt.Errorf("lsp server %q: %w", cfg.Name, err)
 	}
 	c.cmd = cmd
+	c.pg = procenv.AssignProcessGroup(cmd)
 	c.stdin = stdin
 	c.stdout = bufio.NewReaderSize(stdout, 1024*1024)
 	// Background stderr drainer: capture bounded tail for diagnostics while keeping pipe drained.
@@ -486,6 +498,9 @@ func (c *Conn) nextID() int64 {
 }
 
 func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -579,30 +594,65 @@ func (c *Conn) notify(method string, params any) error {
 	return nil
 }
 
-// languageIDs maps file extension -> LSP languageId.
+// languageIDs is the canonical extension -> LSP languageId mapping shared by
+// LanguageID and Manager's inferLanguageID.
 var languageIDs = map[string]string{
-	".ts":   "typescript",
-	".tsx":  "typescriptreact",
-	".js":   "javascript",
-	".jsx":  "javascriptreact",
-	".go":   "go",
-	".py":   "python",
-	".rs":   "rust",
-	".json": "json",
-	".md":   "markdown",
-	".sh":   "shellscript",
-	".c":    "c",
-	".cpp":  "cpp",
-	".java": "java",
-	".yaml": "yaml",
-	".yml":  "yaml",
+	".go":    "go",
+	".ts":    "typescript",
+	".mts":   "typescript",
+	".cts":   "typescript",
+	".tsx":   "typescriptreact",
+	".js":    "javascript",
+	".mjs":   "javascript",
+	".cjs":   "javascript",
+	".jsx":   "javascriptreact",
+	".py":    "python",
+	".rs":    "rust",
+	".java":  "java",
+	".c":     "c",
+	".h":     "c",
+	".cpp":   "cpp",
+	".cc":    "cpp",
+	".cxx":   "cpp",
+	".hpp":   "cpp",
+	".hh":    "cpp",
+	".hxx":   "cpp",
+	".cs":    "csharp",
+	".rb":    "ruby",
+	".php":   "php",
+	".swift": "swift",
+	".kt":    "kotlin",
+	".kts":   "kotlin",
+	".sh":    "shellscript",
+	".bash":  "shellscript",
+	".zsh":   "shellscript",
+	".json":  "json",
+	".yaml":  "yaml",
+	".yml":   "yaml",
+	".toml":  "toml",
+	".md":    "markdown",
+	".sql":   "sql",
+	".html":  "html",
+	".htm":   "html",
+	".css":   "css",
+}
+
+// inferLanguageID returns the LSP languageId for a file path or URI, stripping
+// any ?query or #fragment suffix and normalizing backslashes. Returns "" for
+// unknown extensions.
+func inferLanguageID(uriOrPath string) string {
+	s := uriOrPath
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	return languageIDs[strings.ToLower(path.Ext(s))]
 }
 
 // LanguageID returns the LSP languageId for a file path/URI; unknown
 // extensions map to "plaintext".
-func LanguageID(path string) string {
-	ext := strings.ToLower(filepath.Ext(path))
-	if id, ok := languageIDs[ext]; ok {
+func LanguageID(uriOrPath string) string {
+	if id := inferLanguageID(uriOrPath); id != "" {
 		return id
 	}
 	return "plaintext"
@@ -791,9 +841,7 @@ func (c *Conn) Close() error {
 		select {
 		case err = <-waitDone:
 		case <-waitTimer.C:
-			if c.cmd.Process != nil {
-				procenv.KillTree(c.cmd)
-			}
+			c.pg.Kill(c.cmd)
 			err = <-waitDone
 		}
 		if !waitTimer.Stop() {
@@ -802,6 +850,7 @@ func (c *Conn) Close() error {
 			default:
 			}
 		}
+		c.pg.Release()
 	}
 	if c.stderr.done != nil {
 		stderrTimer := time.NewTimer(250 * time.Millisecond)

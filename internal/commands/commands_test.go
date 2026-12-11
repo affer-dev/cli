@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -293,5 +294,32 @@ func TestExpandMidLineCancellationStopsSubsequentDirectives(t *testing.T) {
 	}
 	if confirmCalls != 1 {
 		t.Fatalf("ConfirmShell called %d times after mid-line cancel, want 1", confirmCalls)
+	}
+}
+
+func TestRunShellCanceledContextShortCircuitsAndTimeoutKillsTree(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "should_not_exist.txt")
+
+	// 1. Pre-canceled context short-circuits before spawning subprocess.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out := runShell(canceledCtx, fmt.Sprintf("echo hi > %q", marker), dir, 5*time.Second)
+	if !strings.Contains(out, "command error:") || !strings.Contains(out, "canceled") {
+		t.Fatalf("expected canceled command error, got %q", out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("runShell should not have executed on pre-canceled ctx")
+	}
+
+	// 2. Timeout kills descendant process tree promptly via ProcessGroup.
+	start := time.Now()
+	out = runShell(context.Background(), "sleep 15 & wait", dir, 150*time.Millisecond)
+	elapsed := time.Since(start)
+	if !strings.Contains(out, "command error:") {
+		t.Fatalf("expected timeout command error, got %q", out)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("runShell timeout took too long (%v), descendant tree may not have been killed", elapsed)
 	}
 }

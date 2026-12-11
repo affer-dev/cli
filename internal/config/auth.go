@@ -164,6 +164,13 @@ func ResolveKey(provider string, cfg *Config, auth AuthStore, path string) Resol
 	}
 	if cfg != nil {
 		if p, ok := cfg.Providers[provider]; ok && p != nil && p.APIKey != "" {
+			if envVarRe.MatchString(p.APIKey) {
+				expanded := expandEnvVars(p.APIKey, get)
+				if expanded == "" {
+					return ResolveResult{}
+				}
+				return ResolveResult{Key: expanded, Literal: false}
+			}
 			return ResolveResult{Key: p.APIKey, Literal: true}
 		}
 	}

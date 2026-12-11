@@ -128,6 +128,25 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 	gitHead := readGitHead(ctx, absRoot)
 	cached, _ := loadCache(opts.DataDir, absRoot)
 
+	// Overlap git churn subprocess with directory walk and file parsing when
+	// the cached churn is missing or stale for the current HEAD.
+	var (
+		churn   map[string]int
+		churnWG sync.WaitGroup
+	)
+	if cached != nil && cached.GitHead != "" && cached.GitHead == gitHead && cached.GitChurn != nil {
+		churn = cached.GitChurn
+	} else if gitHead != "" {
+		churnWG.Add(1)
+		go func() {
+			defer churnWG.Done()
+			churn = readGitChurn(ctx, absRoot)
+		}()
+		defer churnWG.Wait()
+	} else {
+		churn = map[string]int{}
+	}
+
 	type diskFile struct {
 		rel   string
 		lang  string
@@ -233,7 +252,7 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 			}
 			df := sourceFiles[slotIdx]
 			absFile := filepath.Join(absRoot, filepath.FromSlash(df.rel))
-			data, rerr := os.ReadFile(absFile)
+			data, rerr := readBoundedRegularFile(absFile, maxIndexSourceFile)
 			if rerr != nil {
 				return
 			}
@@ -298,12 +317,8 @@ func Build(ctx context.Context, opts Options) (*RepoMap, error) {
 		nextCacheFiles[slots[i].Path] = slots[i]
 	}
 
-	var churn map[string]int
-	if cached != nil && cached.GitHead != "" && cached.GitHead == gitHead && cached.GitChurn != nil {
-		churn = cached.GitChurn
-	} else if gitHead != "" {
-		churn = readGitChurn(ctx, absRoot)
-	} else {
+	churnWG.Wait()
+	if churn == nil {
 		churn = map[string]int{}
 	}
 

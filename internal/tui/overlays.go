@@ -34,6 +34,7 @@ const (
 	modalRewind
 	modalInfo
 	modalDiff
+	modalSubagents
 )
 
 type pickerItem struct {
@@ -164,32 +165,38 @@ func (m model) slashMatches() []slashMatch {
 	return out
 }
 
+const slashPopupMaxVisible = 8
+
+func popupBoxInnerWidth(width int) (innerW, padX int) {
+	if width <= 0 {
+		width = 80
+	}
+	padX = 1
+	if width < 6 {
+		padX = 0
+	}
+	innerW = max(1, width-2-2*padX)
+	return innerW, padX
+}
+
 func renderNoMatchSlashPopup(width int, t Theme) string {
-	if width < 32 {
-		width = 32
-	}
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
-	}
-	msg := ansi.Truncate("  No matching commands (press Enter or /help)", innerW, "…")
+	innerW, padX := popupBoxInnerWidth(width)
+	hdr := fitExactWidth("Commands", innerW)
+	msg := fitExactWidth("  No matching commands (press Enter or /help)", innerW)
+	ftr := fitExactWidth("Close esc", innerW)
 	if t.NoColor {
-		content := "Commands\n" + msg + "\nClose esc"
-		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
+		return sharpBoxStyle(t, "", 0, padX).Render(hdr + "\n" + msg + "\n" + ftr)
 	}
-	header := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true).Render("Commands")
+	header := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true).Render(hdr)
 	body := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(msg)
-	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render("Close esc")
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		Padding(0, 1).
-		Render(header + "\n" + body + "\n" + footer)
+	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(ftr)
+	return sharpBoxStyle(t, "", 0, padX).Render(header + "\n" + body + "\n" + footer)
 }
 
 func (m *model) clampSlashIdx(matches []slashMatch) {
 	if len(matches) == 0 {
 		m.slashIdx = 0
+		m.slashScroll = 0
 		return
 	}
 	if m.slashIdx < 0 {
@@ -198,50 +205,70 @@ func (m *model) clampSlashIdx(matches []slashMatch) {
 	if m.slashIdx >= len(matches) {
 		m.slashIdx = 0
 	}
+	// Keep m.slashScroll anchored; only scroll when selection leaves the visible window.
+	if m.slashScroll < 0 {
+		m.slashScroll = 0
+	}
+	if m.slashIdx < m.slashScroll {
+		m.slashScroll = m.slashIdx
+	} else if m.slashIdx >= m.slashScroll+slashPopupMaxVisible {
+		m.slashScroll = m.slashIdx - slashPopupMaxVisible + 1
+	}
+	maxStart := max(0, len(matches)-slashPopupMaxVisible)
+	if m.slashScroll > maxStart {
+		m.slashScroll = maxStart
+	}
 }
 
 // renderSlashPopup renders the slash-command autocomplete popup in the unified
-// model-selector card style (rounded border, elevated surface, blue section
-// header, coral/accent selection highlight, and dim shortcut footer).
+// model-selector card style using a default scroll offset derived from selectedIdx.
 func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme) string {
+	return renderSlashPopupWithScroll(matches, selectedIdx, 0, width, t)
+}
+
+// renderSlashPopupWithScroll renders the slash/file autocomplete popup anchored
+// to scrollStart, strictly clamping every row to innerW so borders never wrap.
+func renderSlashPopupWithScroll(matches []slashMatch, selectedIdx, scrollStart, width int, t Theme) string {
 	if len(matches) == 0 {
 		return ""
 	}
-	if width < 32 {
-		width = 32
-	}
-	const maxVisible = 8
+	const maxVisible = slashPopupMaxVisible
 	if selectedIdx < 0 {
 		selectedIdx = 0
 	}
 	if selectedIdx >= len(matches) {
 		selectedIdx = len(matches) - 1
 	}
-	start := 0
-	if len(matches) > maxVisible {
-		if selectedIdx >= maxVisible {
-			start = selectedIdx - maxVisible + 1
-		}
-		if start+maxVisible > len(matches) {
-			start = len(matches) - maxVisible
-		}
+	start := scrollStart
+	if start < 0 {
+		start = 0
 	}
-	end := start + maxVisible
-	if end > len(matches) {
-		end = len(matches)
+	if selectedIdx < start {
+		start = selectedIdx
+	} else if selectedIdx >= start+maxVisible {
+		start = selectedIdx - maxVisible + 1
 	}
+	if maxStart := max(0, len(matches)-maxVisible); start > maxStart {
+		start = maxStart
+	}
+	end := min(len(matches), start+maxVisible)
 
-	// Box spans composer width with 1-cell border + 1-cell horizontal padding on each side.
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
+	innerW, padX := popupBoxInnerWidth(width)
+	// Reserve 1 column for scrollbar and (in NoColor) 1 column for leading '>'/' '.
+	leadW := 0
+	if t.NoColor {
+		leadW = 1
 	}
-	contentW := innerW - 1 // reserve 1 column for scrollbar when needed
-	if contentW < 20 {
-		contentW = 20
+	sbW := 1
+	if innerW <= leadW+sbW+2 {
+		sbW = 0
 	}
+	contentW := max(1, innerW-leadW-sbW)
+
+	// Compute stable column width across all matches (not just the visible slice)
+	// so column alignment never shifts as the user scrolls.
 	cmdCol := 18
-	for i := start; i < end; i++ {
+	for i := range matches {
 		lbl := matches[i].Name
 		if matches[i].ArgHint != "" && !matches[i].IsArg {
 			lbl += " " + matches[i].ArgHint
@@ -251,19 +278,20 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 		}
 	}
 	maxCol := min(32, contentW/2)
-	if maxCol < 14 {
-		maxCol = 14
+	if maxCol < 1 {
+		maxCol = 1
 	}
 	if cmdCol > maxCol {
 		cmdCol = maxCol
 	}
 	if contentW < 42 && cmdCol > 18 {
-		cmdCol = 16
+		cmdCol = min(16, maxCol)
 	}
-	descCol := contentW - cmdCol - 3 // 2-char prefix + 1 space gap
-	if descCol < 4 {
-		descCol = 4
+	prefixW := 2
+	if contentW < 6 {
+		prefixW = 0
 	}
+	descCol := max(0, contentW-prefixW-cmdCol-1)
 
 	selBg := lipgloss.Color(t.Palette.Accent)
 	selFg := t.selectFg()
@@ -274,11 +302,11 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 	}
 
 	fillRow := func(s string, st lipgloss.Style) string {
-		w := ansi.StringWidth(s)
-		if w < innerW {
-			s += strings.Repeat(" ", innerW-w)
+		exact := fitExactWidth(s, innerW)
+		if t.NoColor {
+			return exact
 		}
-		return st.Render(s)
+		return st.Render(exact)
 	}
 
 	total := len(matches)
@@ -304,14 +332,17 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 	if total > vis {
 		hdrRight = fmt.Sprintf("%d/%d · esc", selectedIdx+1, total)
 	}
-	hdrGap := max(1, innerW-ansi.StringWidth(hdrLeft)-ansi.StringWidth(hdrRight))
+	hdrRightFit := ansi.Truncate(hdrRight, max(0, innerW/2), "…")
+	hdrLeftBudget := max(0, innerW-ansi.StringWidth(hdrRightFit)-1)
+	hdrLeftFit := ansi.Truncate(hdrLeft, hdrLeftBudget, "…")
+	hdrGap := max(0, innerW-ansi.StringWidth(hdrLeftFit)-ansi.StringWidth(hdrRightFit))
 	if t.NoColor {
-		rows = append(rows, hdrLeft+strings.Repeat(" ", hdrGap)+hdrRight)
+		rows = append(rows, fitExactWidth(hdrLeftFit+strings.Repeat(" ", hdrGap)+hdrRightFit, innerW))
 	} else {
 		rows = append(rows,
-			lipgloss.NewStyle().Foreground(headerFg).Bold(true).Render(hdrLeft)+
+			lipgloss.NewStyle().Foreground(headerFg).Bold(true).Render(hdrLeftFit)+
 				strings.Repeat(" ", hdrGap)+
-				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(hdrRight))
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(hdrRightFit))
 	}
 
 	for i := start; i < end; i++ {
@@ -331,36 +362,57 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 				descRaw += " " + tag
 			}
 		}
-		desc := ansi.Truncate(descRaw, descCol, "…")
+		desc := ""
+		if descCol > 0 {
+			desc = ansi.Truncate(descRaw, descCol, "…")
+		}
 
-		sbGlyph := " "
-		if total > vis {
-			rel := i - start
-			if rel >= thumbStart && rel < thumbStart+thumbLen {
-				sbGlyph = "┃"
-			} else {
-				sbGlyph = "│"
+		sbGlyph := ""
+		if sbW > 0 {
+			sbGlyph = " "
+			if total > vis {
+				rel := i - start
+				if rel >= thumbStart && rel < thumbStart+thumbLen {
+					sbGlyph = "┃"
+				} else {
+					sbGlyph = "│"
+				}
 			}
 		}
 
+		prefSel := "● "
+		prefUnsel := "  "
+		if prefixW == 0 {
+			prefSel = ""
+			prefUnsel = ""
+		}
+
 		if i == selectedIdx {
-			line := "● " + namePad + " " + desc
-			if w := ansi.StringWidth(line); w < contentW {
-				line += strings.Repeat(" ", contentW-w)
+			line := prefSel + namePad
+			if descCol > 0 {
+				line += " " + desc
 			}
+			line = fitExactWidth(line, contentW)
 			if t.NoColor {
-				rows = append(rows, ">"+line+sbGlyph)
+				rows = append(rows, fitExactWidth(">"+line+sbGlyph, innerW))
 			} else {
 				st := lipgloss.NewStyle().Background(selBg).Foreground(selFg).Bold(true)
-				sb := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(sbGlyph)
+				sb := ""
+				if sbW > 0 {
+					sb = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(sbGlyph)
+				}
 				rows = append(rows, st.Render(line)+sb)
 			}
 		} else {
-			leftPart := "  " + namePad + " "
-			rightPad := max(0, contentW-ansi.StringWidth(leftPart)-ansi.StringWidth(desc))
-			rightPart := desc + strings.Repeat(" ", rightPad)
+			leftPart := prefUnsel + namePad
+			if descCol > 0 {
+				leftPart += " "
+			}
+			leftPart = ansi.Truncate(leftPart, contentW, "")
+			remW := max(0, contentW-ansi.StringWidth(leftPart))
+			rightPart := fitExactWidth(desc, remW)
 			if t.NoColor {
-				rows = append(rows, " "+leftPart+rightPart+sbGlyph)
+				rows = append(rows, fitExactWidth(" "+leftPart+rightPart+sbGlyph, innerW))
 			} else {
 				rowStr := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Render(leftPart) +
 					lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(rightPart+sbGlyph)
@@ -370,106 +422,209 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 	}
 
 	// Footer hint row matching the model selector footer.
-	footer := ansi.Truncate("Select enter   Complete tab   Close esc", innerW, "…")
-	if t.NoColor {
-		rows = append(rows, footer)
-	} else {
-		rows = append(rows, fillRow(footer, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
-	}
+	footer := "Select enter   Complete tab   Close esc"
+	rows = append(rows, fillRow(footer, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 
 	content := strings.Join(rows, "\n")
-	if t.NoColor {
-		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
+	return sharpBoxStyle(t, "", 0, padX).Render(content)
+}
+
+// renderPermissionPrompt renders an interactive 3-option radio-style permission
+// card in Affer's unified card theme, strictly clamped to width cells.
+func renderPermissionPrompt(tool, preview string, selected int, feedback string, width, height int, t Theme) string {
+	return renderPermissionPromptForAgent("", tool, preview, selected, feedback, width, height, t)
+}
+
+func renderPermissionPromptForAgent(subagentLabel, tool, preview string, selected int, feedback string, width, height int, t Theme) string {
+	innerW, padX := popupBoxInnerWidth(width)
+	if selected < 0 {
+		selected = 0
 	}
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		Padding(0, 1).
-		Render(content)
+	if selected > 2 {
+		selected = 2
+	}
+
+	accentFg := lipgloss.Color(t.Palette.Accent)
+	textFg := lipgloss.Color(t.Palette.Text)
+	dimFg := lipgloss.Color(t.Palette.Dim)
+	if t.NoColor {
+		accentFg, textFg, dimFg = "", "", ""
+	}
+
+	fillRow := func(s string, st lipgloss.Style) string {
+		exact := fitExactWidth(s, innerW)
+		if t.NoColor {
+			return exact
+		}
+		return st.Render(exact)
+	}
+
+	var lines []string
+
+	// Header row: title + esc hint.
+	title := "Permission required"
+	escTxt := "esc"
+	escW := ansi.StringWidth(escTxt)
+	if innerW <= escW+2 {
+		lines = append(lines, fillRow(title, lipgloss.NewStyle().Foreground(textFg).Bold(true)))
+	} else {
+		titleFit := ansi.Truncate(title, innerW-escW-1, "…")
+		gap := max(1, innerW-ansi.StringWidth(titleFit)-escW)
+		if t.NoColor {
+			lines = append(lines, fitExactWidth(titleFit+strings.Repeat(" ", gap)+escTxt, innerW))
+		} else {
+			lines = append(lines,
+				lipgloss.NewStyle().Foreground(textFg).Bold(true).Render(titleFit)+
+					strings.Repeat(" ", gap)+
+					lipgloss.NewStyle().Foreground(dimFg).Render(escTxt))
+		}
+	}
+
+	// Subagent attribution banner or tool name + wrapped command/target preview.
+	if lbl := strings.TrimSpace(subagentLabel); lbl != "" {
+		cmdHint := strings.TrimSpace(preview)
+		if cmdHint == "" {
+			cmdHint = tool
+		}
+		if idx := strings.IndexByte(cmdHint, '\n'); idx >= 0 {
+			cmdHint = strings.TrimSpace(cmdHint[:idx])
+		}
+		askLine := fmt.Sprintf("? %s wants to run %s", lbl, cmdHint)
+		lines = append(lines, fillRow(askLine, lipgloss.NewStyle().Foreground(accentFg).Bold(true)))
+	} else if tool != "" {
+		lines = append(lines, fillRow(tool, lipgloss.NewStyle().Foreground(accentFg).Bold(true)))
+	}
+	if strings.TrimSpace(preview) != "" {
+		wrapped := strings.Split(ansi.Wrap(preview, max(12, innerW), " \t-"), "\n")
+		if budget := max(2, height-14); height > 0 && len(wrapped) > budget {
+			wrapped = append(wrapped[:budget-1], "[... preview shortened to fit]")
+		}
+		for _, pl := range wrapped {
+			lines = append(lines, fillRow(pl, lipgloss.NewStyle().Foreground(dimFg)))
+		}
+	}
+
+	// Blank spacer before radio options.
+	lines = append(lines, strings.Repeat(" ", innerW))
+
+	allowSessionLabel := "Yes, and always allow " + tool + " for this session"
+	if tool == "bash" {
+		allowSessionLabel = "Yes, and don't ask again for this command"
+	} else if tool == "" {
+		allowSessionLabel = "Yes, allow for this session"
+	}
+	rejectLabel := "No, reject (type to add feedback)"
+	if feedback != "" {
+		cursor := ""
+		if selected == 2 {
+			cursor = "▏"
+		}
+		rejectLabel = "No, reject: " + feedback + cursor
+	} else if selected == 2 {
+		rejectLabel = "No, reject (type to add feedback)▏"
+	}
+
+	options := [3]string{
+		allowSessionLabel,
+		"Yes, proceed",
+		rejectLabel,
+	}
+
+	for i, label := range options {
+		isSel := i == selected
+		glyph := "○"
+		if isSel {
+			glyph = "●"
+		}
+		prefixPlain := fmt.Sprintf("%d (%s) ", i+1, glyph)
+		prefixW := ansi.StringWidth(prefixPlain)
+		avail := max(1, innerW-prefixW)
+		labelFit := ansi.Truncate(label, avail, "…")
+		pad := max(0, innerW-prefixW-ansi.StringWidth(labelFit))
+		if t.NoColor {
+			lines = append(lines, fitExactWidth(prefixPlain+labelFit, innerW))
+			continue
+		}
+		if isSel {
+			numPart := lipgloss.NewStyle().Foreground(textFg).Bold(true).Render(fmt.Sprintf("%d (", i+1))
+			dotPart := lipgloss.NewStyle().Foreground(accentFg).Bold(true).Render(glyph)
+			restPart := lipgloss.NewStyle().Foreground(textFg).Bold(true).Render(") " + labelFit + strings.Repeat(" ", pad))
+			lines = append(lines, numPart+dotPart+restPart)
+		} else {
+			lines = append(lines, lipgloss.NewStyle().Foreground(dimFg).Render(prefixPlain+labelFit+strings.Repeat(" ", pad)))
+		}
+	}
+
+	// Blank spacer + compact Affer-styled footer bar.
+	lines = append(lines, strings.Repeat(" ", innerW))
+	footer := "↑/↓ or 1-3 select · enter confirm · ctrl+o allow session · esc cancel"
+	lines = append(lines, fillRow(footer, lipgloss.NewStyle().Foreground(dimFg)))
+
+	content := strings.Join(lines, "\n")
+	return sharpBoxStyle(t, "", 0, padX).Render(content)
 }
 
 // renderRequestCard renders permission and ask-tool prompts in the unified
-// model-selector card theme.
+// model-selector card theme, strictly clamped to width cells.
 func renderRequestCard(title, section, body, inputLine, footer string, width int, t Theme) string {
-	if width < 32 {
-		width = 32
-	}
-	innerW := width - 4
-	if innerW < 24 {
-		innerW = 24
-	}
+	innerW, padX := popupBoxInnerWidth(width)
 	headerFg := lipgloss.Color(t.Palette.Accent)
 	if t.NoColor {
 		headerFg = ""
 	}
 
 	fillRow := func(s string, st lipgloss.Style) string {
-		w := ansi.StringWidth(s)
-		if w < innerW {
-			s += strings.Repeat(" ", innerW-w)
+		exact := fitExactWidth(s, innerW)
+		if t.NoColor {
+			return exact
 		}
-		return st.Render(s)
+		return st.Render(exact)
 	}
 
 	var lines []string
 	escTxt := "esc"
-	gap := max(1, innerW-ansi.StringWidth(title)-len(escTxt))
-	if t.NoColor {
-		lines = append(lines, title+strings.Repeat(" ", gap)+escTxt)
+	escW := ansi.StringWidth(escTxt)
+	if innerW <= escW+2 {
+		lines = append(lines, fillRow(title, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true)))
 	} else {
-		lines = append(lines,
-			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title)+
-				strings.Repeat(" ", gap)+
-				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt))
+		titleFit := ansi.Truncate(title, innerW-escW-1, "…")
+		gap := max(1, innerW-ansi.StringWidth(titleFit)-escW)
+		if t.NoColor {
+			lines = append(lines, fitExactWidth(titleFit+strings.Repeat(" ", gap)+escTxt, innerW))
+		} else {
+			lines = append(lines,
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(titleFit)+
+					strings.Repeat(" ", gap)+
+					lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt))
+		}
 	}
 
 	if section != "" {
-		sec := ansi.Truncate(section, innerW, "…")
-		if t.NoColor {
-			lines = append(lines, sec)
-		} else {
-			lines = append(lines, fillRow(sec, lipgloss.NewStyle().Foreground(headerFg).Bold(true)))
-		}
+		lines = append(lines, fillRow(section, lipgloss.NewStyle().Foreground(headerFg).Bold(true)))
 	}
 
 	if body != "" {
 		for _, bl := range strings.Split(body, "\n") {
-			bl = ansi.Truncate(bl, innerW, "…")
-			if t.NoColor {
-				lines = append(lines, bl)
-			} else {
-				lines = append(lines, fillRow(bl, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))))
-			}
+			lines = append(lines, fillRow(bl, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))))
 		}
 	}
 
 	if inputLine != "" {
-		inClip := ansi.Truncate(inputLine, innerW, "…")
-		if t.NoColor {
-			lines = append(lines, inClip)
-		} else {
-			lines = append(lines, fillRow(inClip, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))))
+		for _, il := range strings.Split(inputLine, "\n") {
+			st := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))
+			if strings.HasPrefix(il, "  (line ") && strings.HasSuffix(il, ")") {
+				st = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))
+			}
+			lines = append(lines, fillRow(il, st))
 		}
 	}
 
 	if footer != "" {
-		footClip := ansi.Truncate(footer, innerW, "…")
-		if t.NoColor {
-			lines = append(lines, footClip)
-		} else {
-			lines = append(lines, fillRow(footClip, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
-		}
+		lines = append(lines, fillRow(footer, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 	}
 
 	content := strings.Join(lines, "\n")
-	if t.NoColor {
-		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
-	}
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		Padding(0, 1).
-		Render(content)
+	return sharpBoxStyle(t, "", 0, padX).Render(content)
 }
 
 // --- Modal opening & building ---
@@ -479,6 +634,7 @@ func (m *model) openModal(kind modalKind) {
 	m.modalQuery = ""
 	m.modalIdx = 0
 	m.modalScroll = 0
+	m.modalRev++
 	m.slashDismissed = true
 	switch kind {
 	case modalTheme:
@@ -499,6 +655,7 @@ func (m *model) closeModal(restoreTheme bool) {
 	}
 	m.modal = modalNone
 	m.modalQuery = ""
+	m.modalRev++
 	m.connectKeyBuf = ""
 	m.connectTarget = ""
 	m.themeBackup = ""
@@ -552,7 +709,64 @@ var builtinShortcuts = []helpShortcut{
 	{"PgUp / PgDn", "scroll conversation"},
 }
 
+type modalItemsCacheKey struct {
+	modal              modalKind
+	modalQuery         string
+	modalRev           uint64
+	sessionAllProjects bool
+	infoKind           string
+	rewindMode         checkpoint.RewindMode
+	themeName          string
+	modelRef           string
+	permMode           string
+}
+
+type modalItemsCache struct {
+	valid     bool
+	key       modalItemsCacheKey
+	items     []pickerItem
+	infoTitle string
+	builds    int
+}
+
+func (m model) modalItemsWithTitle() ([]pickerItem, string) {
+	var themeName, modelRef, permMode string
+	if m.app != nil {
+		themeName = m.app.Theme.Palette.Name
+		modelRef = m.app.ModelRef()
+		permMode = m.app.PermMode()
+	}
+	key := modalItemsCacheKey{
+		modal:              m.modal,
+		modalQuery:         m.modalQuery,
+		modalRev:           m.modalRev,
+		sessionAllProjects: m.sessionAllProjects,
+		infoKind:           m.infoKind,
+		rewindMode:         m.rewindMode,
+		themeName:          themeName,
+		modelRef:           modelRef,
+		permMode:           permMode,
+	}
+	if c := m.modalItemsCache; c != nil && c.valid && c.key == key {
+		return c.items, c.infoTitle
+	}
+	items, infoTitle := m.buildModalItemsUncached()
+	if c := m.modalItemsCache; c != nil {
+		c.valid = true
+		c.key = key
+		c.items = items
+		c.infoTitle = infoTitle
+		c.builds++
+	}
+	return items, infoTitle
+}
+
 func (m model) buildModalItems() []pickerItem {
+	items, _ := m.modalItemsWithTitle()
+	return items
+}
+
+func (m model) buildModalItemsUncached() ([]pickerItem, string) {
 	q := strings.ToLower(strings.TrimSpace(m.modalQuery))
 	matchesQuery := func(fields ...string) bool {
 		if q == "" {
@@ -639,7 +853,7 @@ func (m model) buildModalItems() []pickerItem {
 				addModelRow(mc, false)
 			}
 		}
-		return items
+		return items, ""
 
 	case modalConnect:
 		provs := m.app.ProviderList()
@@ -662,7 +876,13 @@ func (m model) buildModalItems() []pickerItem {
 			}
 			badge := p.EnvVar
 			if p.NoAuth {
-				badge = "local / no key"
+				if p.LocalRunning {
+					badge = "local · running"
+				} else if p.Connected {
+					badge = "connected"
+				} else {
+					badge = "local · not running"
+				}
 			} else if p.Connected {
 				badge = "connected"
 			}
@@ -687,7 +907,7 @@ func (m model) buildModalItems() []pickerItem {
 				addProv(p)
 			}
 		}
-		return items
+		return items, ""
 
 	case modalTheme:
 		cur := m.app.ThemeName()
@@ -709,7 +929,7 @@ func (m model) buildModalItems() []pickerItem {
 				Active:   name == cur,
 			})
 		}
-		return items
+		return items, ""
 
 	case modalSession:
 		cur := m.app.SessionID()
@@ -779,7 +999,7 @@ func (m model) buildModalItems() []pickerItem {
 				Active:   s.ID == cur,
 			})
 		}
-		return items
+		return items, ""
 
 	case modalCommands:
 		var items []pickerItem
@@ -823,7 +1043,7 @@ func (m model) buildModalItems() []pickerItem {
 				Prefix: "  ",
 			})
 		}
-		return items
+		return items, ""
 
 	case modalHelp:
 		var items []pickerItem
@@ -877,7 +1097,7 @@ func (m model) buildModalItems() []pickerItem {
 			items = append(items, pickerItem{IsHeader: true, Header: "Keyboard Shortcuts"})
 			items = append(items, keyRows...)
 		}
-		return items
+		return items, ""
 
 	case modalDoctor:
 		checks := m.app.RunDoctor()
@@ -917,7 +1137,7 @@ func (m model) buildModalItems() []pickerItem {
 				PrefixOK: ok,
 			})
 		}
-		return items
+		return items, ""
 
 	case modalPermissions:
 		cur := m.app.PermMode()
@@ -959,7 +1179,7 @@ func (m model) buildModalItems() []pickerItem {
 				pickerItem{Label: "Additional dirs", Badge: fmt.Sprintf("%d", len(m.app.permEngine.Cfg.AdditionalDirs)), Prefix: "  "},
 			)
 		}
-		return items
+		return items, ""
 
 	case modalRewind:
 		pts := m.app.ListRewindPoints()
@@ -993,12 +1213,12 @@ func (m model) buildModalItems() []pickerItem {
 			items = append(items, pickerItem{IsHeader: true, Header: "Checkpoints"})
 			items = append(items, pickerItem{Label: "No turns or file checkpoints yet", Prefix: "  "})
 		}
-		return items
+		return items, ""
 
 	case modalInfo:
-		_, allItems := m.app.InspectorItems(m.infoKind)
+		infoTitle, allItems := m.app.InspectorItems(m.infoKind)
 		if q == "" {
-			return allItems
+			return allItems, infoTitle
 		}
 		var filtered []pickerItem
 		var pendingHdr *pickerItem
@@ -1017,15 +1237,97 @@ func (m model) buildModalItems() []pickerItem {
 				filtered = append(filtered, it)
 			}
 		}
-		return filtered
+		return filtered, infoTitle
 	}
-	return nil
+	return nil, ""
+}
+
+// modalBoxDims computes anchored modal dimensions guaranteed to fit inside
+// width x height without clipping borders or wrapping rows.
+func modalBoxDims(width, height int) (boxW, innerW, padX, padY, bodyRows int) {
+	boxW = 68
+	if width > 0 {
+		boxW = min(68, max(38, width-8))
+		if boxW > width {
+			boxW = width
+		}
+	}
+	padX = 1
+	if boxW < 6 {
+		padX = 0
+	}
+	innerW = max(1, boxW-2-2*padX)
+
+	padY = 1
+	// List modal vertical chrome: border(2) + padY(2*padY) + title(1) + gap(1)
+	// + search(1) + gap(1) + gap(1) + footer(1) = 8 + 2*padY.
+	if height <= 0 {
+		bodyRows = 12
+		return
+	}
+	avail := height - (8 + 2*padY)
+	if avail < 1 {
+		padY = 0
+		avail = height - 8
+	}
+	bodyRows = max(1, min(16, avail))
+	return
+}
+
+// modalBodyRows returns the fixed number of item rows rendered in list modals
+// for a terminal of the given height.
+func modalBodyRows(height int) int {
+	_, _, _, _, bodyRows := modalBoxDims(0, height)
+	return bodyRows
+}
+
+// syncModalScroll keeps m.modalScroll anchored and only adjusts it when
+// m.modalIdx leaves the visible window [m.modalScroll, m.modalScroll+bodyRows-1].
+func (m *model) syncModalScroll() {
+	if m.modal == modalNone || m.modal == modalDiff || m.modal == modalSubagents || m.modal == modalSessionRename || m.modal == modalConnectKey {
+		m.modalScroll = 0
+		return
+	}
+	m.syncModalScrollWithItems(m.buildModalItems())
+}
+
+func (m *model) syncModalScrollWithItems(items []pickerItem) {
+	if m.modal == modalNone || m.modal == modalDiff || m.modal == modalSubagents || m.modal == modalSessionRename || m.modal == modalConnectKey {
+		m.modalScroll = 0
+		return
+	}
+	if len(items) == 0 {
+		m.modalScroll = 0
+		return
+	}
+	bodyRows := modalBodyRows(m.height)
+	start := m.modalScroll
+	if start < 0 {
+		start = 0
+	}
+	if m.modalIdx < start {
+		start = m.modalIdx
+		if start > 0 && items[start-1].IsHeader {
+			start--
+		}
+	} else if m.modalIdx >= start+bodyRows {
+		start = m.modalIdx - bodyRows + 1
+	}
+	maxStart := max(0, len(items)-bodyRows)
+	if start > maxStart {
+		start = maxStart
+	}
+	if start < 0 {
+		start = 0
+	}
+	m.modalScroll = start
 }
 
 func (m *model) ensureValidModalIdx() {
 	items := m.buildModalItems()
 	if len(items) == 0 {
 		m.modalIdx = 0
+		m.modalScroll = 0
 		return
 	}
 	if m.modalIdx >= len(items) {
@@ -1034,21 +1336,25 @@ func (m *model) ensureValidModalIdx() {
 	if m.modalIdx < 0 {
 		m.modalIdx = 0
 	}
-	if !items[m.modalIdx].IsHeader {
-		return
-	}
-	for i := m.modalIdx; i < len(items); i++ {
-		if !items[i].IsHeader {
-			m.modalIdx = i
-			return
+	if items[m.modalIdx].IsHeader {
+		found := false
+		for i := m.modalIdx; i < len(items); i++ {
+			if !items[i].IsHeader {
+				m.modalIdx = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			for i := m.modalIdx; i >= 0; i-- {
+				if !items[i].IsHeader {
+					m.modalIdx = i
+					break
+				}
+			}
 		}
 	}
-	for i := m.modalIdx; i >= 0; i-- {
-		if !items[i].IsHeader {
-			m.modalIdx = i
-			return
-		}
-	}
+	m.syncModalScrollWithItems(items)
 }
 
 func (m *model) moveModalIdx(delta int) {
@@ -1090,6 +1396,7 @@ func (m *model) moveModalIdx(delta int) {
 		}
 	}
 	m.modalIdx = selectable[nextPos]
+	m.syncModalScrollWithItems(items)
 
 	// Live preview when browsing themes.
 	if m.modal == modalTheme {
@@ -1100,6 +1407,9 @@ func (m *model) moveModalIdx(delta int) {
 func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.modal == modalDiff {
 		return m.handleDiffKey(msg)
+	}
+	if m.modal == modalSubagents {
+		return m.handleSubagentKey(msg)
 	}
 	if m.modal == modalSessionRename {
 		switch msg.String() {
@@ -1206,6 +1516,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sessionAllProjects = !m.sessionAllProjects
 			m.modalIdx = 0
 			m.modalScroll = 0
+			m.modalRev++
 			m.ensureValidModalIdx()
 			return m, nil
 		}
@@ -1217,6 +1528,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if err := m.app.DeleteSessionByID(sel.ID); err != nil {
 					m.app.Print("delete failed: " + err.Error())
 				}
+				m.modalRev++
 				m.ensureValidModalIdx()
 			}
 			return m, nil
@@ -1248,6 +1560,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			default:
 				m.rewindMode = checkpoint.RewindBoth
 			}
+			m.modalRev++
 			return m, nil
 		}
 	case "ctrl+f":
@@ -1256,6 +1569,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.modalIdx >= 0 && m.modalIdx < len(items) && !items[m.modalIdx].IsHeader {
 				ref := items[m.modalIdx].ID
 				fav := m.app.ToggleFavoriteModel(ref)
+				m.modalRev++
 				if fav {
 					m.app.Print("starred " + ref)
 				} else {
@@ -1283,11 +1597,15 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case modalConnect:
 			if ai.Presets[sel.ID].NoAuth {
-				if chosen := m.app.pickModelForProvider(sel.ID); chosen != "" {
-					m.app.SetModel(chosen)
-					m.app.Print("switched to local provider " + sel.ID + " (" + chosen + ")")
+				if m.app.HasProviderAuth(sel.ID) {
+					if chosen := m.app.pickModelForProvider(sel.ID); chosen != "" {
+						m.app.SetModel(chosen)
+						m.app.Print("switched to local provider " + sel.ID + " (" + chosen + ")")
+					}
+					m.openModal(modalModel)
+					return m, refreshCatalogCmd(m.app)
 				}
-				m.openModal(modalModel)
+				m.app.Print(providerDisplayName(sel.ID) + " is not running locally — start it and re-open /connect or /model")
 				return m, refreshCatalogCmd(m.app)
 			}
 			m.connectTarget = sel.ID
@@ -1361,6 +1679,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modalQuery = string(r[:len(r)-1])
 			m.modalIdx = 0
 			m.modalScroll = 0
+			m.modalRev++
 			m.ensureValidModalIdx()
 		}
 		return m, nil
@@ -1369,6 +1688,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modalQuery += ins
 			m.modalIdx = 0
 			m.modalScroll = 0
+			m.modalRev++
 			m.ensureValidModalIdx()
 			return m, nil
 		}
@@ -1412,7 +1732,7 @@ func sanitizedKeyText(msg tea.KeyMsg, allowNewline bool) string {
 	return b.String()
 }
 
-func (m *model) modalTitleAndFooter() (title, footer string) {
+func (m model) modalTitleAndFooter() (title, footer string) {
 	switch m.modal {
 	case modalModel:
 		return "Select model", "Connect provider ctrl+a   Favorite ctrl+f   Select enter"
@@ -1445,7 +1765,7 @@ func (m *model) modalTitleAndFooter() (title, footer string) {
 		}
 		return "Rewind Checkpoint", fmt.Sprintf("Rewind (%s) enter   Mode tab   Cancel esc", mode)
 	case modalInfo:
-		title, _ := m.app.InspectorItems(m.infoKind)
+		_, title := m.modalItemsWithTitle()
 		if title == "" {
 			title = "Details"
 		}
@@ -1455,10 +1775,111 @@ func (m *model) modalTitleAndFooter() (title, footer string) {
 	}
 }
 
-func (m *model) renderModalBox() string {
+func fitExactWidth(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	w := ansi.StringWidth(s)
+	if w > width {
+		s = ansi.Truncate(s, width, "…")
+		w = ansi.StringWidth(s)
+	}
+	if w < width {
+		s += strings.Repeat(" ", width-w)
+	}
+	return s
+}
+
+type modalRowStyles struct {
+	sel    lipgloss.Style
+	pref   lipgloss.Style
+	prefOK lipgloss.Style
+	label  lipgloss.Style
+	dim    lipgloss.Style
+	header lipgloss.Style
+}
+
+func newModalRowStyles(t Theme, selBg, selFg, headerFg lipgloss.TerminalColor) modalRowStyles {
+	return modalRowStyles{
+		sel:    lipgloss.NewStyle().Background(selBg).Foreground(selFg).Bold(true),
+		pref:   lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent)),
+		prefOK: lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Success)),
+		label:  lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)),
+		dim:    lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)),
+		header: lipgloss.NewStyle().Foreground(headerFg).Bold(true),
+	}
+}
+
+func renderModalItemRow(it pickerItem, selected bool, innerW int, t Theme, selBg, selFg lipgloss.TerminalColor) string {
+	return renderModalItemRowStyled(it, selected, innerW, t.NoColor, newModalRowStyles(t, selBg, selFg, selBg))
+}
+
+func renderModalItemRowStyled(it pickerItem, selected bool, innerW int, noColor bool, rs modalRowStyles) string {
+	if innerW <= 0 {
+		return ""
+	}
+	lead := ""
+	if noColor {
+		if selected {
+			lead = ">"
+		} else {
+			lead = " "
+		}
+	}
+	leadW := ansi.StringWidth(lead)
+	availW := max(0, innerW-leadW)
+
+	badge := ""
+	if it.Badge != "" && availW > 8 {
+		maxBadgeW := min(availW/2, max(0, availW-6))
+		badge = ansi.Truncate(it.Badge, maxBadgeW, "…")
+	}
+	badgeW := ansi.StringWidth(badge)
+	gapMin := 0
+	if badgeW > 0 {
+		gapMin = 1
+	}
+	leftBudget := max(0, availW-badgeW-gapMin)
+
+	pref := ansi.Truncate(it.Prefix, leftBudget, "")
+	prefW := ansi.StringWidth(pref)
+	rem := leftBudget - prefW
+
+	lbl := ansi.Truncate(it.Label, rem, "…")
+	lblW := ansi.StringWidth(lbl)
+	rem -= lblW
+
+	sub := ""
+	if it.Sublabel != "" && rem > 3 {
+		sub = "  " + ansi.Truncate(it.Sublabel, rem-2, "…")
+		rem -= ansi.StringWidth(sub)
+	}
+	leftW := prefW + lblW + ansi.StringWidth(sub)
+	padW := max(0, availW-leftW-badgeW)
+	midPad := strings.Repeat(" ", padW)
+
+	if selected {
+		if noColor {
+			return fitExactWidth(lead+pref+lbl+sub+midPad+badge, innerW)
+		}
+		return rs.sel.Render(pref + lbl + sub + midPad + badge)
+	}
+	if noColor {
+		return fitExactWidth(lead+pref+lbl+sub+midPad+badge, innerW)
+	}
+
+	prefStyle := rs.pref
+	if it.PrefixOK {
+		prefStyle = rs.prefOK
+	}
+	return prefStyle.Render(pref) +
+		rs.label.Render(lbl) +
+		rs.dim.Render(sub+midPad+badge)
+}
+
+func (m model) renderModalBox() string {
 	t := m.app.Theme
-	boxW := min(68, max(38, m.width-8))
-	innerW := boxW - 4 // padding left/right
+	_, innerW, padX, padY, bodyRows := modalBoxDims(m.width, m.height)
 
 	selBg := lipgloss.Color(t.Palette.Accent)
 	selFg := t.selectFg()
@@ -1480,33 +1901,49 @@ func (m *model) renderModalBox() string {
 		}
 	}
 	escTxt := "esc"
-	gap := max(1, innerW-ansi.StringWidth(title)-ansi.StringWidth(subtitle)-len(escTxt))
+	escW := ansi.StringWidth(escTxt)
 	var titleLine string
-	if t.NoColor {
-		titleLine = title + subtitle + strings.Repeat(" ", gap) + escTxt
+	if innerW <= escW+2 {
+		titleLine = fitExactWidth(title, innerW)
+		if !t.NoColor {
+			titleLine = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(titleLine)
+		}
 	} else {
-		titleLine = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title) +
-			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(subtitle) +
-			strings.Repeat(" ", gap) +
-			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt)
+		leftBudget := innerW - escW - 1
+		titleFit := ansi.Truncate(title, leftBudget, "…")
+		remSub := max(0, leftBudget-ansi.StringWidth(titleFit))
+		subFit := ""
+		if subtitle != "" && remSub > 2 {
+			subFit = ansi.Truncate(subtitle, remSub, "…")
+		}
+		gap := max(1, innerW-ansi.StringWidth(titleFit)-ansi.StringWidth(subFit)-escW)
+		if t.NoColor {
+			titleLine = titleFit + subFit + strings.Repeat(" ", gap) + escTxt
+		} else {
+			titleLine = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(titleFit) +
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(subFit) +
+				strings.Repeat(" ", gap) +
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt)
+		}
 	}
 
 	fillRow := func(s string, st lipgloss.Style) string {
-		w := ansi.StringWidth(s)
-		if w < innerW {
-			s += strings.Repeat(" ", innerW-w)
+		exact := fitExactWidth(s, innerW)
+		if t.NoColor {
+			return exact
 		}
-		return st.Render(s)
+		return st.Render(exact)
 	}
+	blankRow := strings.Repeat(" ", innerW)
 
 	var lines []string
 	lines = append(lines, titleLine)
-	lines = append(lines, strings.Repeat(" ", innerW))
+	lines = append(lines, blankRow)
 
 	if m.modal == modalSessionRename {
 		info := "Enter a new title for this session"
-		lines = append(lines, fillRow(ansi.Truncate(info, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
-		lines = append(lines, strings.Repeat(" ", innerW))
+		lines = append(lines, fillRow(info, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+		lines = append(lines, blankRow)
 
 		display := "(type session title)"
 		fg := lipgloss.Color(t.Palette.Dim)
@@ -1514,8 +1951,8 @@ func (m *model) renderModalBox() string {
 			display = m.renameBuf + "▏"
 			fg = lipgloss.Color(t.Palette.Text)
 		}
-		lines = append(lines, fillRow("> "+ansi.Truncate(display, innerW-2, ""), lipgloss.NewStyle().Foreground(fg)))
-		lines = append(lines, strings.Repeat(" ", innerW))
+		lines = append(lines, fillRow("> "+ansi.Truncate(display, max(0, innerW-2), ""), lipgloss.NewStyle().Foreground(fg)))
+		lines = append(lines, blankRow)
 	} else if m.modal == modalConnectKey {
 		prov := m.connectTarget
 		envHint := ""
@@ -1523,9 +1960,8 @@ func (m *model) renderModalBox() string {
 			envHint = " (or set " + p.EnvVar + ")"
 		}
 		info := fmt.Sprintf("API key saved locally in ~/.config/affer/auth.json%s", envHint)
-		info = ansi.Truncate(info, innerW, "…")
 		lines = append(lines, fillRow(info, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
-		lines = append(lines, strings.Repeat(" ", innerW))
+		lines = append(lines, blankRow)
 
 		masked := "(paste or type API key)"
 		fg := lipgloss.Color(t.Palette.Dim)
@@ -1538,8 +1974,8 @@ func (m *model) renderModalBox() string {
 			}
 			fg = lipgloss.Color(t.Palette.Text)
 		}
-		lines = append(lines, fillRow("> "+ansi.Truncate(masked, innerW-2, ""), lipgloss.NewStyle().Foreground(fg)))
-		lines = append(lines, strings.Repeat(" ", innerW))
+		lines = append(lines, fillRow("> "+ansi.Truncate(masked, max(0, innerW-2), ""), lipgloss.NewStyle().Foreground(fg)))
+		lines = append(lines, blankRow)
 	} else {
 		// Search input row.
 		searchDisplay := "Search"
@@ -1549,174 +1985,236 @@ func (m *model) renderModalBox() string {
 			searchFg = lipgloss.Color(t.Palette.Text)
 		}
 		lines = append(lines, fillRow(ansi.Truncate(searchDisplay, innerW, ""), lipgloss.NewStyle().Foreground(searchFg)))
-		lines = append(lines, strings.Repeat(" ", innerW))
+		lines = append(lines, blankRow)
 
 		items := m.buildModalItems()
-		maxBodyRows := max(6, min(16, m.height-11))
+		renderedBody := 0
 		if len(items) == 0 {
 			emptyMsg := "  no matches"
 			if m.modal == modalModel && m.modalQuery == "" {
 				emptyMsg = "  no connected providers (press ctrl+a or run /connect)"
 			}
-			lines = append(lines, fillRow(ansi.Truncate(emptyMsg, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+			lines = append(lines, fillRow(emptyMsg, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+			renderedBody = 1
 		} else {
+			// Read-only window calculation anchored to m.modalScroll (never mutates m).
 			start := m.modalScroll
+			if start < 0 {
+				start = 0
+			}
 			if m.modalIdx < start {
 				start = m.modalIdx
+				if start > 0 && items[start-1].IsHeader {
+					start--
+				}
+			} else if m.modalIdx >= start+bodyRows {
+				start = m.modalIdx - bodyRows + 1
 			}
-			if m.modalIdx >= start+maxBodyRows {
-				start = m.modalIdx - maxBodyRows + 1
+			maxStart := max(0, len(items)-bodyRows)
+			if start > maxStart {
+				start = maxStart
 			}
-			// Keep section header visible right above if selected item is first in section.
-			if start > 0 && start == m.modalIdx && items[start-1].IsHeader {
-				start--
-			}
-			if start+maxBodyRows > len(items) {
-				start = max(0, len(items)-maxBodyRows)
-			}
-			m.modalScroll = start
-			end := min(len(items), start+maxBodyRows)
+			end := min(len(items), start+bodyRows)
 
+			rs := newModalRowStyles(t, selBg, selFg, headerFg)
 			for i := start; i < end; i++ {
 				it := items[i]
 				if it.IsHeader {
-					hdr := ansi.Truncate(it.Header, innerW, "…")
-					lines = append(lines, fillRow(hdr, lipgloss.NewStyle().Foreground(headerFg).Bold(true)))
-					continue
-				}
-
-				selected := i == m.modalIdx
-				badge := ansi.Truncate(it.Badge, innerW/2, "…")
-				badgeW := ansi.StringWidth(badge)
-				leftMax := innerW - badgeW
-				if badgeW > 0 {
-					leftMax -= 2
-				}
-				leftRaw := it.Prefix + it.Label
-				if it.Sublabel != "" {
-					leftRaw += "  " + it.Sublabel
-				}
-				leftTxt := ansi.Truncate(leftRaw, max(4, leftMax), "…")
-				midPad := strings.Repeat(" ", max(1, innerW-ansi.StringWidth(leftTxt)-badgeW))
-
-				if selected {
-					if t.NoColor {
-						lines = append(lines, ">"+leftTxt+midPad+badge)
-					} else {
-						st := lipgloss.NewStyle().Background(selBg).Foreground(selFg).Bold(true)
-						lines = append(lines, st.Render(leftTxt+midPad+badge))
-					}
-				} else if t.NoColor {
-					lines = append(lines, " "+leftTxt+midPad+badge)
+					lines = append(lines, fillRow(it.Header, rs.header))
 				} else {
-					prefStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent))
-					if it.PrefixOK {
-						prefStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Success))
-					}
-					lblStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))
-					dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))
-
-					var lblText string
-					if it.Sublabel != "" {
-						// Render sublabel dimmed.
-						availLbl := max(4, leftMax-ansi.StringWidth(it.Prefix))
-						lblText = ansi.Truncate(it.Label, availLbl, "…")
-						subAvail := max(0, availLbl-ansi.StringWidth(lblText)-1)
-						subTxt := ""
-						if subAvail > 2 {
-							subTxt = " " + ansi.Truncate(it.Sublabel, subAvail, "…")
-						}
-						row := prefStyle.Render(it.Prefix) +
-							lblStyle.Render(lblText) +
-							dimStyle.Render(subTxt+midPad+badge)
-						lines = append(lines, row)
-					} else {
-						availLbl := max(4, leftMax-ansi.StringWidth(it.Prefix))
-						lblText = ansi.Truncate(it.Label, availLbl, "…")
-						row := prefStyle.Render(it.Prefix) +
-							lblStyle.Render(lblText) +
-							dimStyle.Render(midPad+badge)
-						lines = append(lines, row)
-					}
+					lines = append(lines, renderModalItemRowStyled(it, i == m.modalIdx, innerW, t.NoColor, rs))
 				}
+				renderedBody++
 			}
 		}
-		lines = append(lines, strings.Repeat(" ", innerW))
+		// Pad body to exact fixed bodyRows so the modal height and position
+		// stay 100% anchored while filtering or moving selection.
+		for renderedBody < bodyRows {
+			lines = append(lines, blankRow)
+			renderedBody++
+		}
+		lines = append(lines, blankRow)
 	}
 
 	// Footer hint line.
-	lines = append(lines, fillRow(ansi.Truncate(footer, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+	lines = append(lines, fillRow(footer, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 
 	content := strings.Join(lines, "\n")
-	if t.NoColor {
-		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 1).Render(content)
-	}
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		Padding(1, 1).
-		Render(content)
+	return sharpBoxStyle(t, "", padY, padX).Render(content)
+}
+
+type modalBgBaseKey struct {
+	baseView  string
+	width     int
+	height    int
+	themeName string
+	dimColor  string
+	noColor   bool
+}
+
+type modalBgMarginKey struct {
+	left       int
+	rightStart int
+}
+
+// modalBgCache memoizes the stripped/dimmed background lines and left/right
+// margins for compositeModal so navigating inside an open modal avoids
+// re-stripping, re-cutting, and re-dimming unchanged workspace rows on every
+// keypress.
+type modalBgCache struct {
+	baseValid  bool
+	baseKey    modalBgBaseKey
+	plainLines []string
+	dimLines   []string
+
+	marginValid bool
+	marginKey   modalBgMarginKey
+	leftDim     []string
+	rightDim    []string
+	leftW       []int
+	rightW      []int
+
+	baseBuilds   int
+	marginBuilds int
 }
 
 // compositeModal renders modalBox centered over a dimmed version of baseView
 // so the underlying workspace context remains subtly visible around the card.
+// Every output line is strictly clamped to width cells and exact height lines
+// so Windows ConPTY / PowerShell 5.1 never wraps or desyncs Bubble Tea diffs.
 func compositeModal(baseView, modalBox string, width, height int, t Theme) string {
+	return compositeModalCached(nil, baseView, modalBox, width, height, t)
+}
+
+func compositeModalCached(cache *modalBgCache, baseView, modalBox string, width, height int, t Theme) string {
 	if width <= 0 || height <= 0 {
 		return modalBox
 	}
-	bgLines := strings.Split(baseView, "\n")
-	for len(bgLines) < height {
-		bgLines = append(bgLines, "")
-	}
-	if len(bgLines) > height {
-		bgLines = bgLines[:height]
-	}
 
 	mLines := strings.Split(modalBox, "\n")
+	if len(mLines) > height {
+		mLines = mLines[:height]
+	}
 	mH := len(mLines)
+	mWidths := make([]int, mH)
 	mW := 0
-	for _, ml := range mLines {
-		if w := ansi.StringWidth(ml); w > mW {
+	for i, ml := range mLines {
+		w := ansi.StringWidth(ml)
+		if w > width {
+			mLines[i] = ansi.Truncate(ml, width, "")
+			w = ansi.StringWidth(mLines[i])
+		}
+		mWidths[i] = w
+		if w > mW {
 			mW = w
 		}
+	}
+	if mW > width {
+		mW = width
 	}
 
 	top := max(0, (height-mH)/2)
 	left := max(0, (width-mW)/2)
 	rightStart := left + mW
 
+	if cache == nil {
+		var local modalBgCache
+		cache = &local
+	}
+
+	bKey := modalBgBaseKey{
+		baseView:  baseView,
+		width:     width,
+		height:    height,
+		themeName: t.Palette.Name,
+		dimColor:  t.Palette.Dim,
+		noColor:   t.NoColor,
+	}
+	if !cache.baseValid || cache.baseKey != bKey {
+		bgLines := strings.Split(baseView, "\n")
+		plainLines := make([]string, height)
+		dimLines := make([]string, height)
+		for y := 0; y < height; y++ {
+			var raw string
+			if y < len(bgLines) {
+				raw = bgLines[y]
+			}
+			plain := ansi.Strip(raw)
+			if w := ansi.StringWidth(plain); w < width {
+				plain += strings.Repeat(" ", width-w)
+			} else if w > width {
+				plain = ansi.Truncate(plain, width, "")
+			}
+			plainLines[y] = plain
+			if t.NoColor {
+				dimLines[y] = plain
+			} else {
+				dimLines[y] = t.Dim.Render(plain)
+			}
+		}
+		cache.baseKey = bKey
+		cache.baseValid = true
+		cache.plainLines = plainLines
+		cache.dimLines = dimLines
+		cache.marginValid = false
+		cache.baseBuilds++
+	}
+
+	mKey := modalBgMarginKey{left: left, rightStart: rightStart}
+	if !cache.marginValid || cache.marginKey != mKey {
+		leftDim := make([]string, height)
+		rightDim := make([]string, height)
+		leftW := make([]int, height)
+		rightW := make([]int, height)
+		for y := 0; y < height; y++ {
+			plain := cache.plainLines[y]
+			leftPart := ansi.Cut(plain, 0, left)
+			rightPart := ""
+			if rightStart < width {
+				rightPart = ansi.Cut(plain, rightStart, width)
+			}
+			leftW[y] = ansi.StringWidth(leftPart)
+			if rightPart != "" {
+				rightW[y] = ansi.StringWidth(rightPart)
+			}
+			if t.NoColor {
+				leftDim[y] = leftPart
+				rightDim[y] = rightPart
+			} else {
+				leftDim[y] = t.Dim.Render(leftPart)
+				rightDim[y] = t.Dim.Render(rightPart)
+			}
+		}
+		cache.marginKey = mKey
+		cache.marginValid = true
+		cache.leftDim = leftDim
+		cache.rightDim = rightDim
+		cache.leftW = leftW
+		cache.rightW = rightW
+		cache.marginBuilds++
+	}
+
 	out := make([]string, height)
 	for y := 0; y < height; y++ {
-		plain := ansi.Strip(bgLines[y])
-		if w := ansi.StringWidth(plain); w < width {
-			plain += strings.Repeat(" ", width-w)
-		} else if w > width {
-			plain = ansi.Truncate(plain, width, "")
-		}
-
 		if y < top || y >= top+mH {
-			if t.NoColor {
-				out[y] = plain
-			} else {
-				out[y] = t.Dim.Render(plain)
-			}
+			out[y] = cache.dimLines[y]
 			continue
 		}
-
-		leftPart := ansi.Cut(plain, 0, left)
-		rightPart := ""
-		if rightStart < width {
-			rightPart = ansi.Cut(plain, rightStart, width)
-		}
-		ml := mLines[y-top]
-		if mw := ansi.StringWidth(ml); mw < mW {
+		idx := y - top
+		ml := mLines[idx]
+		mw := mWidths[idx]
+		if mw < mW {
 			ml += strings.Repeat(" ", mW-mw)
+			mw = mW
+		} else if mw > mW {
+			ml = ansi.Truncate(ml, mW, "")
+			mw = ansi.StringWidth(ml)
 		}
-		if t.NoColor {
-			out[y] = leftPart + ml + rightPart
-		} else {
-			out[y] = t.Dim.Render(leftPart) + ml + t.Dim.Render(rightPart)
+		line := cache.leftDim[y] + ml + cache.rightDim[y]
+		if cache.leftW[y]+mw+cache.rightW[y] > width && ansi.StringWidth(line) > width {
+			line = ansi.Truncate(line, width, "")
 		}
+		out[y] = line
 	}
 	return strings.Join(out, "\n")
 }

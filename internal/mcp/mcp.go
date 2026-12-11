@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"sort"
@@ -85,23 +86,26 @@ type Tool struct {
 
 // Conn is one live server connection.
 type Conn struct {
-	cfg       ServerConfig
-	tools     []Tool
-	prompts   []Prompt
-	byName    map[string]string // exposed tool name -> server tool name
-	pending   map[int64]chan rpcResult
-	pendMu    sync.Mutex
-	readErr   error // set (under pendMu) once the stdio read loop has stopped
-	seq       int64
-	mu        sync.Mutex
-	writeMu   sync.Mutex
-	stdin     io.WriteCloser
-	stdout    *bufio.Reader
-	cmd       *exec.Cmd
-	stderr    tailBuffer
-	sessionID string // http/sse
-	closed    bool
-	closedCh  chan struct{}
+	cfg        ServerConfig
+	tools      []Tool
+	prompts    []Prompt
+	byName     map[string]string // exposed tool name -> server tool name
+	pending    map[int64]chan rpcResult
+	pendMu     sync.Mutex
+	readErr    error // set (under pendMu) once the stdio read loop has stopped
+	seq        int64
+	mu         sync.Mutex
+	writeMu    sync.Mutex
+	stdin      io.WriteCloser
+	stdout     *bufio.Reader
+	cmd        *exec.Cmd
+	pg         *procenv.ProcessGroup
+	stderr     tailBuffer
+	sessionID  string // http/sse
+	httpClient *http.Client
+	reinitMu   sync.Mutex
+	closed     bool
+	closedCh   chan struct{}
 }
 
 // tailBuffer keeps the last stderrTailBytes written to it.
@@ -217,13 +221,18 @@ type serverRestartState struct {
 	recentRestarts []time.Time
 }
 
-var connectServer = Connect
+var (
+	connectServer = Connect
+	closeMCPConn  = func(conn *Conn) error { return conn.Close() }
+)
 
 // Client manages all MCP servers.
 type Client struct {
 	mu          sync.Mutex
 	closed      bool
 	closeGen    uint64
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 	conns       map[string]*Conn
 	cfgs        map[string]ServerConfig
 	restarts    map[string]*serverRestartState
@@ -234,10 +243,33 @@ type Client struct {
 
 // NewClient creates an empty client.
 func NewClient() *Client {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Client{
-		conns:    map[string]*Conn{},
-		cfgs:     map[string]ServerConfig{},
-		restarts: map[string]*serverRestartState{},
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
+		conns:       map[string]*Conn{},
+		cfgs:        map[string]ServerConfig{},
+		restarts:    map[string]*serverRestartState{},
+	}
+}
+
+func (c *Client) ensureLifecycleCtxLocked() context.Context {
+	if c.closeCtx == nil || c.closeCtx.Err() != nil {
+		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
+	}
+	return c.closeCtx
+}
+
+func withLifecycleTimeout(parent, closeCtx context.Context, timeout time.Duration) (context.Context, func()) {
+	cctx, cancel := context.WithTimeout(parent, timeout)
+	if closeCtx.Err() != nil {
+		cancel()
+		return cctx, cancel
+	}
+	stop := context.AfterFunc(closeCtx, cancel)
+	return cctx, func() {
+		stop()
+		cancel()
 	}
 }
 
@@ -253,6 +285,7 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 	}
 	c.mu.Lock()
 	c.closed = false
+	closeCtx := c.ensureLifecycleCtxLocked()
 	gen := c.closeGen
 	c.initBudget = initBudget
 	if c.conns == nil {
@@ -283,7 +316,7 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 		wg.Add(1)
 		go func(cfg ServerConfig) {
 			defer wg.Done()
-			cctx, cancel := context.WithTimeout(ctx, initBudget)
+			cctx, cancel := withLifecycleTimeout(ctx, closeCtx, initBudget)
 			defer cancel()
 			conn, err := connectServer(cctx, cfg)
 			if err != nil {
@@ -320,6 +353,8 @@ func (c *Client) Close() map[string]error {
 	c.mu.Lock()
 	c.closed = true
 	c.closeGen++
+	closeCancel := c.closeCancel
+	c.closeCancel = nil
 	conns := make(map[string]*Conn, len(c.conns))
 	for k, v := range c.conns {
 		conns[k] = v
@@ -328,12 +363,29 @@ func (c *Client) Close() map[string]error {
 	c.cachedIndex = nil
 	c.indexGen++
 	c.mu.Unlock()
+	if closeCancel != nil {
+		closeCancel()
+	}
+	var (
+		wg    sync.WaitGroup
+		errMu sync.Mutex
+	)
 	errs := map[string]error{}
 	for name, conn := range conns {
-		if err := conn.Close(); err != nil {
-			errs[name] = err
+		if conn == nil {
+			continue
 		}
+		wg.Add(1)
+		go func(name string, conn *Conn) {
+			defer wg.Done()
+			if err := closeMCPConn(conn); err != nil {
+				errMu.Lock()
+				errs[name] = err
+				errMu.Unlock()
+			}
+		}(name, conn)
 	}
+	wg.Wait()
 	return errs
 }
 
@@ -441,6 +493,7 @@ func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *C
 		c.mu.Unlock()
 		return nil, fmt.Errorf("mcp: client closed")
 	}
+	closeCtx := c.ensureLifecycleCtxLocked()
 	gen := c.closeGen
 	if cur := c.conns[server]; cur != nil && cur != deadConn && cur.Alive() {
 		c.mu.Unlock()
@@ -478,7 +531,7 @@ func (c *Client) reconnectServer(ctx context.Context, server string, deadConn *C
 		_ = deadConn.Close()
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, budget)
+	cctx, cancel := withLifecycleTimeout(ctx, closeCtx, budget)
 	defer cancel()
 	fresh, err := connectServer(cctx, cfg)
 	if err != nil {
@@ -732,6 +785,7 @@ func (c *Conn) startStdio() error {
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		return err
 	}
 	stderr, err := cmd.StderrPipe()
@@ -747,6 +801,7 @@ func (c *Conn) startStdio() error {
 		return err
 	}
 	c.cmd = cmd
+	c.pg = procenv.AssignProcessGroup(cmd)
 	c.stdin = stdin
 	c.stdout = bufio.NewReaderSize(stdout, 1024*1024)
 	c.stderr.done = make(chan struct{})
@@ -862,7 +917,46 @@ func (c *Conn) nextID() int64 {
 	return c.seq
 }
 
+func (c *Conn) reinitializeHTTP(ctx context.Context) error {
+	c.reinitMu.Lock()
+	defer c.reinitMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// If another concurrent caller already re-established a fresh session ID,
+	// skip duplicate initialize handshakes and let this caller retry directly.
+	c.mu.Lock()
+	alreadyReinit := c.sessionID != ""
+	c.mu.Unlock()
+	if alreadyReinit {
+		return nil
+	}
+	initParams := map[string]any{
+		"protocolVersion": protocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "affer", "version": version.Version},
+	}
+	if _, err := c.rpcOnce(ctx, "initialize", initParams); err != nil {
+		return fmt.Errorf("re-initialize: %w", err)
+	}
+	if err := c.notifyContext(ctx, "notifications/initialized", map[string]any{}); err != nil {
+		return fmt.Errorf("re-initialized: %w", err)
+	}
+	return nil
+}
+
 func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	res, err := c.rpcOnce(ctx, method, params)
+	if err != nil && method != "initialize" && errors.Is(err, errMCPSessionExpired) && ctx.Err() == nil {
+		if rerr := c.reinitializeHTTP(ctx); rerr != nil {
+			return nil, rerr
+		}
+		return c.rpcOnce(ctx, method, params)
+	}
+	return res, err
+}
+
+func (c *Conn) rpcOnce(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1115,9 +1209,7 @@ func (c *Conn) Close() error {
 		select {
 		case err = <-waitDone:
 		case <-timer.C:
-			if c.cmd.Process != nil {
-				procenv.KillTree(c.cmd)
-			}
+			c.pg.Kill(c.cmd)
 			err = <-waitDone
 		}
 		if !timer.Stop() {
@@ -1126,6 +1218,7 @@ func (c *Conn) Close() error {
 			default:
 			}
 		}
+		c.pg.Release()
 	}
 	if c.stderr.done != nil {
 		stderrTimer := time.NewTimer(250 * time.Millisecond)

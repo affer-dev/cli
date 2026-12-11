@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,8 @@ import (
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/schema"
+	storepkg "github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/tools"
 )
 
 func TestSessionTurnLimitRecoveryRotatesKeyAndPreservesActiveTurn(t *testing.T) {
@@ -209,4 +213,148 @@ func recoveryStream(events ...schema.AiEvent) chan schema.AiEvent {
 	}
 	close(ch)
 	return ch
+}
+
+func TestSessionPreservesGoalAndHistoryAcrossErrorReloadAndResume(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	st1, err := storepkg.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := "sess_error_reload_resume"
+	if _, err := st1.CreateSession(&schema.Session{
+		ID:         sid,
+		Title:      "build app",
+		ProjectDir: dir,
+		Model:      "mock/model",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const originalGoal = "Build a liquid-chrome WebGL shader app in this workspace"
+
+	// Turn 1: initial build prompt -> tool call succeeds -> provider errors on round 2.
+	p1 := &repoMapScriptedProvider{
+		rounds: [][]schema.AiEvent{
+			{
+				{Type: "text_delta", Text: "Checking workspace first."},
+				{Type: "tool_call", CallID: "c1", Tool: "ls", Args: map[string]any{"path": "."}},
+				{Type: "end", StopReason: schema.StopToolUse},
+			},
+			{
+				{Type: "error", Status: 500, Message: "upstream gateway error"},
+			},
+		},
+	}
+	ag1 := New(Options{
+		Store:      st1,
+		Registry:   tools.NewRegistry(),
+		ProjectDir: dir,
+		Model:      "mock/model",
+		MaxRounds:  10,
+		Hooks: Hooks{
+			ResolveProvider: resolver(p1),
+		},
+	})
+	ch1, err := ag1.RunSession(context.Background(), sid, originalGoal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs1 := drain(t, ch1)
+	if done := findEvent(evs1, "complete"); done == nil || done.Reason != schema.CompleteError {
+		t.Fatalf("expected turn 1 error completion, got: %+v", evs1)
+	}
+	if err := st1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate process restart / session reload against the same state.db.
+	st2, err := storepkg.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	var resumedReqs []ai.ChatRequest
+	p2 := &repoMapScriptedProvider{
+		onReq: func(req ai.ChatRequest) { resumedReqs = append(resumedReqs, req) },
+		rounds: [][]schema.AiEvent{
+			// Round 1 of resumed "continue": hit turn limit to exercise compaction recovery.
+			{{Type: "error", Status: 400, Message: "session_turn_limit_exceeded"}},
+			// Round 2 (retry after compaction): succeeds.
+			textScript("Resumed building the liquid-chrome WebGL app."),
+			// Turn 3 ("uhh"): succeeds.
+			textScript("Still working on the liquid-chrome WebGL app."),
+		},
+	}
+	ag2 := New(Options{
+		Store:      st2,
+		Registry:   tools.NewRegistry(),
+		ProjectDir: dir,
+		Model:      "mock/model",
+		MaxRounds:  10,
+		Hooks: Hooks{
+			ResolveProvider: resolver(p2),
+			// Weak summarizer that omits the original goal.
+			CompactSummarizer: func(context.Context, string) (string, error) {
+				return "Listed workspace files.", nil
+			},
+		},
+	})
+
+	ch2, err := ag2.RunSession(context.Background(), sid, "continue", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs2 := drain(t, ch2)
+	if done := findEvent(evs2, "complete"); done == nil || done.Reason != schema.CompleteDone {
+		t.Fatalf("turn 2 failed: %+v", evs2)
+	}
+
+	ch3, err := ag2.RunSession(context.Background(), sid, "uhh", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs3 := drain(t, ch3)
+	if done := findEvent(evs3, "complete"); done == nil || done.Reason != schema.CompleteDone {
+		t.Fatalf("turn 3 failed: %+v", evs3)
+	}
+
+	if len(resumedReqs) != 3 {
+		t.Fatalf("expected 3 resumed provider requests, got %d", len(resumedReqs))
+	}
+
+	containsText := func(msgs []schema.Message, needle string) bool {
+		for _, m := range msgs {
+			for _, part := range m.Parts {
+				if strings.Contains(part.Text, needle) || strings.Contains(part.Output, needle) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// Request 0 ("continue" before compaction): must contain original goal AND completed ls tool result.
+	if !containsText(resumedReqs[0].Messages, originalGoal) {
+		t.Fatalf("resumed request 0 lost original goal: %+v", resumedReqs[0].Messages)
+	}
+	if !containsText(resumedReqs[0].Messages, "main.go") {
+		t.Fatalf("resumed request 0 lost prior completed tool result: %+v", resumedReqs[0].Messages)
+	}
+
+	// Request 1 (retry after compaction with weak summarizer): must still carry original goal in preserved state.
+	if !containsText(resumedReqs[1].Messages, "Goal: "+originalGoal) {
+		t.Fatalf("post-compaction retry lost original goal: %+v", resumedReqs[1].Messages)
+	}
+
+	// Request 2 ("uhh" follow-up): must still carry original goal.
+	if !containsText(resumedReqs[2].Messages, "Goal: "+originalGoal) {
+		t.Fatalf("follow-up 'uhh' turn lost original goal: %+v", resumedReqs[2].Messages)
+	}
 }

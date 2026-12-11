@@ -11,15 +11,13 @@ import (
 
 func registerRepoMap(r *Registry) {
 	r.add(Def{
-		Name: "repomap",
-		Description: "Build or refresh a ranked, token-budgeted repository map showing files, " +
-			"top declarations (types, functions, methods, consts), and one-line roles weighted by import graph centrality, git churn, and recent edits. " +
-			"Use optional path/query/budget parameters to inspect a subtree or focus on specific symbols.",
+		Name:        "repomap",
+		Description: "Build a ranked repository map of files and top declarations, or look up a symbol.",
 		Params: objSchema(map[string]any{
-			"path":   strP("Optional subdirectory relative to project root to scope the map"),
-			"query":  strP("Optional keyword or symbol name to prioritize matching files"),
-			"symbol": strP("Optional symbol name or substring to look up definitions and referencing files from the cached index"),
-			"budget": map[string]any{"type": "integer", "description": "Token budget (default 1500, range 50..8000)"},
+			"path":   strP("Subdirectory scope"),
+			"query":  strP("Keyword/symbol to prioritize"),
+			"symbol": strP("Symbol name to look up definitions/refs"),
+			"budget": map[string]any{"type": "integer", "description": "Token budget 50..8000 (default 1500)"},
 		}),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx == nil || strings.TrimSpace(ctx.Root) == "" {

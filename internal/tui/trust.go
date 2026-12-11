@@ -66,7 +66,7 @@ func (m trustPromptModel) View() string {
 	pathStyle := lipgloss.NewStyle().Bold(true)
 	selectedStyle := lipgloss.NewStyle().Bold(true)
 	dimStyle := lipgloss.NewStyle().Faint(true)
-	boxStyle := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2)
+	boxStyle := lipgloss.NewStyle().Border(SharpBorder()).Padding(1, 2)
 	if !noColor {
 		titleStyle = titleStyle.Foreground(accent)
 		selectedStyle = selectedStyle.Foreground(accent)

@@ -151,5 +151,16 @@ ALTER TABLE session_turns ADD COLUMN harness_version TEXT NOT NULL DEFAULT '';
 ALTER TABLE sessions ADD COLUMN pricing_unknown INTEGER NOT NULL DEFAULT 0;
 `,
 		},
+		migration{
+			name: "0010_file_blobs",
+			sql: `
+CREATE TABLE IF NOT EXISTS file_blobs (
+	hash TEXT PRIMARY KEY,
+	content TEXT NOT NULL
+);
+ALTER TABLE files ADD COLUMN content_hash TEXT;
+CREATE INDEX IF NOT EXISTS idx_files_content_hash ON files(content_hash);
+`,
+		},
 	)
 }

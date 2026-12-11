@@ -51,9 +51,47 @@ func (p *openaiProvider) headers() map[string]string {
 // openaiToolAcc accumulates one streamed tool_call. Chunks are stitched
 // keyed by id AND index because gateways reuse index 0 for parallel calls.
 type openaiToolAcc struct {
-	id   string
-	name string
-	args strings.Builder
+	id       string
+	name     string
+	args     strings.Builder
+	depth    int
+	inString bool
+	escaped  bool
+	sawOpen  bool
+}
+
+func (a *openaiToolAcc) writeArgs(chunk string) {
+	a.args.WriteString(chunk)
+	for i := 0; i < len(chunk); i++ {
+		b := chunk[i]
+		if a.inString {
+			if a.escaped {
+				a.escaped = false
+				continue
+			}
+			if b == '\\' {
+				a.escaped = true
+			} else if b == '"' {
+				a.inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			a.inString = true
+		case '{':
+			a.sawOpen = true
+			a.depth++
+		case '}':
+			if a.depth > 0 {
+				a.depth--
+			}
+		}
+	}
+}
+
+func (a *openaiToolAcc) looksComplete() bool {
+	return a.sawOpen && a.depth == 0 && !a.inString && a.args.Len() > 0
 }
 
 type openaiStream struct {
@@ -148,9 +186,10 @@ func (st *openaiStream) handle(payload string) bool {
 			FinishReason *string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
-			PromptTokens        int `json:"prompt_tokens"`
-			CompletionTokens    int `json:"completion_tokens"`
-			PromptTokensDetails *struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			PromptTokensDetails  *struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
 		} `json:"usage"`
@@ -166,9 +205,12 @@ func (st *openaiStream) handle(payload string) bool {
 	if chunk.Usage != nil {
 		promptTok := max(chunk.Usage.PromptTokens, 0)
 		var cached int
-		if chunk.Usage.PromptTokensDetails != nil {
-			cached = min(max(chunk.Usage.PromptTokensDetails.CachedTokens, 0), promptTok)
+		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+			cached = chunk.Usage.PromptTokensDetails.CachedTokens
+		} else if chunk.Usage.PromptCacheHitTokens > 0 {
+			cached = chunk.Usage.PromptCacheHitTokens
 		}
+		cached = min(max(cached, 0), promptTok)
 		in := max(promptTok-cached, 0)
 		st.usage.Input = in
 		st.usage.CacheRead = cached
@@ -216,7 +258,7 @@ func (st *openaiStream) handle(payload string) bool {
 			// parallel call once the prior JSON object is already complete.
 			inTrim := strings.TrimSpace(tc.Function.Arguments)
 			newName := tc.Function.Name != "" && !sameOrExtendsName(acc.name, tc.Function.Name)
-			if (strings.HasPrefix(inTrim, "{") || newName) && acc.args.Len() > 0 && isCompleteJSONObject(acc.args.String()) {
+			if (strings.HasPrefix(inTrim, "{") || newName) && acc.looksComplete() && isCompleteJSONObject(acc.args.String()) {
 				reusedCompleted = true
 			}
 			if reusedCompleted {
@@ -236,7 +278,7 @@ func (st *openaiStream) handle(payload string) bool {
 			if tc.Function.Name != "" {
 				acc.name = mergeToolName(acc.name, tc.Function.Name)
 			}
-			acc.args.WriteString(tc.Function.Arguments)
+			acc.writeArgs(tc.Function.Arguments)
 		}
 		if c.FinishReason != nil && *c.FinishReason != "" {
 			st.stop = mapOpenAIFinish(*c.FinishReason)

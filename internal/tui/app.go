@@ -71,15 +71,17 @@ type App struct {
 	Skills           []skills.Skill
 	Harness          *harness.Spec
 
-	rt         *runtime.Runtime
-	permEngine *permissions.Engine
-	dataDir    string
-	bus        *eventbus.Bus
-	telemetry  *telemetry.Recorder
-	mcpClient  *mcp.Client
-	lspMgr     *lsp.Manager
-	catalogMu  sync.RWMutex
-	catalog    map[string]schema.ModelPrice
+	rt              *runtime.Runtime
+	permEngine      *permissions.Engine
+	dataDir         string
+	bus             *eventbus.Bus
+	telemetry       *telemetry.Recorder
+	mcpClient       *mcp.Client
+	lspMgr          *lsp.Manager
+	catalogMu       sync.RWMutex
+	catalog         map[string]schema.ModelPrice
+	localReachable  map[string]bool
+	localDiscovered map[string]bool
 
 	authMu     sync.Mutex
 	authLoaded bool
@@ -87,6 +89,9 @@ type App struct {
 	authStore  config.AuthStore
 	// authLoader overrides config.LoadAuth in tests (defaults to config.LoadAuth).
 	authLoader func(path string) (config.AuthStore, error)
+
+	// Subagents tracks live subagent sessions and their independent chat ViewModels.
+	Subagents *SubagentRegistry
 
 	// Input is the current input buffer (TUI).
 	Input string
@@ -142,11 +147,12 @@ type App struct {
 
 // uiRequest is a blocking question from the agent/tools to the UI.
 type uiRequest struct {
-	kind     string // "permission" | "ask"
-	call     permissions.ToolCall
-	preview  string
-	question tools.AskQuestion
-	reply    chan uiReply
+	kind          string // "permission" | "ask"
+	subagentLabel string // non-empty when permission was requested by a subagent
+	call          permissions.ToolCall
+	preview       string
+	question      tools.AskQuestion
+	reply         chan uiReply
 }
 
 type uiReply struct {
@@ -183,6 +189,7 @@ func NewApp(opts Options) (*App, error) {
 	app := &App{
 		Cfg:           cfg,
 		VM:            NewViewModel(),
+		Subagents:     NewSubagentRegistry(root),
 		sessionID:     opts.SessionID,
 		Root:          root,
 		dataDir:       dataDir,
@@ -224,11 +231,13 @@ func NewApp(opts Options) (*App, error) {
 			}
 			return out
 		},
-		Ask:               app.askFn(),
-		AskPermission:     app.askPermissionFn(),
-		SessionIDFallback: app.SessionID,
-		ActiveModelFn:     func() string { app.mu.Lock(); defer app.mu.Unlock(); return app.modelRef },
-		HarnessLoader:     app.loadHarness,
+		Ask:                   app.askFn(),
+		AskPermission:         app.askPermissionFn(),
+		AskSubagentPermission: app.askSubagentPermissionFn(),
+		OnSubagentEvent:       app.Subagents.ApplyEvent,
+		SessionIDFallback:     app.SessionID,
+		ActiveModelFn:         func() string { app.mu.Lock(); defer app.mu.Unlock(); return app.modelRef },
+		HarnessLoader:         app.loadHarness,
 	})
 	if err != nil {
 		return nil, err
@@ -289,8 +298,10 @@ func NewApp(opts Options) (*App, error) {
 	}
 	if loadedSess != nil {
 		app.restoreSessionPermissions(loadedSess)
+		app.Subagents.HydrateFromStore(st, app.sessionID)
 	}
 
+	app.attachVM()
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
 	app.mcpNames = listMCPServers(app.Cfg)
 	app.refreshQueuedCount()
@@ -411,31 +422,46 @@ func (a *App) activeContext() context.Context {
 
 func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.Tier, error) {
 	return func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
-		reply := make(chan uiReply, 1)
-		actx := a.activeContext()
-		select {
-		case a.reqCh <- uiRequest{kind: "permission", call: call, preview: preview, reply: reply}:
-		case <-actx.Done():
-			return permissions.TierDeny, actx.Err()
-		case <-a.closedCh:
-			return permissions.TierDeny, fmt.Errorf("app closed")
-		}
-		select {
-		case r := <-reply:
-			if r.tier == permissions.TierAllowSession {
-				a.mu.Lock()
-				if a.permEngine != nil {
-					a.permEngine.AllowSessionCall(call)
-				}
-				a.mu.Unlock()
-				a.persistSessionPermissions()
+		return a.askPermissionWithLabel("", call, preview)
+	}
+}
+
+func (a *App) askSubagentPermissionFn() func(string, permissions.ToolCall, string) (permissions.Tier, error) {
+	return func(label string, call permissions.ToolCall, preview string) (permissions.Tier, error) {
+		return a.askPermissionWithLabel(label, call, preview)
+	}
+}
+
+func (a *App) askPermissionWithLabel(subagentLabel string, call permissions.ToolCall, preview string) (permissions.Tier, error) {
+	reply := make(chan uiReply, 1)
+	actx := a.activeContext()
+	select {
+	case a.reqCh <- uiRequest{kind: "permission", subagentLabel: subagentLabel, call: call, preview: preview, reply: reply}:
+	case <-actx.Done():
+		return permissions.TierDeny, actx.Err()
+	case <-a.closedCh:
+		return permissions.TierDeny, fmt.Errorf("app closed")
+	}
+	select {
+	case r := <-reply:
+		if r.tier == permissions.TierAllowSession {
+			a.mu.Lock()
+			if a.permEngine != nil {
+				a.permEngine.AllowSessionCall(call)
 			}
-			return r.tier, nil
-		case <-actx.Done():
-			return permissions.TierDeny, actx.Err()
-		case <-a.closedCh:
-			return permissions.TierDeny, fmt.Errorf("app closed")
+			a.mu.Unlock()
+			a.persistSessionPermissions()
 		}
+		if r.tier == permissions.TierDeny {
+			if fb := strings.TrimSpace(r.answer); fb != "" {
+				return permissions.TierDeny, fmt.Errorf("denied by user: %s", fb)
+			}
+		}
+		return r.tier, nil
+	case <-actx.Done():
+		return permissions.TierDeny, actx.Err()
+	case <-a.closedCh:
+		return permissions.TierDeny, fmt.Errorf("app closed")
 	}
 }
 
@@ -796,9 +822,20 @@ func (a *App) Submit(text string) {
 	}
 }
 
+func (a *App) attachVM() {
+	if a.VM == nil {
+		return
+	}
+	a.VM.Root = a.Root
+	a.VM.Subagents = a.Subagents
+	a.mu.Lock()
+	a.VM.MainModel = a.modelRef
+	a.mu.Unlock()
+}
+
 func (a *App) ClearMessages() {
 	a.VM = NewViewModel()
-	a.VM.Root = a.Root
+	a.attachVM()
 }
 func (a *App) Exit()                   { a.exitReq = true }
 func (a *App) OpenModal(kind string)   { a.pendingModal = kind }
@@ -929,6 +966,9 @@ func (a *App) SetModel(ref string) {
 	if a.Store != nil && !a.isSessionDeferred() {
 		_ = a.Store.SetSessionModel(a.SessionID(), ref)
 	}
+	if a.VM != nil {
+		a.VM.MainModel = ref
+	}
 	a.recordModelChoice(ref)
 }
 
@@ -1045,7 +1085,10 @@ func (a *App) NewSession() {
 		a.Agent.SetModel(modelRef)
 	}
 	a.VM = NewViewModel()
-	a.VM.Root = a.Root
+	if a.Subagents != nil {
+		a.Subagents.Reset()
+	}
+	a.attachVM()
 	a.Print("new session " + sid)
 }
 

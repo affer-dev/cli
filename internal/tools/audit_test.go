@@ -267,7 +267,7 @@ func TestRegistryBoundsExternalToolOutput(t *testing.T) {
 
 func TestTaskToolPreservesPartialFindingsOnFailure(t *testing.T) {
 	ctx, _ := newTestCtx(t)
-	ctx.Task = func(string, string, string) (string, error) {
+	ctx.Task = func(TaskRequest) (string, error) {
 		return "Found the parser in internal/parser.go.", fmt.Errorf("helper stopped (max_rounds)")
 	}
 	res := run(t, ctx, "task", `{"description":"investigate","prompt":"find the parser"}`)

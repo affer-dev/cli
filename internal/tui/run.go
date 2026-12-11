@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
@@ -28,7 +29,18 @@ func RunInteractive(opts Options) error {
 	m := newModel(app)
 	m.initialPrompt = opts.InitialPrompt
 	m.showSessionPicker = opts.ShowSessionPicker
-	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	progOpts := []tea.ProgramOption{
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+		tea.WithFPS(120),
+	}
+	if supportsSyncOutput(os.Stdout) {
+		progOpts = append(progOpts, tea.WithOutput(&syncOutputFile{
+			File: os.Stdout,
+			sync: newSyncOutputWriter(os.Stdout),
+		}))
+	}
+	p := tea.NewProgram(m, progOpts...)
 	if _, err := p.Run(); err != nil {
 		return err
 	}
@@ -165,4 +177,78 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 		return fmt.Errorf("%s", app.VM.Error)
 	}
 	return nil
+}
+
+const (
+	syncOutputBegin = "\x1b[?2026h"
+	syncOutputEnd   = "\x1b[?2026l"
+)
+
+// syncOutputWriter wraps each non-empty Write payload in DEC mode 2026
+// synchronized-output sequences (BSU/ESU) so terminals present each frame
+// atomically without mid-frame tearing.
+type syncOutputWriter struct {
+	mu  sync.Mutex
+	dst io.Writer
+	buf []byte
+}
+
+func newSyncOutputWriter(dst io.Writer) *syncOutputWriter {
+	return &syncOutputWriter{dst: dst}
+}
+
+func (w *syncOutputWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	need := len(syncOutputBegin) + len(p) + len(syncOutputEnd)
+	if cap(w.buf) < need {
+		w.buf = make([]byte, 0, need)
+	}
+	w.buf = append(w.buf[:0], syncOutputBegin...)
+	w.buf = append(w.buf, p...)
+	w.buf = append(w.buf, syncOutputEnd...)
+	if _, err := w.dst.Write(w.buf); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// syncOutputFile wraps an *os.File with synchronized output while preserving
+// io.ReadWriteCloser and Fd() uintptr so Bubble Tea still recognizes the real
+// terminal for window-size queries and Windows Virtual Terminal setup.
+type syncOutputFile struct {
+	*os.File
+	sync *syncOutputWriter
+}
+
+func (f *syncOutputFile) Write(p []byte) (int, error) {
+	return f.sync.Write(p)
+}
+
+func supportsSyncOutput(out *os.File) bool {
+	if out == nil {
+		return false
+	}
+	fi, err := out.Stat()
+	if err != nil {
+		return false
+	}
+	isTTY := fi.Mode()&os.ModeCharDevice != 0
+	return supportsSyncOutputEnv(isTTY, os.Getenv)
+}
+
+func supportsSyncOutputEnv(isTTY bool, getenv func(string) string) bool {
+	if !isTTY {
+		return false
+	}
+	if getenv("NO_COLOR") != "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(getenv("TERM")), "dumb") {
+		return false
+	}
+	return true
 }

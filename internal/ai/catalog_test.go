@@ -276,3 +276,38 @@ func TestFetchCatalogNormalizesMultipleTrailingSlashes(t *testing.T) {
 		t.Fatalf("FetchCatalog missing custom/demo-model: %+v", got)
 	}
 }
+
+func TestFetchCatalogOutputTokenLimitsAndUserOverrides(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"data": [
+				{"id":"m-max-out","context_length":128000,"max_output_tokens":32768},
+				{"id":"m-max-comp","context_length":128000,"max_completion_tokens":16384},
+				{"id":"m-top-prov","context_length":200000,"top_provider":{"max_completion_tokens":49152}},
+				{"id":"m-overridden","context_length":128000,"max_output_tokens":32768}
+			]
+		}`))
+	}))
+	defer server.Close()
+
+	got := FetchCatalog(context.Background(), ProviderConfig{
+		Name:    "custom",
+		Type:    "openai-compatible",
+		BaseURL: server.URL,
+		Models: map[string]schema.ModelPrice{
+			"m-overridden": {DefaultMaxTokens: 12000},
+		},
+	})
+	if got["custom/m-max-out"].DefaultMaxTokens != 32768 {
+		t.Fatalf("m-max-out DefaultMaxTokens = %d, want 32768", got["custom/m-max-out"].DefaultMaxTokens)
+	}
+	if got["custom/m-max-comp"].DefaultMaxTokens != 16384 {
+		t.Fatalf("m-max-comp DefaultMaxTokens = %d, want 16384", got["custom/m-max-comp"].DefaultMaxTokens)
+	}
+	if got["custom/m-top-prov"].DefaultMaxTokens != 49152 {
+		t.Fatalf("m-top-prov DefaultMaxTokens = %d, want 49152", got["custom/m-top-prov"].DefaultMaxTokens)
+	}
+	if got["custom/m-overridden"].DefaultMaxTokens != 12000 {
+		t.Fatalf("user override DefaultMaxTokens = %d, want 12000", got["custom/m-overridden"].DefaultMaxTokens)
+	}
+}

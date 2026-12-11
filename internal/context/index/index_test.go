@@ -448,3 +448,63 @@ func TestExtractGoUTF8DocLineAndFormatMapUTF8Truncation(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildOverlapsGitChurnDeterministically(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init")
+	writeFixtureFile(t, filepath.Join(root, "alpha.go"), "package demo\n\nfunc Alpha() int { return 1 }\n")
+	writeFixtureFile(t, filepath.Join(root, "beta.go"), "package demo\n\nfunc Beta() int { return 2 }\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	writeFixtureFile(t, filepath.Join(root, "alpha.go"), "package demo\n\nfunc Alpha() int { return 3 }\n")
+	runGit("add", "alpha.go")
+	runGit("commit", "-m", "touch alpha")
+
+	data1 := t.TempDir()
+	data2 := t.TempDir()
+
+	rm1, err := Build(context.Background(), Options{Root: root, DataDir: data1, BudgetTokens: 1024})
+	if err != nil {
+		t.Fatalf("Build 1: %v", err)
+	}
+	rm2, err := Build(context.Background(), Options{Root: root, DataDir: data2, BudgetTokens: 1024})
+	if err != nil {
+		t.Fatalf("Build 2: %v", err)
+	}
+	if rm1.Rendered != rm2.Rendered {
+		t.Fatalf("cold builds diverged:\n--- 1 ---\n%s\n--- 2 ---\n%s", rm1.Rendered, rm2.Rendered)
+	}
+	c1, err := loadCache(data1, root)
+	if err != nil || c1 == nil {
+		t.Fatalf("loadCache 1: %v", err)
+	}
+	if c1.GitChurn["alpha.go"] != 2 || c1.GitChurn["beta.go"] != 1 {
+		t.Fatalf("unexpected GitChurn: %+v", c1.GitChurn)
+	}
+
+	// Canceled context must return promptly without leaking the churn goroutine.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Build(cctx, Options{Root: root, DataDir: t.TempDir(), BudgetTokens: 1024}); err == nil {
+		t.Fatalf("expected error on canceled context")
+	}
+}

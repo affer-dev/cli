@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -253,5 +254,168 @@ func TestSliceHorizontalCJKAndDiffHorizCap(t *testing.T) {
 	}
 	if m.diffHoriz != wantMax {
 		t.Fatalf("diffHoriz after 50 right presses = %d, want capped %d", m.diffHoriz, wantMax)
+	}
+}
+
+func TestDiffViewerSpaceToggleSingleFileUpdatesViewImmediately(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 110
+	m.height = 24
+
+	rep := DiffReport{
+		BaseLabel: "HEAD",
+		Branch:    "main",
+		TotalAdd:  1,
+		Files: []DiffFile{
+			{
+				Path:   "single.go",
+				Status: "M",
+				Added:  1,
+				Lines: []DiffLine{
+					{Kind: DiffLineAdd, NewNum: 1, Text: "fmt.Println(1)"},
+				},
+			},
+		},
+	}
+
+	nextM, _ := m.Update(diffDoneMsg{report: rep})
+	m = nextM.(model)
+	v1 := m.View()
+	if !strings.Contains(v1, "0/1") || strings.Contains(v1, "✓") {
+		t.Fatalf("initial 1-file diff view unexpected (want 0/1 without ✓):\n%s", v1)
+	}
+
+	// Space on a 1-file diff does not change diffFileIdx or diffFilesLen, so
+	// frameStamp and diffDocCache must both invalidate via diffRev.
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	m = nextM.(model)
+	v2 := m.View()
+	if !strings.Contains(v2, "1/1") || !strings.Contains(v2, "✓") {
+		t.Fatalf("after Space on 1-file diff, expected 1/1 and ✓ in View():\n%s", v2)
+	}
+
+	// Pressing Space again unmarks reviewed immediately.
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}})
+	m = nextM.(model)
+	v3 := m.View()
+	if !strings.Contains(v3, "0/1") || strings.Contains(v3, "✓") {
+		t.Fatalf("after second Space on 1-file diff, expected 0/1 without ✓ in View():\n%s", v3)
+	}
+}
+
+func TestDiffViewerRefreshSameFileCountUpdatesViewImmediately(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 110
+	m.height = 24
+
+	rep1 := DiffReport{
+		BaseLabel: "HEAD",
+		Branch:    "main",
+		TotalAdd:  1,
+		Files: []DiffFile{
+			{
+				Path:   "refresh.go",
+				Status: "M",
+				Added:  1,
+				Lines: []DiffLine{
+					{Kind: DiffLineAdd, NewNum: 1, Text: "alpha_before_refresh"},
+				},
+			},
+		},
+	}
+	nextM, _ := m.Update(diffDoneMsg{report: rep1})
+	m = nextM.(model)
+	v1 := m.View()
+	if !strings.Contains(v1, "alpha_before_refresh") {
+		t.Fatalf("initial view missing alpha_before_refresh:\n%s", v1)
+	}
+
+	// Simulate 'r' refresh returning a new DiffReport with the same file count (1)
+	// and updated content.
+	rep2 := DiffReport{
+		BaseLabel: "HEAD",
+		Branch:    "main",
+		TotalAdd:  1,
+		Files: []DiffFile{
+			{
+				Path:   "refresh.go",
+				Status: "M",
+				Added:  1,
+				Lines: []DiffLine{
+					{Kind: DiffLineAdd, NewNum: 1, Text: "beta_after_refresh"},
+				},
+			},
+		},
+	}
+	nextM, _ = m.Update(diffDoneMsg{report: rep2})
+	m = nextM.(model)
+	v2 := m.View()
+	if !strings.Contains(v2, "beta_after_refresh") || strings.Contains(v2, "alpha_before_refresh") {
+		t.Fatalf("refreshed view did not update content:\n%s", v2)
+	}
+}
+
+func BenchmarkDiffViewerScroll(b *testing.B) {
+	files := make([]DiffFile, 25)
+	totalAdd, totalDel := 0, 0
+	for i := 0; i < 25; i++ {
+		lines := make([]DiffLine, 0, 101)
+		lines = append(lines, DiffLine{Kind: DiffLineHunk, Text: fmt.Sprintf("@@ -1,50 +1,50 @@ func file%d()", i)})
+		for l := 1; l <= 100; l++ {
+			switch l % 4 {
+			case 0:
+				lines = append(lines, DiffLine{Kind: DiffLineAdd, NewNum: l, Text: fmt.Sprintf("\tval := computeSomething(%d, %d) // added line content", i, l)})
+				totalAdd++
+			case 1:
+				lines = append(lines, DiffLine{Kind: DiffLineDel, OldNum: l, Text: fmt.Sprintf("\tval := oldCompute(%d, %d) // removed line content", i, l)})
+				totalDel++
+			default:
+				lines = append(lines, DiffLine{Kind: DiffLineContext, OldNum: l, NewNum: l, Text: fmt.Sprintf("\t// unchanged context line %d in file %d", l, i)})
+			}
+		}
+		files[i] = DiffFile{
+			Path:    fmt.Sprintf("internal/pkg%02d/handler_%02d.go", i%5, i),
+			Status:  "M",
+			Added:   25,
+			Removed: 25,
+			Lines:   lines,
+		}
+	}
+	rep := DiffReport{
+		BaseLabel: "HEAD",
+		Branch:    "main",
+		TotalAdd:  totalAdd,
+		TotalDel:  totalDel,
+		Files:     files,
+	}
+
+	app := &App{VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 140
+	m.height = 40
+	nextM, _ := m.Update(diffDoneMsg{report: rep})
+	m = nextM.(model)
+	_ = m.View()
+
+	keyDown := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}}
+	keyUp := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for step := 0; step < 50; step++ {
+			nextM, _ = m.Update(keyDown)
+			m = nextM.(model)
+			_ = m.View()
+		}
+		for step := 0; step < 50; step++ {
+			nextM, _ = m.Update(keyUp)
+			m = nextM.(model)
+			_ = m.View()
+		}
 	}
 }

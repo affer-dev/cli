@@ -263,3 +263,48 @@ func TestCachedContextTriggersCompactionWithoutDoubleCountingMainUsage(t *testin
 		t.Fatalf("main usage counted more than once: %+v", sess)
 	}
 }
+
+func TestScopedProjectMemoryInjectedOnlyForMatchingTouchedPath(t *testing.T) {
+	root := t.TempDir()
+	dataDir := t.TempDir()
+	pm := afercontext.NewProjectMemoryStore(dataDir, root)
+	if _, err := pm.Add("Always keep zero external dependencies"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Add("[path:internal/tui] Use sharp straight-line borders only"); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(Options{
+		ProjectDir: root,
+		DataDir:    dataDir,
+		Hooks: Hooks{
+			SubtreeLoader: func(r, touched string) []afercontext.MemoryFile {
+				return afercontext.LoadSubtreeWithProjectMemory(r, dataDir, touched)
+			},
+		},
+	})
+
+	// Touching an unrelated path must not inject the TUI scoped rule.
+	a.touchFile("s-scoped", filepath.Join(root, "cmd", "afference", "main.go"))
+	if got := a.subtreeContext("s-scoped", nil, nil, 10000); got != "" {
+		t.Fatalf("expected empty subtree context for unrelated path, got %q", got)
+	}
+
+	// Touching a file under internal/tui injects the scoped project memory.
+	a.touchFile("s-scoped", filepath.Join(root, "internal", "tui", "orb.go"))
+	got := a.subtreeContext("s-scoped", nil, nil, 10000)
+	if !strings.Contains(got, "Use sharp straight-line borders only") {
+		t.Fatalf("expected scoped TUI memory to be injected, got %q", got)
+	}
+	if strings.Contains(got, "Always keep zero external dependencies") {
+		t.Fatalf("core unscoped memory should not be duplicated in subtree context: %q", got)
+	}
+
+	// Once present in history, touching another file in the same scope deduplicates cleanly.
+	history := []schema.Message{{Role: schema.RoleUser, Parts: []schema.Part{{Type: schema.PartContext, Text: got}}}}
+	a.touchFile("s-scoped", filepath.Join(root, "internal", "tui", "render.go"))
+	if dup := a.subtreeContext("s-scoped", history, nil, 10000); dup != "" {
+		t.Fatalf("expected deduplicated subtree context for same scope, got %q", dup)
+	}
+}

@@ -16,11 +16,14 @@ const (
 	PreservedStateMarker    = "[Preserved Working State]"
 	PreservedStateEndMarker = "[/Preserved Working State]"
 
-	maxPreservedStateBytes = 2400
-	maxPreservedTodos      = 20
-	maxPreservedFiles      = 30
-	maxPreservedErrors     = 5
-	maxPreservedErrorChars = 160
+	maxPreservedStateBytes        = 2400
+	maxPreservedTodos             = 20
+	maxPreservedFiles             = 30
+	maxPreservedErrors            = 5
+	maxPreservedErrorChars        = 160
+	maxPreservedConstraints       = 6
+	maxPreservedConstraintChars   = 160
+	maxPreservedVerificationChars = 180
 )
 
 var lineBreakReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
@@ -34,13 +37,15 @@ type todoEntry struct {
 // across both LLM compaction and truncation fallback.
 type WorkingState struct {
 	Goal             string
+	Constraints      []string
 	Todos            []todoEntry
 	ModifiedFiles    []string
+	LastVerification string
 	UnresolvedErrors []string
 }
 
 func (ws WorkingState) isEmpty() bool {
-	return ws.Goal == "" && len(ws.Todos) == 0 && len(ws.ModifiedFiles) == 0 && len(ws.UnresolvedErrors) == 0
+	return ws.Goal == "" && len(ws.Constraints) == 0 && len(ws.Todos) == 0 && len(ws.ModifiedFiles) == 0 && ws.LastVerification == "" && len(ws.UnresolvedErrors) == 0
 }
 
 // extractWorkingState collects active goal, todos, modified files, and recent
@@ -67,9 +72,27 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 	// for modified files, goal reminders, and unresolved tool errors.
 	hadStoreTodos := len(ws.Todos) > 0
 	callInfo := map[string]struct {
-		tool string
-		path string
+		tool    string
+		path    string
+		command string
 	}{}
+	var constraints []string
+	constraintSeen := map[string]bool{}
+	addConstraint := func(c string) {
+		c = strings.TrimSpace(lineBreakReplacer.Replace(c))
+		if c == "" {
+			return
+		}
+		if len(c) > maxPreservedConstraintChars {
+			c = utf8Prefix(c, maxPreservedConstraintChars) + "..."
+		}
+		norm := strings.ToLower(c)
+		if constraintSeen[norm] {
+			return
+		}
+		constraintSeen[norm] = true
+		constraints = append(constraints, c)
+	}
 	type errEntry struct {
 		key     string
 		tool    string
@@ -92,6 +115,12 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 				}
 				ws.Todos = carried
 			}
+			for _, c := range prior.Constraints {
+				addConstraint(c)
+			}
+			if prior.LastVerification != "" {
+				ws.LastVerification = prior.LastVerification
+			}
 			for _, f := range prior.ModifiedFiles {
 				fileSet[f] = true
 			}
@@ -111,6 +140,12 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 		}
 		for _, p := range msg.Parts {
 			switch p.Type {
+			case schema.PartText:
+				if msg.Role == schema.RoleUser {
+					for _, c := range extractUserConstraints(p.Text) {
+						addConstraint(c)
+					}
+				}
 			case schema.PartContext:
 				if g := extractGoalFromContext(p.Text); g != "" && opts.ActiveGoal == "" {
 					ws.Goal = g
@@ -132,9 +167,10 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 				}
 				if p.CallID != "" {
 					callInfo[p.CallID] = struct {
-						tool string
-						path string
-					}{tool: p.Tool, path: firstPath}
+						tool    string
+						path    string
+						command string
+					}{tool: p.Tool, path: firstPath, command: extractShellCommand(p.Tool, p.Args)}
 				}
 			case schema.PartToolResult:
 				ci := callInfo[p.CallID]
@@ -170,6 +206,9 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 						}
 					}
 				}
+				if ci.command != "" && isVerificationCommand(ci.command) {
+					ws.LastVerification = formatVerificationStatus(ci.command, p.IsError, p.Output)
+				}
 			}
 		}
 	}
@@ -193,6 +232,15 @@ func extractWorkingState(opts Options, msgs []schema.Message) WorkingState {
 	}
 	if len(ws.UnresolvedErrors) > maxPreservedErrors {
 		ws.UnresolvedErrors = ws.UnresolvedErrors[len(ws.UnresolvedErrors)-maxPreservedErrors:]
+	}
+
+	if len(constraints) > maxPreservedConstraints {
+		constraints = constraints[len(constraints)-maxPreservedConstraints:]
+	}
+	ws.Constraints = constraints
+
+	if ws.Goal == "" {
+		ws.Goal = firstSubstantiveUserPrompt(msgs)
 	}
 
 	return ws
@@ -295,6 +343,14 @@ func FormatWorkingState(ws WorkingState) string {
 		b.WriteString(g)
 		b.WriteByte('\n')
 	}
+	if len(ws.Constraints) > 0 {
+		b.WriteString("Constraints:\n")
+		for _, c := range ws.Constraints {
+			b.WriteString("- ")
+			b.WriteString(c)
+			b.WriteByte('\n')
+		}
+	}
 	if len(ws.Todos) > 0 {
 		b.WriteString("Todos:\n")
 		for _, td := range ws.Todos {
@@ -308,6 +364,15 @@ func FormatWorkingState(ws WorkingState) string {
 			b.WriteString(f)
 			b.WriteByte('\n')
 		}
+	}
+	if ws.LastVerification != "" {
+		v := lineBreakReplacer.Replace(ws.LastVerification)
+		if len(v) > maxPreservedVerificationChars {
+			v = utf8Prefix(v, maxPreservedVerificationChars) + "..."
+		}
+		b.WriteString("Last verification: ")
+		b.WriteString(v)
+		b.WriteByte('\n')
 	}
 	if len(ws.UnresolvedErrors) > 0 {
 		b.WriteString("Unresolved errors:\n")
@@ -381,10 +446,15 @@ func parsePreservedState(text string) WorkingState {
 		case strings.HasPrefix(line, "Goal:"):
 			ws.Goal = strings.TrimSpace(strings.TrimPrefix(line, "Goal:"))
 			section = ""
+		case line == "Constraints:":
+			section = "constraints"
 		case line == "Todos:":
 			section = "todos"
 		case line == "Modified files:":
 			section = "files"
+		case strings.HasPrefix(line, "Last verification:"):
+			ws.LastVerification = strings.TrimSpace(strings.TrimPrefix(line, "Last verification:"))
+			section = ""
 		case line == "Unresolved errors:":
 			section = "errors"
 		case strings.HasPrefix(line, "- "):
@@ -393,6 +463,8 @@ func parsePreservedState(text string) WorkingState {
 				continue
 			}
 			switch section {
+			case "constraints":
+				ws.Constraints = append(ws.Constraints, item)
 			case "files":
 				ws.ModifiedFiles = append(ws.ModifiedFiles, item)
 			case "todos":
@@ -444,4 +516,197 @@ func collectPatchPaths(args any, out map[string]bool) {
 			}
 		}
 	}
+}
+
+var trivialFollowUpPrompts = map[string]bool{
+	"hi":         true,
+	"hey":        true,
+	"hello":      true,
+	"ok":         true,
+	"okay":       true,
+	"yes":        true,
+	"yep":        true,
+	"go":         true,
+	"continue":   true,
+	"keep going": true,
+	"proceed":    true,
+	"resume":     true,
+	"retry":      true,
+	"try again":  true,
+	"uh":         true,
+	"uhh":        true,
+	"uhhh":       true,
+}
+
+// firstSubstantiveUserPrompt extracts the session's initial task objective from
+// user messages when no explicit /goal was set. Trivial greetings or
+// continuation nudges ("hi", "continue", "uhh") are skipped so they are never
+// promoted to a synthetic goal.
+func firstSubstantiveUserPrompt(msgs []schema.Message) string {
+	for _, msg := range msgs {
+		if msg.Role != schema.RoleUser {
+			continue
+		}
+		raw := strings.Join(strings.Fields(textOf(msg)), " ")
+		if raw == "" {
+			continue
+		}
+		norm := strings.ToLower(strings.Trim(raw, " \t\r\n.!?,-"))
+		if trivialFollowUpPrompts[norm] {
+			continue
+		}
+		return raw
+	}
+	return ""
+}
+
+func extractUserConstraints(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var out []string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(rawLine), "-*• "))
+		if line == "" {
+			continue
+		}
+		// Split multi-sentence lines on ". " or "; " to isolate concise constraint clauses.
+		clauses := splitConstraintClauses(line)
+		for _, clause := range clauses {
+			if isConstraintClause(clause) {
+				out = append(out, clause)
+			}
+		}
+	}
+	return out
+}
+
+func splitConstraintClauses(line string) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(line); i++ {
+		if (line[i] == ';' || line[i] == '.') && i+1 < len(line) && line[i+1] == ' ' {
+			seg := strings.TrimSpace(line[start:i])
+			if seg != "" {
+				parts = append(parts, seg)
+			}
+			start = i + 2
+		}
+	}
+	if rest := strings.TrimSpace(line[start:]); rest != "" {
+		parts = append(parts, rest)
+	}
+	return parts
+}
+
+func isConstraintClause(clause string) bool {
+	if len(clause) < 8 {
+		return false
+	}
+	lower := strings.ToLower(clause)
+	for _, pat := range []string{
+		"do not ",
+		"don't ",
+		"never ",
+		"must not ",
+		"without adding ",
+		"zero new dep",
+		"no new dep",
+		"no external dep",
+		"keep cgo_enabled=0",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	if (strings.Contains(lower, "keep ") || strings.Contains(lower, "leave ")) && strings.Contains(lower, "untouched") {
+		return true
+	}
+	return false
+}
+
+func extractShellCommand(tool string, args any) string {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "bash", "shell", "exec":
+	default:
+		return ""
+	}
+	m, ok := args.(map[string]any)
+	if !ok || m == nil {
+		return ""
+	}
+	for _, k := range []string{"command", "cmd"} {
+		if v, ok := m[k].(string); ok {
+			if trimmed := strings.TrimSpace(lineBreakReplacer.Replace(v)); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func isVerificationCommand(cmd string) bool {
+	lower := strings.ToLower(cmd)
+	for _, token := range []string{
+		"go test",
+		"go vet",
+		"go build",
+		"pytest",
+		"npm test",
+		"pnpm test",
+		"yarn test",
+		"cargo test",
+		"mvn test",
+		"gradle test",
+		"make test",
+		"jest",
+		"vitest",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatVerificationStatus(cmd string, isErr bool, output string) string {
+	cmd = strings.TrimSpace(lineBreakReplacer.Replace(cmd))
+	if len(cmd) > 90 {
+		cmd = utf8Prefix(cmd, 87) + "..."
+	}
+	failed := isErr || strings.Contains(output, "--- FAIL:") || strings.HasPrefix(strings.TrimSpace(output), "FAIL\t")
+	if !failed {
+		res := "PASS: " + cmd
+		if len(res) > maxPreservedVerificationChars {
+			res = utf8Prefix(res, maxPreservedVerificationChars) + "..."
+		}
+		return res
+	}
+	snippet := extractFailureSnippet(output)
+	res := "FAIL: " + cmd
+	if snippet != "" {
+		res += " — " + snippet
+	}
+	if len(res) > maxPreservedVerificationChars {
+		res = utf8Prefix(res, maxPreservedVerificationChars) + "..."
+	}
+	return res
+}
+
+func extractFailureSnippet(output string) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(line, "--- FAIL:") || strings.Contains(lower, "error") || strings.Contains(lower, "fail") {
+			if len(line) > 80 {
+				return utf8Prefix(line, 77) + "..."
+			}
+			return line
+		}
+	}
+	return compactErrorLine("", output)
 }

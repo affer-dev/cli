@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,7 +32,9 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		fmt.Fprintln(c.err(), "afference upgrade: remote release check blocked in offline mode")
 		return ExitError
 	}
-	latest := fetchLatestRelease()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	latest := fetchLatestReleaseContext(ctx)
 	if latest == "" {
 		fmt.Fprintln(c.err(), "afference upgrade: unable to determine the latest release (offline?)")
 		return ExitError
@@ -64,20 +67,44 @@ func (c *CLI) cmdUpgrade(args []string) int {
 // local server.
 var githubAPIBase = "https://api.github.com"
 
+var upgradeHTTPClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	},
+}
+
 // fetchLatestRelease queries the GitHub releases API for the latest tag.
 func fetchLatestRelease() string {
-	req, err := http.NewRequest(http.MethodGet, githubAPIBase+"/repos/affer-dev/affer-cli/releases/latest", nil)
+	return fetchLatestReleaseContext(context.Background())
+}
+
+// fetchLatestReleaseContext queries the GitHub releases API for the latest tag
+// using the supplied context and a reusable keep-alive HTTP client.
+func fetchLatestReleaseContext(ctx context.Context) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, githubAPIBase+"/repos/affer-dev/affer-cli/releases/latest", nil)
 	if err != nil {
 		return ""
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "afference/"+Version)
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := upgradeHTTPClient.Do(req)
 	if err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}

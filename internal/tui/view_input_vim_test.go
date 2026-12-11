@@ -78,6 +78,7 @@ func TestVimMotionsAndAskBackspaceGraphemeClusters(t *testing.T) {
 	// ask prompt backspace deletes trailing ZWJ emoji and combining accent atomically.
 	m.req = &uiRequestMsg{req: uiRequest{kind: "ask", reply: make(chan uiReply, 1)}}
 	m.askBuf = "ok" + accent + family
+	m.askCursor = len([]rune(m.askBuf))
 	next, _ = m.handlePromptKey(tea.KeyMsg{Type: tea.KeyBackspace})
 	m = next.(model)
 	if m.askBuf != "ok"+accent {

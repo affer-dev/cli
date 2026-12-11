@@ -335,7 +335,7 @@ func TestLanguageIDMapping(t *testing.T) {
 			t.Errorf("LanguageID(%q) = %q, want %q", name, got, want)
 		}
 	}
-	if got := LanguageID("a.rb"); got != "plaintext" {
+	if got := LanguageID("a.unknown"); got != "plaintext" {
 		t.Errorf("LanguageID(unknown) = %q, want plaintext", got)
 	}
 }
@@ -607,5 +607,83 @@ func TestRPCAndNotifyUnmarshalableParamsRejected(t *testing.T) {
 	rec.mu.Unlock()
 	if writes != 0 {
 		t.Fatalf("unmarshalable rpc/notify wrote %d times to stdin, want 0", writes)
+	}
+}
+
+func TestNilContextDoesNotPanicInStartWithRootAndRPC(t *testing.T) {
+	if _, err := StartWithRoot(nil, ServerConfig{Name: "empty"}, ""); err == nil {
+		t.Fatalf("expected error for empty command with nil ctx")
+	}
+	c := &Conn{
+		closed:   true,
+		closedCh: make(chan struct{}),
+	}
+	if _, err := c.rpc(nil, "textDocument/hover", nil); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected connection closed error for rpc(nil, ...), got: %v", err)
+	}
+}
+
+func TestLanguageIDAndInferLanguageIDUnified(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"a.go", "go"},
+		{"a.ts", "typescript"},
+		{"a.mts", "typescript"},
+		{"a.cts", "typescript"},
+		{"a.tsx", "typescriptreact"},
+		{"a.js", "javascript"},
+		{"a.mjs", "javascript"},
+		{"a.cjs", "javascript"},
+		{"a.jsx", "javascriptreact"},
+		{"a.py", "python"},
+		{"a.rs", "rust"},
+		{"a.java", "java"},
+		{"a.c", "c"},
+		{"a.h", "c"},
+		{"a.cpp", "cpp"},
+		{"a.cc", "cpp"},
+		{"a.cxx", "cpp"},
+		{"a.hpp", "cpp"},
+		{"a.hh", "cpp"},
+		{"a.hxx", "cpp"},
+		{"a.cs", "csharp"},
+		{"a.rb", "ruby"},
+		{"a.php", "php"},
+		{"a.swift", "swift"},
+		{"a.kt", "kotlin"},
+		{"a.kts", "kotlin"},
+		{"a.sh", "shellscript"},
+		{"a.bash", "shellscript"},
+		{"a.zsh", "shellscript"},
+		{"a.json", "json"},
+		{"a.yaml", "yaml"},
+		{"a.yml", "yaml"},
+		{"a.toml", "toml"},
+		{"a.md", "markdown"},
+		{"a.sql", "sql"},
+		{"a.html", "html"},
+		{"a.htm", "html"},
+		{"a.css", "css"},
+		{"file:///repo/src/app.mts?version=2#L10", "typescript"},
+		{`C:\repo\include\header.hpp#top`, "cpp"},
+	}
+	for _, tc := range cases {
+		if got := LanguageID(tc.input); got != tc.want {
+			t.Errorf("LanguageID(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+		if got := inferLanguageID(tc.input); got != tc.want {
+			t.Errorf("inferLanguageID(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	for _, unk := range []string{"README", "file.unknown", "file:///tmp/data.bin?x=1"} {
+		if got := LanguageID(unk); got != "plaintext" {
+			t.Errorf("LanguageID(%q) = %q, want plaintext", unk, got)
+		}
+		if got := inferLanguageID(unk); got != "" {
+			t.Errorf("inferLanguageID(%q) = %q, want empty string", unk, got)
+		}
 	}
 }

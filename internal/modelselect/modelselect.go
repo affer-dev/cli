@@ -161,11 +161,27 @@ func RecordRecentModel(dataDir, ref string) {
 	saveStateLocked(dataDir, st)
 }
 
+// IsProviderKnown reports whether provider is either an enabled built-in preset
+// in ai.Presets or an enabled custom provider configured in cfg.Providers.
+func IsProviderKnown(cfg *config.Config, provider string) bool {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return false
+	}
+	if cfg != nil {
+		if cp, ok := cfg.Providers[provider]; ok && cp != nil {
+			return !cp.Disabled
+		}
+	}
+	_, isPreset := ai.Presets[provider]
+	return isPreset
+}
+
 // IsProviderConnected reports whether provider has resolved auth (or is an
 // enabled no-auth local preset like ollama).
 func IsProviderConnected(cfg *config.Config, auth config.AuthStore, provider string) bool {
 	provider = strings.TrimSpace(provider)
-	if provider == "" {
+	if !IsProviderKnown(cfg, provider) {
 		return false
 	}
 	baseURL := ""
@@ -186,7 +202,12 @@ func IsProviderConnected(cfg *config.Config, auth config.AuthStore, provider str
 		}
 	}
 	if p, ok := ai.Presets[provider]; ok && p.NoAuth {
-		return true
+		if cfg != nil {
+			if cp, ok := cfg.Providers[provider]; ok && cp != nil && !cp.Disabled && len(cp.Models) > 0 {
+				return true
+			}
+		}
+		return false
 	}
 	return config.ResolveKey(provider, cfg, auth, paths.AuthPath()).Key != ""
 }
@@ -277,7 +298,7 @@ func ResolveInitial(opts ResolveOptions) string {
 		auth = config.AuthStore{}
 	}
 	if cfg != nil && !cfg.Model.IsZero() && cfg.Model.String() != config.DefaultModel {
-		if !cfg.Offline || IsModelConnected(cfg, auth, cfg.Model.String()) {
+		if IsProviderKnown(cfg, cfg.Model.Provider) && (!cfg.Offline || IsModelConnected(cfg, auth, cfg.Model.String())) {
 			return cfg.Model.String()
 		}
 	}
@@ -336,10 +357,12 @@ func ResolveInitial(opts ResolveOptions) string {
 
 	if cfg != nil && cfg.Offline {
 		for _, prov := range []string{"ollama", "llamacpp", "vllm"} {
-			if IsProviderConnected(cfg, auth, prov) {
-				if chosen := pickModelForProviderCached(cfg, opts.DataDir, prov, opts.SessionModels, st, &catalog, &catalogLoaded); chosen != "" {
-					return chosen
-				}
+			cp := cfgProviders(cfg)[prov]
+			if cp != nil && cp.Disabled {
+				continue
+			}
+			if chosen := pickModelForProviderCached(cfg, opts.DataDir, prov, opts.SessionModels, st, &catalog, &catalogLoaded); chosen != "" {
+				return chosen
 			}
 		}
 	}

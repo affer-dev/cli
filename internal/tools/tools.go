@@ -42,6 +42,17 @@ type Def struct {
 }
 
 // Context carries per-run state and host callbacks a tool may need.
+// TaskRequest carries the structured parameters for a delegated subagent call.
+type TaskRequest struct {
+	CallID      string
+	Description string
+	Prompt      string
+	Model       string
+	Agent       string
+}
+
+const internalCallIDArg = "__affer_call_id"
+
 type Context struct {
 	SupportsImages bool
 	encodings      map[string]string
@@ -61,7 +72,7 @@ type Context struct {
 	// Ask prompts the user interactively; nil in headless mode.
 	Ask func(questions []AskQuestion) ([]AskAnswer, error)
 	// Task spawns a subagent; nil disables the tool.
-	Task func(description, prompt, agent string) (string, error)
+	Task func(req TaskRequest) (string, error)
 	// Diagnostics gathers LSP diagnostics; nil disables the tool.
 	Diagnostics func(path string) (string, error)
 	// OnBeforeFileWrite is called immediately before any file mutation with
@@ -317,8 +328,15 @@ func (r *Registry) Run(ctx *Context, name, rawArgs string) Result {
 // Ordinary calls can run concurrently. A scoped grant runs exclusively so
 // another call cannot observe its temporary workspace access.
 func (r *Registry) RunWithAllowedPaths(ctx *Context, name, rawArgs string, allowedPaths []string) Result {
+	return r.RunWithCall(ctx, "", name, rawArgs, allowedPaths)
+}
+
+// RunWithCall executes a tool with optional per-call CallID metadata (used to
+// deterministically correlate delegated subagent sessions with their parent
+// tool call without mutating shared Context state across parallel calls).
+func (r *Registry) RunWithCall(ctx *Context, callID, name, rawArgs string, allowedPaths []string) Result {
 	if ctx == nil {
-		return r.run(ctx, name, rawArgs)
+		return r.run(ctx, callID, name, rawArgs)
 	}
 	if len(allowedPaths) == 0 {
 		ctx.workspaceMu.RLock()
@@ -332,10 +350,10 @@ func (r *Registry) RunWithAllowedPaths(ctx *Context, name, rawArgs string, allow
 		ctx.SetAdditionalDirs(append(append([]string(nil), original...), allowedPaths...))
 		defer ctx.SetAdditionalDirs(original)
 	}
-	return r.run(ctx, name, rawArgs)
+	return r.run(ctx, callID, name, rawArgs)
 }
 
-func (r *Registry) run(ctx *Context, name, rawArgs string) Result {
+func (r *Registry) run(ctx *Context, callID, name, rawArgs string) Result {
 	if err := ctx.GoContext().Err(); err != nil {
 		return Result{IsErr: true, Output: "tool canceled: " + err.Error()}
 	}
@@ -352,6 +370,9 @@ func (r *Registry) run(ctx *Context, name, rawArgs string) Result {
 	args, err := parseArgs(rawArgs)
 	if err != nil {
 		return Result{IsErr: true, Output: fmt.Sprintf("invalid arguments: %v", err)}
+	}
+	if callID != "" && name == "task" {
+		args[internalCallIDArg] = callID
 	}
 	result := impl(ctx, args)
 	result.Output = ctx.replaySafe(name, strings.ToValidUTF8(result.Output, "\uFFFD"))
@@ -401,17 +422,17 @@ func ShouldDeferMCPTools(total int) bool {
 func registerToolSearch(r *Registry) {
 	r.add(Def{
 		Name:        "tool_search",
-		Description: "Search and activate deferred tools (such as MCP tools) so their full parameter schemas are available on the next round.",
+		Description: "Search and activate deferred tools (e.g. MCP) for subsequent rounds.",
 		Params: objSchema(map[string]any{
-			"query": strP("Search query matching tool name, server, or description (optional if names is provided)."),
+			"query": strP("Search query (optional if names given)"),
 			"names": map[string]any{
 				"type":        "array",
 				"items":       map[string]any{"type": "string"},
-				"description": "Exact tool names to inspect and activate (optional).",
+				"description": "Exact tool names to activate",
 			},
 			"activate": map[string]any{
 				"type":        "boolean",
-				"description": "Whether to activate matching deferred tools for calling in subsequent rounds (default true).",
+				"description": "Activate matches (default true)",
 			},
 		}),
 	}, func(_ *Context, args map[string]any) Result {

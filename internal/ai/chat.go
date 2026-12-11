@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +38,7 @@ const (
 // Tunable delays/timeouts; tests lower these for fast deterministic execution.
 var (
 	retryBaseDelay          = 2000 * time.Millisecond
+	transientRetryBaseDelay = 500 * time.Millisecond
 	maxTotalRetryWait       = 45 * time.Second
 	streamFirstEventTimeout = 45 * time.Second
 	streamIdleTimeout       = 60 * time.Second
@@ -55,6 +57,7 @@ var sharedHTTPClient = func() *http.Client {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       120 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		TLSClientConfig:       &tls.Config{ClientSessionCache: tls.NewLRUClientSessionCache(64)},
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 	return &http.Client{Transport: tr}
@@ -149,6 +152,14 @@ func estimateInputTokens(req ChatRequest) int {
 		m := &req.Messages[i]
 		for j := range m.Parts {
 			p := &m.Parts[j]
+			switch p.Type {
+			case schema.PartFinish:
+				continue
+			case schema.PartReasoning:
+				if anthropicSig(p.ExtraContent) == "" && googleSig(p.ExtraContent) == "" {
+					continue
+				}
+			}
 			n += len(p.Text) + len(p.InvalidArgs)
 			if p.Type == schema.PartToolResult {
 				if len(p.Output) > replayCapChars {
@@ -434,14 +445,26 @@ func isRetryableNetErr(err error) bool {
 	return false
 }
 
+func effectiveTransientRetryBase() time.Duration {
+	base := transientRetryBaseDelay
+	if retryBaseDelay > 0 && retryBaseDelay < base {
+		base = retryBaseDelay
+	}
+	return base
+}
+
 func backoffDelay(attempt int, retryAfter time.Duration) time.Duration {
+	return backoffDelayWithBase(attempt, retryAfter, retryBaseDelay)
+}
+
+func backoffDelayWithBase(attempt int, retryAfter, base time.Duration) time.Duration {
 	if retryAfter > 0 {
 		if retryAfter > retryCapDelay {
 			return retryCapDelay
 		}
 		return retryAfter
 	}
-	d := retryBaseDelay
+	d := base
 	for i := 1; i < attempt; i++ {
 		d *= 2
 		if d >= retryCapDelay {
@@ -488,6 +511,9 @@ func parseRetryAfter(h string) time.Duration {
 // rate-limit bodies and transient network errors. Non-retryable quota exhaustion
 // and multi-minute retry delays fail fast with the HTTP response preserved.
 func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, body []byte, onRetry func(RetryInfo)) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var lastErr error
 	var totalWait time.Duration
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
@@ -508,7 +534,7 @@ func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, end
 			if attempt == maxRetryAttempts || !isRetryableNetErr(err) || time.Since(reqStart) >= 45*time.Second || remaining <= 0 {
 				return nil, err
 			}
-			wait = backoffDelay(attempt, 0)
+			wait = backoffDelayWithBase(attempt, 0, effectiveTransientRetryBase())
 			if wait > remaining {
 				wait = remaining
 			}
@@ -538,7 +564,11 @@ func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, end
 				resp.Body = io.NopCloser(bytes.NewReader(rb))
 				return resp, nil
 			}
-			wait = backoffDelay(attempt, serverDelay)
+			base := effectiveTransientRetryBase()
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == 529 || isRateLimitBody(bodyText) {
+				base = retryBaseDelay
+			}
+			wait = backoffDelayWithBase(attempt, serverDelay, base)
 			if serverDelay == 0 && wait > remaining {
 				wait = remaining
 			}
@@ -628,6 +658,59 @@ var overflowTokenPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)"prompt_tokens"\s*:\s*(\d{1,9})`),
 	regexp.MustCompile(`(?i)"input_tokens"\s*:\s*(\d{1,9})`),
 	regexp.MustCompile(`(?i)(?:you\s+requested|resulted\s+in)\s+(\d{3,9})\s*tokens`),
+}
+
+var maxTokensParamMarkers = []string{
+	"max_tokens", "max_completion_tokens", "max_output_tokens", "maxoutputtokens", "max tokens",
+}
+
+var maxTokensLimitMarkers = []string{
+	"exceed", "maximum", "at most", "less than", "must be", "too large", "too high",
+	"limit", "range", "between", "out of bounds", "cannot be greater", "greater than",
+	"supported", "allowed", "<=", "≤", " > ", "[1,",
+}
+
+// isMaxTokensLimitBody reports whether a 400/422 error body rejects the
+// requested output token ceiling (max_tokens / max_completion_tokens /
+// max_output_tokens) rather than prompt length.
+func isMaxTokensLimitBody(body string) bool {
+	lb := strings.ToLower(body)
+	hasParam := false
+	for _, p := range maxTokensParamMarkers {
+		if strings.Contains(lb, p) {
+			hasParam = true
+			break
+		}
+	}
+	if !hasParam {
+		return false
+	}
+	for _, m := range maxTokensLimitMarkers {
+		if strings.Contains(lb, m) {
+			return true
+		}
+	}
+	return false
+}
+
+var maxTokensCapPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(?:<=|≤|at\s+most|maximum(?:\s+(?:value|allowed|supported|limit))?(?:\s+(?:is|of))?|less\s+than\s+or\s+equal\s+to|up\s+to|cap(?:ped)?\s+at)\s*[:=]?\s*(\d{3,7})`),
+	regexp.MustCompile(`(?i)\[\s*\d+\s*,\s*(\d{3,7})\s*\]`),
+	regexp.MustCompile(`(?i)\b\d{3,7}\s*>\s*(\d{3,7})\b`),
+	regexp.MustCompile(`(?i)(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens)[^0-9\n]{0,60}?(?:is|of|exceeds?|limit|maximum|range|between\s+\d+\s+and)\s*[:=]?\s*(\d{3,7})`),
+}
+
+// parseMaxTokensCap extracts an explicit upper bound for max_tokens from a
+// provider 400/422 error body when it is within [minMaxTokens, cur).
+func parseMaxTokensCap(body string, cur int) (int, bool) {
+	for _, re := range maxTokensCapPatterns {
+		if m := re.FindStringSubmatch(body); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n >= minMaxTokens && n < cur {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // parseOverflowTokens extracts the reported input/prompt token count from an

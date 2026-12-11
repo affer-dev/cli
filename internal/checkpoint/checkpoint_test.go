@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -535,5 +536,172 @@ func TestRewindSymlinkDoesNotChmodTarget(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o400 {
 		t.Fatalf("Rewind mutated symlink target mode to %o, want 0400", info.Mode().Perm())
+	}
+}
+
+func BenchmarkSnapshotBeforeLargeSession(b *testing.B) {
+	dir := b.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { st.Close() })
+	if _, err := st.CreateSession(&schema.Session{
+		ID: "bench-s1", Title: "bench", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1,
+	}); err != nil {
+		b.Fatal(err)
+	}
+
+	// Populate 300 messages with 4 KiB payloads to simulate a long session with tool outputs.
+	payload := strings.Repeat("x", 4096)
+	for i := 0; i < 300; i++ {
+		id := fmt.Sprintf("m-%04d", i)
+		m := &schema.Message{
+			ID:          id,
+			SessionID:   "bench-s1",
+			Role:        schema.RoleAssistant,
+			TimeCreated: int64(1000 + i),
+		}
+		m.Parts = append(m.Parts, schema.NewTextPart(id+"-p", payload))
+		if err := st.AppendMessage(m); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	root := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	target := filepath.Join(root, "target.go")
+	if err := os.WriteFile(target, []byte("package main\n// initial\n"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sn, err := SnapshotBefore(st, "bench-s1", "", target)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if i == 0 && (sn == nil || sn.MessageID != "m-0299") {
+			b.Fatalf("first snapshot = %+v, want MessageID m-0299", sn)
+		}
+	}
+}
+
+func BenchmarkSnapshotBeforeRepeatedEdits(b *testing.B) {
+	dir := b.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { st.Close() })
+	if _, err := st.CreateSession(&schema.Session{
+		ID: "bench-rep", Title: "bench", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1,
+	}); err != nil {
+		b.Fatal(err)
+	}
+
+	root := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	target := filepath.Join(root, "large.go")
+
+	// Seed 40 historical ~200 KiB snapshots in SQLite.
+	bodyBase := strings.Repeat("func line() { /* padding for realistic 200KB source file */ }\n", 3200)
+	for i := 0; i < 40; i++ {
+		content := fmt.Sprintf("// version %03d\n", i) + bodyBase
+		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := SnapshotBefore(st, "bench-rep", fmt.Sprintf("m-%02d", i), target); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	// Benchmark SnapshotBefore on the latest (deduped) state so b.N iterations
+	// measure the exact per-edit lookup + dedupe cost with 40 prior 200 KiB rows.
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sn, err := SnapshotBefore(st, "bench-rep", "m-40", target)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if sn != nil {
+			b.Fatalf("expected dedupe nil, got %+v", sn)
+		}
+	}
+}
+
+func TestSnapshotRepeatedEditsAbsentDedupeAndRewind(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "cycle.txt")
+
+	// 1. Initial absent snapshot.
+	s0, err := SnapshotBefore(st, "s1", "m1", p)
+	if err != nil || s0 == nil {
+		t.Fatalf("s0 = (%+v, %v)", s0, err)
+	}
+	if s0.Version != VersionInitialAbsent || !strings.HasSuffix(s0.ID, "_initial_absent_1") {
+		t.Fatalf("s0 = id=%q ver=%q", s0.ID, s0.Version)
+	}
+	// Dedupe absent -> absent.
+	if dup, err := SnapshotBefore(st, "s1", "m1", p); err != nil || dup != nil {
+		t.Fatalf("absent dedupe = (%+v, %v), want (nil, nil)", dup, err)
+	}
+
+	// 2. Create file -> v1.
+	if err := os.WriteFile(p, []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s1, err := SnapshotAfter(st, "s1", "m1", p)
+	if err != nil || s1 == nil {
+		t.Fatalf("s1 = (%+v, %v)", s1, err)
+	}
+	if s1.Version != "v1" || !strings.HasSuffix(s1.ID, "_v1_2") {
+		t.Fatalf("s1 = id=%q ver=%q", s1.ID, s1.Version)
+	}
+	// Dedupe identical content.
+	if dup, err := SnapshotBefore(st, "s1", "m2", p); err != nil || dup != nil {
+		t.Fatalf("content dedupe = (%+v, %v), want (nil, nil)", dup, err)
+	}
+
+	// 3. Delete file -> v2:absent.
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := SnapshotAfter(st, "s1", "m2", p)
+	if err != nil || s2 == nil {
+		t.Fatalf("s2 = (%+v, %v)", s2, err)
+	}
+	if s2.Version != "v2:absent" || !strings.HasSuffix(s2.ID, "_v2_absent_3") {
+		t.Fatalf("s2 = id=%q ver=%q", s2.ID, s2.Version)
+	}
+
+	// 4. Recreate file -> v3.
+	if err := os.WriteFile(p, []byte("beta"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := SnapshotAfter(st, "s1", "m3", p)
+	if err != nil || s3 == nil {
+		t.Fatalf("s3 = (%+v, %v)", s3, err)
+	}
+	if s3.Version != "v3" || !strings.HasSuffix(s3.ID, "_v3_4") {
+		t.Fatalf("s3 = id=%q ver=%q", s3.ID, s3.Version)
+	}
+
+	// 5. Rewind back to s1 restores "alpha", then rewind to s0 removes file.
+	if err := Rewind(st, root, RewindCode, s2.ID, "s1", ""); err != nil {
+		t.Fatalf("Rewind to s2 (pre-delete): %v", err)
+	}
+	if got, ok := readFile(t, p); !ok || got != "alpha" {
+		t.Fatalf("after rewind to s2: (%q, %v), want (\"alpha\", true)", got, ok)
+	}
+	if err := Rewind(st, root, RewindCode, s0.ID, "s1", ""); err != nil {
+		t.Fatalf("Rewind to s0: %v", err)
+	}
+	if _, ok := readFile(t, p); ok {
+		t.Fatal("after rewind to s0: file should be absent")
 	}
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/version"
 	"github.com/google/uuid"
@@ -251,53 +252,9 @@ func (r *Recorder) ensureInstallIDLocked() string {
 }
 
 func writeInstallIDAtomic(idPath, id string) error {
-	dir := filepath.Dir(idPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".install-id-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.WriteString(id + "\n"); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	_ = tmp.Chmod(0o600)
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, idPath); err != nil {
-		if runtime.GOOS != "windows" {
-			return err
-		}
-		backup := idPath + ".bak." + uuid.NewString()
-		if berr := os.Rename(idPath, backup); berr == nil {
-			if rerr := os.Rename(tmpPath, idPath); rerr != nil {
-				_ = os.Rename(backup, idPath)
-				return rerr
-			}
-			_ = os.Remove(backup)
-		} else if rerr := os.Rename(tmpPath, idPath); rerr != nil {
-			return rerr
-		}
-	}
-	cleanup = false
-	return nil
+	return fsutil.WriteFileAtomic(idPath, []byte(id+"\n"), 0o600)
 }
 
-// RecordCLICommand records a completed CLI subcommand workflow metric.
 func (r *Recorder) RecordCLICommand(cmd string, exitCode int, duration time.Duration, headless bool) {
 	if !r.Enabled() {
 		return

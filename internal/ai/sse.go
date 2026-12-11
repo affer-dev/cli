@@ -13,7 +13,15 @@ import (
 )
 
 // sseMaxEvent is the maximum size of a single SSE event payload.
-const sseMaxEvent = 4 << 20 // 4MB
+const (
+	sseMaxEvent = 4 << 20  // 4MB
+	sseReuseCap = 64 << 10 // release line/event buffers that grow past 64KB
+)
+
+var (
+	sseUTF8BOM    = []byte{0xef, 0xbb, 0xbf}
+	sseDataPrefix = []byte("data:")
+)
 
 // sseReader scans an SSE stream and yields each event's data payload.
 // It is CRLF tolerant, ignores colon comment lines and joins multiple
@@ -21,32 +29,65 @@ const sseMaxEvent = 4 << 20 // 4MB
 type sseReader struct {
 	br            *bufio.Reader
 	seenFirstLine bool
+	lineBuf       []byte
+	eventBuf      bytes.Buffer
 }
 
 func newSSEReader(r io.Reader) *sseReader {
 	return &sseReader{br: bufio.NewReaderSize(r, 64<<10)}
 }
 
+func (r *sseReader) releaseOversizedLineBuf() {
+	if cap(r.lineBuf) > sseReuseCap {
+		r.lineBuf = nil
+	}
+}
+
+func (r *sseReader) finishEventPayload() string {
+	payload := r.eventBuf.String()
+	if r.eventBuf.Cap() > sseReuseCap {
+		r.eventBuf = bytes.Buffer{}
+	} else {
+		r.eventBuf.Reset()
+	}
+	r.releaseOversizedLineBuf()
+	return payload
+}
+
 // readLine reads one line capped at sseMaxEvent bytes so an unbounded line
-// without a newline cannot exhaust memory.
-func (r *sseReader) readLine() (string, bool, error) {
-	var line []byte
+// without a newline cannot exhaust memory. The returned slice is only valid
+// until the next readLine call.
+func (r *sseReader) readLine() ([]byte, bool, error) {
+	if cap(r.lineBuf) > sseReuseCap {
+		r.lineBuf = nil
+	} else {
+		r.lineBuf = r.lineBuf[:0]
+	}
 	for {
 		frag, err := r.br.ReadSlice('\n')
-		if len(line)+len(frag) > sseMaxEvent {
-			return "", false, fmt.Errorf("ai: sse line exceeds %d bytes", sseMaxEvent)
+		if len(r.lineBuf)+len(frag) > sseMaxEvent {
+			r.releaseOversizedLineBuf()
+			return nil, false, fmt.Errorf("ai: sse line exceeds %d bytes", sseMaxEvent)
 		}
-		line = append(line, frag...)
+		if len(r.lineBuf) == 0 {
+			if err == nil {
+				return frag, false, nil
+			}
+			if errors.Is(err, io.EOF) {
+				return frag, true, nil
+			}
+		}
+		r.lineBuf = append(r.lineBuf, frag...)
 		if err == nil {
-			return string(line), false, nil
+			return r.lineBuf, false, nil
 		}
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		if errors.Is(err, io.EOF) {
-			return string(line), true, nil
+			return r.lineBuf, true, nil
 		}
-		return "", false, err
+		return nil, false, err
 	}
 }
 
@@ -54,50 +95,63 @@ func (r *sseReader) readLine() (string, bool, error) {
 // string (with payload == "") when the server emits keepalive comments such as
 // ": OPENROUTER PROCESSING", or io.EOF at clean stream end.
 func (r *sseReader) nextEvent() (payload string, comment string, err error) {
-	var buf bytes.Buffer
+	r.eventBuf.Reset()
 	for {
 		line, atEOF, err := r.readLine()
 		if err != nil {
+			if r.eventBuf.Cap() > sseReuseCap {
+				r.eventBuf = bytes.Buffer{}
+			}
+			r.releaseOversizedLineBuf()
 			return "", "", err
 		}
 		if !r.seenFirstLine {
 			r.seenFirstLine = true
-			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+			line = bytes.TrimPrefix(line, sseUTF8BOM)
 		}
-		trimmed := trimCRLF(line)
-		if atEOF && trimmed == "" && buf.Len() == 0 {
+		trimmed := trimCRLFBytes(line)
+		if atEOF && len(trimmed) == 0 && r.eventBuf.Len() == 0 {
+			r.releaseOversizedLineBuf()
 			return "", "", io.EOF
 		}
 		switch {
-		case trimmed == "":
+		case len(trimmed) == 0:
 			// Blank line dispatches the current event.
-			if buf.Len() > 0 {
-				return buf.String(), "", nil
+			if r.eventBuf.Len() > 0 {
+				return r.finishEventPayload(), "", nil
 			}
-		case strings_startComment(trimmed):
-			if buf.Len() == 0 {
-				cmt := strings.TrimSpace(trimmed[1:])
+		case isCommentBytes(trimmed):
+			if r.eventBuf.Len() == 0 {
+				cmt := string(bytes.TrimSpace(trimmed[1:]))
 				if len(cmt) > 64 {
 					cmt = validUTF8Prefix(cmt, 64)
 				}
+				r.releaseOversizedLineBuf()
 				return "", cmt, nil
 			}
-		case hasField(trimmed, "data"):
-			payload := fieldPayload(trimmed, "data")
-			if buf.Len()+len(payload) > sseMaxEvent {
+		case bytes.HasPrefix(trimmed, sseDataPrefix):
+			fieldVal := fieldPayloadBytes(trimmed, len(sseDataPrefix))
+			if r.eventBuf.Len()+len(fieldVal) > sseMaxEvent {
+				if r.eventBuf.Cap() > sseReuseCap {
+					r.eventBuf = bytes.Buffer{}
+				} else {
+					r.eventBuf.Reset()
+				}
+				r.releaseOversizedLineBuf()
 				return "", "", fmt.Errorf("ai: sse event exceeds %d bytes", sseMaxEvent)
 			}
-			if buf.Len() > 0 {
-				buf.WriteByte('\n')
+			if r.eventBuf.Len() > 0 {
+				r.eventBuf.WriteByte('\n')
 			}
-			buf.WriteString(payload)
+			r.eventBuf.Write(fieldVal)
 		default:
 			// event:, id:, retry: or unknown fields are ignored
 		}
 		if atEOF {
-			if buf.Len() > 0 {
-				return buf.String(), "", nil
+			if r.eventBuf.Len() > 0 {
+				return r.finishEventPayload(), "", nil
 			}
+			r.releaseOversizedLineBuf()
 			return "", "", io.EOF
 		}
 	}
@@ -304,35 +358,22 @@ func readSSEStream(
 	}
 }
 
-func trimCRLF(s string) string {
-	for len(s) > 0 && (s[len(s)-1] == '\n' || s[len(s)-1] == '\r') {
-		s = s[:len(s)-1]
+func trimCRLFBytes(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
+		b = b[:len(b)-1]
 	}
-	return s
+	return b
 }
 
-// strings_startComment reports whether a line is an SSE comment (":...").
-func strings_startComment(line string) bool {
+// isCommentBytes reports whether a line is an SSE comment (":...").
+func isCommentBytes(line []byte) bool {
 	return len(line) > 0 && line[0] == ':'
 }
 
-// hasField reports whether the line starts with "name:".
-func hasField(line, name string) bool {
-	if len(line) < len(name)+1 {
-		return false
-	}
-	if line[:len(name)] != name {
-		return false
-	}
-	return line[len(name)] == ':'
-}
-
-// fieldPayload extracts the value after "name:" with one optional space.
-func fieldPayload(line, name string) string {
-	rest := line[len(name):]
-	if len(rest) > 0 && rest[0] == ':' {
-		rest = rest[1:]
-	}
+// fieldPayloadBytes extracts the value after a matched "name:" prefix,
+// stripping one optional leading space per the SSE specification.
+func fieldPayloadBytes(line []byte, prefixLen int) []byte {
+	rest := line[prefixLen:]
 	if len(rest) > 0 && rest[0] == ' ' {
 		rest = rest[1:]
 	}

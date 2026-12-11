@@ -89,8 +89,8 @@ var builtinPalettes = map[string]Palette{
 		SelectFg:  "#141414",
 		Tool:      "#7AA2F7",
 		UserBar:   "#22252C",
-		DiffAdd:   "23",
-		DiffDel:   "52",
+		DiffAdd:   "#18261E",
+		DiffDel:   "#2A191E",
 		Strong:    "#F2B866",
 		Em:        "#E89B7E",
 		Code:      "#A6ACB8",
@@ -111,8 +111,8 @@ var builtinPalettes = map[string]Palette{
 		SelectFg:  "#11111B",
 		Tool:      "#89B4FA",
 		UserBar:   "#313244",
-		DiffAdd:   "23",
-		DiffDel:   "52",
+		DiffAdd:   "#1C2924",
+		DiffDel:   "#2D1E28",
 		Strong:    "#F9E2AF",
 		Em:        "#F5C2E7",
 		Code:      "#94E2D5",
@@ -133,8 +133,8 @@ var builtinPalettes = map[string]Palette{
 		SelectFg:  "#1D2021",
 		Tool:      "#83A598",
 		UserBar:   "#3C3836",
-		DiffAdd:   "23",
-		DiffDel:   "52",
+		DiffAdd:   "#242B1E",
+		DiffDel:   "#33201E",
 		Strong:    "#FABD2F",
 		Em:        "#D3869B",
 		Code:      "#8EC07C",
@@ -155,8 +155,8 @@ var builtinPalettes = map[string]Palette{
 		SelectFg:  "#15161E",
 		Tool:      "#7AA2F7",
 		UserBar:   "#292E42",
-		DiffAdd:   "23",
-		DiffDel:   "52",
+		DiffAdd:   "#1A2524",
+		DiffDel:   "#2B1C24",
 		Strong:    "#E0AF68",
 		Em:        "#BB9AF7",
 		Code:      "#73DACA",
@@ -210,7 +210,7 @@ func NewTheme(p Palette, noColor bool) Theme {
 	t.Border = lipgloss.NewStyle().Foreground(c(p.Border))
 	t.ToolRow = lipgloss.NewStyle().Foreground(c(p.Text))
 	t.ToolName = lipgloss.NewStyle().Foreground(c(p.Tool))
-	t.InputBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(c(p.Border)).Padding(0, 2)
+	t.InputBox = lipgloss.NewStyle().Border(SharpBorder()).BorderForeground(c(p.Border)).Padding(0, 2)
 	t.UserMsg = lipgloss.NewStyle().Background(c(p.UserBar)).Padding(0, 1)
 	t.Thinking = lipgloss.NewStyle().Foreground(c(p.Dim))
 	t.StatusMsg = lipgloss.NewStyle().Foreground(c(p.Dim))
@@ -284,4 +284,22 @@ func (t Theme) selectFg() lipgloss.Color {
 		return lipgloss.Color(t.Palette.SelectFg)
 	}
 	return lipgloss.Color("#141414")
+}
+
+// SharpBorder returns Affer's canonical straight-line box border (┌ ┐ └ ┘ ─ │).
+func SharpBorder() lipgloss.Border {
+	return lipgloss.NormalBorder()
+}
+
+// sharpBoxStyle builds a straight-line bordered box style honoring Theme.NoColor.
+// When borderColor is empty, it defaults to t.Palette.Border.
+func sharpBoxStyle(t Theme, borderColor lipgloss.Color, padY, padX int) lipgloss.Style {
+	st := lipgloss.NewStyle().Border(SharpBorder()).Padding(padY, padX)
+	if !t.NoColor {
+		if borderColor == "" {
+			borderColor = lipgloss.Color(t.Palette.Border)
+		}
+		st = st.BorderForeground(borderColor)
+	}
+	return st
 }

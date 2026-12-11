@@ -7,12 +7,14 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/affer-dev/affer/internal/agent"
@@ -22,6 +24,7 @@ import (
 	"github.com/affer-dev/affer/internal/config"
 	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/local"
@@ -70,11 +73,13 @@ type Options struct {
 	DisableTelemetry bool
 	CatalogFn        func() map[string]schema.ModelPrice
 
-	Ask               func([]tools.AskQuestion) ([]tools.AskAnswer, error)
-	AskPermission     func(permissions.ToolCall, string) (permissions.Tier, error)
-	SessionIDFallback func() string
-	ActiveModelFn     func() string
-	HarnessLoader     func() *harness.Spec
+	Ask                   func([]tools.AskQuestion) ([]tools.AskAnswer, error)
+	AskPermission         func(permissions.ToolCall, string) (permissions.Tier, error)
+	AskSubagentPermission func(label string, call permissions.ToolCall, preview string) (permissions.Tier, error)
+	OnSubagentEvent       func(SubagentEvent)
+	SessionIDFallback     func() string
+	ActiveModelFn         func() string
+	HarnessLoader         func() *harness.Spec
 }
 
 // Runtime holds the fully wired runtime stack shared by run, serve, and tui.
@@ -201,32 +206,48 @@ func Assemble(ctx context.Context, opts Options) (*Runtime, error) {
 	registry := tools.NewRegistry()
 	RegisterTaskProfiles(registry, root)
 
-	mcpCtx := ctx
-	var mcpCancel context.CancelFunc
-	if opts.MCPTimeout > 0 {
-		mcpCtx, mcpCancel = context.WithTimeout(ctx, opts.MCPTimeout)
-	}
-	mcpClient := StartMCPServers(mcpCtx, cfg, opts.ExtraMCPConfig, registry)
-	if mcpCancel != nil {
-		mcpCancel()
-	}
-
-	lspCtx := ctx
-	var lspCancel context.CancelFunc
-	if opts.LSPTimeout > 0 {
-		lspCtx, lspCancel = context.WithTimeout(ctx, opts.LSPTimeout)
-	}
-	lspMgr := StartLSPServers(lspCtx, root, cfg)
-	if lspCancel != nil {
-		lspCancel()
-	}
-
 	loadHarness := opts.HarnessLoader
 	if loadHarness == nil {
 		loadHarness = func() *harness.Spec { return harness.LoadForProject(root) }
 	}
-	spec := loadHarness()
-	loadedSkills := LoadSkills(root)
+
+	var (
+		mcpClient    *mcp.Client
+		lspMgr       *lsp.Manager
+		spec         *harness.Spec
+		loadedSkills []skills.Skill
+		initWG       sync.WaitGroup
+	)
+	initWG.Add(4)
+	go func() {
+		defer initWG.Done()
+		mcpCtx := ctx
+		if opts.MCPTimeout > 0 {
+			var mcpCancel context.CancelFunc
+			mcpCtx, mcpCancel = context.WithTimeout(ctx, opts.MCPTimeout)
+			defer mcpCancel()
+		}
+		mcpClient = StartMCPServers(mcpCtx, cfg, opts.ExtraMCPConfig, registry)
+	}()
+	go func() {
+		defer initWG.Done()
+		lspCtx := ctx
+		if opts.LSPTimeout > 0 {
+			var lspCancel context.CancelFunc
+			lspCtx, lspCancel = context.WithTimeout(ctx, opts.LSPTimeout)
+			defer lspCancel()
+		}
+		lspMgr = StartLSPServers(lspCtx, root, cfg)
+	}()
+	go func() {
+		defer initWG.Done()
+		spec = loadHarness()
+	}()
+	go func() {
+		defer initWG.Done()
+		loadedSkills = LoadSkills(root)
+	}()
+	initWG.Wait()
 
 	memLoader := MemoryLoaderWithDataDir(cfg, dataDir, opts.AdditionalDirs...)
 
@@ -246,24 +267,27 @@ func Assemble(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	taskWithContext := MakeTaskFnWithContext(TaskOptions{
-		Root:          root,
-		ActiveModel:   activeModel,
-		Originator:    originator,
-		Ephemeral:     opts.Ephemeral,
-		Store:         st,
-		Bus:           bus,
-		Perm:          perm,
-		Registry:      registry,
-		Resolver:      resolver,
-		Config:        cfg,
-		Telemetry:     tel,
-		HarnessLoader: loadHarness,
+		Root:                  root,
+		ActiveModel:           activeModel,
+		Originator:            originator,
+		Ephemeral:             opts.Ephemeral,
+		Store:                 st,
+		Bus:                   bus,
+		Perm:                  perm,
+		Registry:              registry,
+		Resolver:              resolver,
+		Config:                cfg,
+		Telemetry:             tel,
+		HarnessLoader:         loadHarness,
+		AskPermission:         opts.AskPermission,
+		AskSubagentPermission: opts.AskSubagentPermission,
+		OnSubagentEvent:       opts.OnSubagentEvent,
 	})
-	taskWithParent := func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		return taskWithContext(context.Background(), parentSessionID, parentTurnID, description, prompt, agentName)
+	taskWithParent := func(parentSessionID, parentTurnID string, req tools.TaskRequest) (string, error) {
+		return taskWithContext(context.Background(), parentSessionID, parentTurnID, req)
 	}
-	taskSimple := func(description, prompt, agentName string) (string, error) {
-		return taskWithParent("", "", description, prompt, agentName)
+	taskSimple := func(req tools.TaskRequest) (string, error) {
+		return taskWithParent("", "", req)
 	}
 
 	ag := agent.New(agent.Options{
@@ -298,10 +322,12 @@ func Assemble(ctx context.Context, opts Options) (*Runtime, error) {
 		SessionKind:          opts.SessionKind,
 		Ephemeral:            opts.Ephemeral,
 		Hooks: agent.Hooks{
-			HarnessLoader:     loadHarness,
-			ResolveProvider:   resolver,
-			MemoryLoader:      memLoader,
-			SubtreeLoader:     afercontext.LoadSubtree,
+			HarnessLoader:   loadHarness,
+			ResolveProvider: resolver,
+			MemoryLoader:    memLoader,
+			SubtreeLoader: func(r, touched string) []afercontext.MemoryFile {
+				return afercontext.LoadSubtreeWithProjectMemory(r, dataDir, touched)
+			},
 			CompactSummarizer: MakeSummarizer(summarizerModel, resolver),
 			Ask:               opts.Ask,
 			AskPermission:     opts.AskPermission,
@@ -346,15 +372,29 @@ func (r *Runtime) Close() {
 	if r == nil {
 		return
 	}
+	var closeWG sync.WaitGroup
 	if r.MCP != nil {
-		r.MCP.Close()
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			r.MCP.Close()
+		}()
 	}
 	if r.LSP != nil {
-		r.LSP.Close()
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			r.LSP.Close()
+		}()
 	}
 	if r.ownsTelemetry && r.Telemetry != nil {
-		r.Telemetry.Close()
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			r.Telemetry.Close()
+		}()
 	}
+	closeWG.Wait()
 	if r.Bus != nil {
 		r.Bus.Close()
 	}
@@ -416,7 +456,8 @@ func AIProviderConfig(name string, p *config.ProviderConfig, dataDir string, ext
 	if p != nil {
 		out.Type = string(p.Type)
 		out.BaseURL = p.BaseURL
-		out.APIKey = p.APIKey
+		// Leave out.APIKey empty here so callers resolve credentials through
+		// config.ResolveKey (honoring env precedence and ${VAR} expansion).
 		out.Headers = p.ResolveHeaders(os.Getenv)
 		out.Disabled = p.Disabled
 	}
@@ -460,7 +501,7 @@ func AIProviderConfig(name string, p *config.ProviderConfig, dataDir string, ext
 			if _, ok := out.Models[modelID]; !ok {
 				out.Models[modelID] = schema.ModelPrice{
 					ContextWindow:    200000,
-					DefaultMaxTokens: 8192,
+					DefaultMaxTokens: 131072,
 					PricingUnknown:   true,
 				}
 			}
@@ -476,7 +517,7 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 		modelRef = modelselect.ResolveInitial(modelselect.ResolveOptions{Cfg: cfg, DataDir: EffectiveDataDir(dataDir, cfg)})
 	}
 	if strings.TrimSpace(modelRef) == "" {
-		return nil, schema.ModelPrice{}, fmt.Errorf("no model configured and no connected provider found; set \"model\" in affer.json or run `affer auth login <provider>`")
+		return nil, schema.ModelPrice{}, fmt.Errorf("no model configured and no connected provider found; set \"model\" in affer.json or run `afference auth login <provider>`")
 	}
 	providerName, modelID := ai.ParseModelRef(modelRef)
 	if providerName == "" || modelID == "" {
@@ -511,7 +552,7 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 			if hint == "" {
 				hint = "AFFER_" + strings.ToUpper(providerName) + "_API_KEY"
 			}
-			return nil, schema.ModelPrice{}, fmt.Errorf("no API key for provider %q; set %s or run `affer auth login %s`", providerName, hint, providerName)
+			return nil, schema.ModelPrice{}, fmt.Errorf("no API key for provider %q; set %s or run `afference auth login %s`", providerName, hint, providerName)
 		}
 		aiCfg.APIKey = rr.Key
 	}
@@ -523,6 +564,9 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 			mapBudget = cfg.MapBudget
 		}
 		price, _ = local.EnrichModelPrice(context.Background(), providerName, aiCfg.BaseURL, modelID, price, mapBudget)
+		if provCfg != nil && provCfg.SupportsImages != nil {
+			price.SupportsAttachments = *provCfg.SupportsImages
+		}
 		aiCfg.Models[modelID] = price
 	}
 	prov, err := ai.NewProvider(aiCfg)
@@ -534,21 +578,43 @@ func ResolveProvider(cfg *config.Config, dataDir, modelRef string, extraCatalog 
 
 // ModelPrice resolves the pricing and context limits for providerName/modelID
 // from aiCfg.Models, falling back to the effective catalog and safe defaults.
+func isMultimodalProtocol(providerType string) bool {
+	switch strings.ToLower(strings.TrimSpace(providerType)) {
+	case "openai", "openai-compatible", "openai-responses", "responses", "anthropic", "gemini":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyImageSupportPolicy(cfg *config.Config, aiCfg ai.ProviderConfig, providerName string, price schema.ModelPrice) schema.ModelPrice {
+	if cfg != nil {
+		if cp, ok := cfg.Providers[providerName]; ok && cp != nil && cp.SupportsImages != nil {
+			price.SupportsAttachments = *cp.SupportsImages
+			return price
+		}
+	}
+	if !price.SupportsAttachments && price.PricingUnknown && isMultimodalProtocol(aiCfg.Type) {
+		price.SupportsAttachments = true
+	}
+	return price
+}
+
 func ModelPrice(cfg *config.Config, dataDir string, aiCfg ai.ProviderConfig, providerName, modelID string) schema.ModelPrice {
 	if p, ok := aiCfg.Models[modelID]; ok {
-		return p
+		return applyImageSupportPolicy(cfg, aiCfg, providerName, p)
 	}
 	if dataDir == "" {
 		dataDir = EffectiveDataDir("", cfg)
 	}
 	if p, ok := ai.EffectiveCatalog(dataDir)[providerName+"/"+modelID]; ok {
-		return p
+		return applyImageSupportPolicy(cfg, aiCfg, providerName, p)
 	}
-	return schema.ModelPrice{
+	return applyImageSupportPolicy(cfg, aiCfg, providerName, schema.ModelPrice{
 		ContextWindow:    200000,
-		DefaultMaxTokens: 8192,
+		DefaultMaxTokens: 131072,
 		PricingUnknown:   !aiCfg.NoAuth,
-	}
+	})
 }
 
 // BuildPermissionEngine maps config permissions and optional overrides onto a
@@ -681,8 +747,21 @@ func MaterializeMCPToolResult(result mcp.ToolResult, callErr error, outputDir st
 	}
 }
 
+const (
+	maxLSPNotifyBytes = 2 << 20 // 2 MiB cap for LSP didOpen/didChange notifications
+	maxMCPConfigBytes = 2 << 20 // 2 MiB cap for extra MCP config files
+)
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	b, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return b, err
+}
+
 // StartMCPServers connects configured MCP servers and registers their tools.
 func StartMCPServers(ctx context.Context, cfg *config.Config, extraMCPConfig string, registry *tools.Registry) *mcp.Client {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var cfgs []mcp.ServerConfig
 	if cfg != nil {
 		names := make([]string, 0, len(cfg.MCPServers))
@@ -701,7 +780,7 @@ func StartMCPServers(ctx context.Context, cfg *config.Config, extraMCPConfig str
 		var data []byte
 		if strings.HasPrefix(raw, "{") {
 			data = []byte(raw)
-		} else if b, err := os.ReadFile(raw); err == nil {
+		} else if b, err := readBoundedRegularFile(raw, maxMCPConfigBytes); err == nil {
 			data = b
 		}
 		if len(data) > 0 {
@@ -773,6 +852,9 @@ func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig
 
 // StartLSPServers starts all configured LSP servers for root.
 func StartLSPServers(ctx context.Context, root string, cfg *config.Config) *lsp.Manager {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg == nil || len(cfg.LSP) == 0 {
 		return nil
 	}
@@ -821,7 +903,7 @@ func LSPOnWriteFn(mgr *lsp.Manager) func(string) {
 	}
 	return func(path string) {
 		uri := lsp.PathToURI(path)
-		if b, err := os.ReadFile(path); err == nil {
+		if b, err := readBoundedRegularFile(path, maxLSPNotifyBytes); err == nil {
 			text, decodeErr := tools.DecodeText(b)
 			if decodeErr != nil {
 				return
@@ -847,60 +929,114 @@ func RegisterTaskProfiles(registry *tools.Registry, root string) {
 	registry.SetTaskProfiles(profiles)
 }
 
+// SubagentEvent carries live lifecycle and transcript updates for a dispatched subagent.
+type SubagentEvent struct {
+	Kind            string // "started" | "event" | "finished"
+	SessionID       string
+	CallID          string
+	ParentSessionID string
+	ParentTurnID    string
+	Label           string
+	Description     string
+	Prompt          string
+	Model           string
+	Event           schema.AgentEvent
+	Summary         string
+	Status          string // "running" | "done" | "failed" | "cancelled"
+	Err             error
+	Cancel          context.CancelFunc
+}
+
 // TaskOptions configures the shared subagent task spawner.
 type TaskOptions struct {
-	Root          string
-	ActiveModel   func() string
-	Originator    string
-	Ephemeral     bool
-	Store         *store.Store
-	Bus           *eventbus.Bus
-	Perm          *permissions.Engine
-	Registry      *tools.Registry
-	Resolver      func(string) (ai.Provider, schema.ModelPrice, error)
-	Config        *config.Config
-	Telemetry     *telemetry.Recorder
-	HarnessLoader func() *harness.Spec
+	Root                  string
+	ActiveModel           func() string
+	Originator            string
+	Ephemeral             bool
+	Store                 *store.Store
+	Bus                   *eventbus.Bus
+	Perm                  *permissions.Engine
+	Registry              *tools.Registry
+	Resolver              func(string) (ai.Provider, schema.ModelPrice, error)
+	Config                *config.Config
+	Telemetry             *telemetry.Recorder
+	HarnessLoader         func() *harness.Spec
+	AskPermission         func(permissions.ToolCall, string) (permissions.Tier, error)
+	AskSubagentPermission func(label string, call permissions.ToolCall, preview string) (permissions.Tier, error)
+	OnSubagentEvent       func(SubagentEvent)
 }
 
 // MakeTaskFnWithContext returns the shared subagent runner wired into run,
 // serve, and tui.
-func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, string, string, string, string) (string, error) {
-	return func(parentCtx context.Context, parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, string, tools.TaskRequest) (string, error) {
+	return func(parentCtx context.Context, parentSessionID, parentTurnID string, req tools.TaskRequest) (string, error) {
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		description := strings.TrimSpace(req.Description)
+		prompt := req.Prompt
+		agentName := strings.TrimSpace(req.Agent)
+
 		def, ok := subagents.Get(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(opts.Root, ".affer", "agents"), agentName)
 		if !ok {
 			b := subagents.Builtin()
 			def = &b
 		}
-		model := def.Model
-		if model == "" && opts.ActiveModel != nil {
-			model = opts.ActiveModel()
+		model := strings.TrimSpace(req.Model)
+		if model == "" {
+			model = strings.TrimSpace(def.Model)
 		}
+		if model == "" && opts.ActiveModel != nil {
+			model = strings.TrimSpace(opts.ActiveModel())
+		}
+		if opts.Resolver != nil && model != "" {
+			if _, _, err := opts.Resolver(model); err != nil {
+				return "", fmt.Errorf("subagent model %q unavailable: %w", model, err)
+			}
+		}
+
+		label := agentName
+		if label == "" || label == "task" {
+			label = "agent"
+		}
+		var askPerm func(permissions.ToolCall, string) (permissions.Tier, error)
+		if opts.AskSubagentPermission != nil {
+			askPerm = func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+				return opts.AskSubagentPermission(label, call, preview)
+			}
+		} else if opts.AskPermission != nil {
+			askPerm = opts.AskPermission
+		}
+
 		loadHarness := opts.HarnessLoader
 		if loadHarness == nil {
 			loadHarness = func() *harness.Spec { return harness.LoadForProject(opts.Root) }
+		}
+		var cfg config.Config
+		if opts.Config != nil {
+			cfg = *opts.Config
 		}
 		child := agent.New(agent.Options{
 			Model:                model,
 			System:               def.System,
 			SystemAppend:         harness.DefaultTaskPrompt,
 			ProjectDir:           opts.Root,
-			ShellPath:            opts.Config.Shell.Path,
-			ShellArgs:            append([]string(nil), opts.Config.Shell.Args...),
-			BannedCommands:       append([]string(nil), opts.Config.Bash.Banned...),
-			BashDefaultTimeoutMs: opts.Config.Bash.DefaultTimeoutMs,
-			BashMaxTimeoutMs:     opts.Config.Bash.MaxTimeoutMs,
-			SandboxMode:          opts.Config.Sandbox.Mode,
-			SandboxAllowNet:      opts.Config.Sandbox.AllowNetwork,
-			SandboxExtraDirs:     append([]string(nil), opts.Config.Sandbox.ExtraWritable...),
+			ShellPath:            cfg.Shell.Path,
+			ShellArgs:            append([]string(nil), cfg.Shell.Args...),
+			BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
+			BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
+			BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+			SandboxMode:          cfg.Sandbox.Mode,
+			SandboxAllowNet:      cfg.Sandbox.AllowNetwork,
+			SandboxExtraDirs:     append([]string(nil), cfg.Sandbox.ExtraWritable...),
 			Stderr:               io.Discard,
 			Store:                opts.Store,
 			Bus:                  opts.Bus,
 			Perm:                 opts.Perm,
 			Registry:             opts.Registry,
 			MaxRounds:            def.MaxRounds,
-			MaxTokens:            opts.Config.AgentTuning(agentName).MaxTokens,
-			ReasoningEffort:      opts.Config.AgentTuning(agentName).ReasoningEffort,
+			MaxTokens:            cfg.AgentTuning(agentName).MaxTokens,
+			ReasoningEffort:      cfg.AgentTuning(agentName).ReasoningEffort,
 			IsSubagent:           true,
 			SessionAllowedTools:  def.Tools,
 			Skills:               LoadSkills(opts.Root),
@@ -910,6 +1046,7 @@ func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, strin
 			Hooks: agent.Hooks{
 				HarnessLoader:   loadHarness,
 				ResolveProvider: opts.Resolver,
+				AskPermission:   askPerm,
 				OnBeforeFileWrite: func(sessionID, p string) {
 					_, _ = checkpoint.SnapshotBefore(opts.Store, sessionID, "", p)
 				},
@@ -971,6 +1108,21 @@ func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, strin
 		}
 		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 		defer cancel()
+		if opts.OnSubagentEvent != nil {
+			opts.OnSubagentEvent(SubagentEvent{
+				Kind:            "started",
+				SessionID:       sessID,
+				CallID:          req.CallID,
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				Label:           label,
+				Description:     description,
+				Prompt:          prompt,
+				Model:           model,
+				Status:          "running",
+				Cancel:          cancel,
+			})
+		}
 		ch, err := child.RunSession(ctx, sessID, prompt, nil)
 		if err != nil {
 			if parentSessionID != "" {
@@ -984,12 +1136,53 @@ func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, strin
 					Status:          "failed",
 				})
 			}
+			if opts.OnSubagentEvent != nil {
+				opts.OnSubagentEvent(SubagentEvent{
+					Kind:            "finished",
+					SessionID:       sessID,
+					ParentSessionID: parentSessionID,
+					ParentTurnID:    parentTurnID,
+					Label:           label,
+					Description:     description,
+					Prompt:          prompt,
+					Model:           model,
+					Status:          "failed",
+					Err:             err,
+				})
+			}
 			return "", err
 		}
-		summary, taskErr := agent.CollectTaskResult(ch)
+		evCh := ch
+		if opts.OnSubagentEvent != nil {
+			tap := make(chan schema.AgentEvent, 64)
+			go func() {
+				defer close(tap)
+				for ev := range ch {
+					opts.OnSubagentEvent(SubagentEvent{
+						Kind:            "event",
+						SessionID:       sessID,
+						CallID:          req.CallID,
+						ParentSessionID: parentSessionID,
+						ParentTurnID:    parentTurnID,
+						Label:           label,
+						Description:     description,
+						Model:           model,
+						Event:           ev,
+					})
+					tap <- ev
+				}
+			}()
+			evCh = tap
+		}
+		summary, taskErr := agent.CollectTaskResult(evCh)
 		status := "completed"
-		if taskErr != nil {
+		uiStatus := "done"
+		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(taskErr, context.Canceled) {
+			status = "cancelled"
+			uiStatus = "cancelled"
+		} else if taskErr != nil {
 			status = "failed"
+			uiStatus = "failed"
 		}
 		if parentSessionID != "" {
 			_ = opts.Store.UpsertSpawnEdge(&schema.SpawnEdge{
@@ -1000,6 +1193,22 @@ func MakeTaskFnWithContext(opts TaskOptions) func(context.Context, string, strin
 				AgentNickname:   description,
 				Depth:           depth,
 				Status:          status,
+			})
+		}
+		if opts.OnSubagentEvent != nil {
+			opts.OnSubagentEvent(SubagentEvent{
+				Kind:            "finished",
+				SessionID:       sessID,
+				CallID:          req.CallID,
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				Label:           label,
+				Description:     description,
+				Prompt:          prompt,
+				Model:           model,
+				Summary:         summary,
+				Status:          uiStatus,
+				Err:             taskErr,
 			})
 		}
 		return summary, taskErr

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -624,4 +625,48 @@ func TestFetchCacheEvictionOverwriteAndExpirationClearsOrderSlots(t *testing.T) 
 		}
 	}
 	c.mu.Unlock()
+}
+
+func TestFetch404FollowedBy200ReusesKeepAliveConn(t *testing.T) {
+	if sharedFetchTransport.TLSClientConfig == nil || sharedFetchTransport.TLSClientConfig.ClientSessionCache == nil {
+		t.Fatal("sharedFetchTransport missing TLS ClientSessionCache")
+	}
+
+	var newConns atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/missing":
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("resource not found: detailed error body\n"))
+		case "/ok":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("hello keep-alive"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+	allowTestServer(t, ts)
+
+	ctx, _ := newTestCtx(t)
+	res404 := run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"raw"}`, ts.URL+"/missing"))
+	if !res404.IsErr || !strings.Contains(res404.Output, "HTTP 404") {
+		t.Fatalf("first fetch = (err=%v, out=%q), want HTTP 404 error", res404.IsErr, res404.Output)
+	}
+
+	res200 := run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"raw"}`, ts.URL+"/ok"))
+	if res200.IsErr || !strings.Contains(res200.Output, "hello keep-alive") {
+		t.Fatalf("second fetch = (err=%v, out=%q), want hello keep-alive", res200.IsErr, res200.Output)
+	}
+
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("opened %d TCP connections across 404 + 200 fetch calls, want 1 (keep-alive reuse)", got)
+	}
 }

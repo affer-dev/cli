@@ -219,48 +219,185 @@ func AppendRecord(path string, ordinal int64, typ RecordType, payload any) (int6
 
 // AppendRecordDetail writes one JSONL record and returns the written Record along with next ordinal and byte offset.
 func AppendRecordDetail(path string, ordinal int64, typ RecordType, payload any) (Record, int64, int64, error) {
-	if path == "" {
-		return Record{}, ordinal, 0, nil
+	recs, nextOrd, endOffset, err := AppendRecordsBatch(path, ordinal, typ, []any{payload})
+	if err != nil || len(recs) == 0 {
+		return Record{}, ordinal, 0, err
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return Record{}, ordinal, 0, fmt.Errorf("rollout marshal payload: %w", err)
+	return recs[0], nextOrd, endOffset, nil
+}
+
+// AppendRecordsBatch writes one or more JSONL records to path with consecutive
+// ordinals starting at startOrdinal in a single file open/write/stat/close
+// cycle. Returns (records, nextOrdinal, nextByteOffset, err).
+func AppendRecordsBatch(path string, startOrdinal int64, typ RecordType, payloads []any) ([]Record, int64, int64, error) {
+	if path == "" || len(payloads) == 0 {
+		return nil, startOrdinal, 0, nil
 	}
-	rec := Record{
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		Ordinal:   ordinal,
-		Type:      typ,
-		Payload:   raw,
+	recs := make([]Record, 0, len(payloads))
+	var buf bytes.Buffer
+	for i, payload := range payloads {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, startOrdinal, 0, fmt.Errorf("rollout marshal payload: %w", err)
+		}
+		rec := Record{
+			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+			Ordinal:   startOrdinal + int64(i),
+			Type:      typ,
+			Payload:   raw,
+		}
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return nil, startOrdinal, 0, fmt.Errorf("rollout marshal record: %w", err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+		recs = append(recs, rec)
 	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		return Record{}, ordinal, 0, fmt.Errorf("rollout marshal record: %w", err)
-	}
-	line = append(line, '\n')
 
 	mu := lockForPath(path)
 	mu.Lock()
 	defer mu.Unlock()
 
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return Record{}, ordinal, 0, fmt.Errorf("rollout mkdir: %w", err)
+		return nil, startOrdinal, 0, fmt.Errorf("rollout mkdir: %w", err)
+	}
+	if info, statErr := os.Stat(path); statErr == nil && info.Size() > 0 {
+		if rf, openErr := os.Open(path); openErr == nil {
+			var last [1]byte
+			_, readErr := rf.ReadAt(last[:], info.Size()-1)
+			_ = rf.Close()
+			if readErr == nil && last[0] != '\n' {
+				if _, repErr := repairTornTailLocked(path); repErr != nil {
+					return nil, startOrdinal, 0, repErr
+				}
+			}
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return Record{}, ordinal, 0, fmt.Errorf("rollout open: %w", err)
+		return nil, startOrdinal, 0, fmt.Errorf("rollout open: %w", err)
 	}
 	defer f.Close()
 
-	if _, err := f.Write(line); err != nil {
-		return Record{}, ordinal, 0, fmt.Errorf("rollout write: %w", err)
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		return nil, startOrdinal, 0, fmt.Errorf("rollout write: %w", err)
 	}
 	info, err := f.Stat()
 	var endOffset int64
 	if err == nil {
 		endOffset = info.Size()
 	}
-	return rec, ordinal + 1, endOffset, nil
+	return recs, startOrdinal + int64(len(recs)), endOffset, nil
 }
+
+// RepairTornTail inspects a rollout JSONL file and cleanly truncates any torn
+// or corrupt trailing line left behind by a mid-write crash. Valid records are
+// never truncated. Missing or empty files are a fast no-op returning (0, nil).
+func RepairTornTail(path string) (truncatedBytes int64, err error) {
+	if path == "" {
+		return 0, nil
+	}
+	mu := lockForPath(path)
+	mu.Lock()
+	defer mu.Unlock()
+	return repairTornTailLocked(path)
+}
+
+func repairTornTailLocked(path string) (int64, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("rollout repair open: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return 0, fmt.Errorf("rollout repair stat: %w", err)
+	}
+	origSize := info.Size()
+	if origSize == 0 {
+		return 0, nil
+	}
+
+	targetSize := origSize
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], origSize-1); err != nil {
+		return 0, fmt.Errorf("rollout repair read tail: %w", err)
+	}
+	if last[0] != '\n' {
+		nlIdx, err := findLastNewline(f, origSize)
+		if err != nil {
+			return 0, fmt.Errorf("rollout repair scan newline: %w", err)
+		}
+		if nlIdx < 0 {
+			targetSize = 0
+		} else {
+			targetSize = nlIdx + 1
+		}
+	}
+
+	// Verify the final newline-terminated line is valid JSON; if corrupt/torn,
+	// truncate that trailing line cleanly as well.
+	if targetSize > 0 {
+		prevNL, err := findLastNewline(f, targetSize-1)
+		if err != nil {
+			return 0, fmt.Errorf("rollout repair scan final line: %w", err)
+		}
+		lineStart := prevNL + 1
+		lineLen := (targetSize - 1) - lineStart
+		if lineLen > 0 && lineLen <= int64(maxRolloutLineBytes) {
+			lineBuf := make([]byte, lineLen)
+			if _, err := f.ReadAt(lineBuf, lineStart); err != nil {
+				return 0, fmt.Errorf("rollout repair read final line: %w", err)
+			}
+			trimmed := bytes.TrimSpace(lineBuf)
+			if len(trimmed) > 0 && !json.Valid(trimmed) {
+				targetSize = lineStart
+			}
+		}
+	}
+
+	if targetSize == origSize {
+		return 0, nil
+	}
+	if err := f.Truncate(targetSize); err != nil {
+		return 0, fmt.Errorf("rollout repair truncate: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return 0, fmt.Errorf("rollout repair sync: %w", err)
+	}
+	return origSize - targetSize, nil
+}
+
+// findLastNewline scans backward from end (exclusive) in bounded chunks and
+// returns the byte offset of the last '\n' in [0, end), or -1 if none exists.
+func findLastNewline(f *os.File, end int64) (int64, error) {
+	const chunkSize int64 = 64 * 1024
+	buf := make([]byte, chunkSize)
+	pos := end
+	for pos > 0 {
+		start := pos - chunkSize
+		if start < 0 {
+			start = 0
+		}
+		n := int(pos - start)
+		if _, err := f.ReadAt(buf[:n], start); err != nil && !errors.Is(err, io.EOF) {
+			return -1, err
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			return start + int64(idx), nil
+		}
+		pos = start
+	}
+	return -1, nil
+}
+
+// maxRolloutLineBytes bounds per-line memory in ReadFromOffset.
+var maxRolloutLineBytes = 16 * 1024 * 1024
 
 // ReadFromOffset tails complete newline-terminated JSONL records starting at byte offset.
 // Any trailing incomplete line is left unconsumed so concurrent appends are never torn.
@@ -290,30 +427,73 @@ func ReadFromOffset(path string, offset int64, defaultStartOrdinal int64) ([]Rec
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return nil, offset, defaultStartOrdinal, err
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, offset, defaultStartOrdinal, err
-	}
-	if len(data) == 0 {
-		return nil, offset, defaultStartOrdinal, nil
-	}
 
 	var (
 		out         []Record
 		cursor      int64
 		nextOrdinal = defaultStartOrdinal
+		br          = bufio.NewReaderSize(f, 64*1024)
+		maxLine     = int64(maxRolloutLineBytes)
 	)
-	pos := 0
-	for pos < len(data) {
-		nl := bytes.IndexByte(data[pos:], '\n')
-		if nl < 0 {
-			// Trailing partial line without newline: stop without advancing past it.
-			break
+	for {
+		frag, readErr := br.ReadSlice('\n')
+		var (
+			lineBytes int64
+			rawLine   []byte
+			oversized bool
+		)
+		switch {
+		case readErr == nil:
+			lineBytes = int64(len(frag))
+			if maxLine > 0 && lineBytes > maxLine {
+				oversized = true
+			} else {
+				rawLine = bytes.TrimSpace(frag[:len(frag)-1])
+			}
+		case errors.Is(readErr, io.EOF):
+			// Trailing partial line without newline (or clean EOF): stop without
+			// advancing cursor past any incomplete record.
+			return out, offset + cursor, nextOrdinal, nil
+		case errors.Is(readErr, bufio.ErrBufferFull):
+			lineBytes = int64(len(frag))
+			var lineBuf []byte
+			if maxLine > 0 && lineBytes > maxLine {
+				oversized = true
+			} else {
+				lineBuf = append(make([]byte, 0, len(frag)*2), frag...)
+			}
+			for {
+				nextFrag, nextErr := br.ReadSlice('\n')
+				lineBytes += int64(len(nextFrag))
+				if !oversized {
+					if maxLine > 0 && lineBytes > maxLine {
+						oversized = true
+						lineBuf = nil
+					} else {
+						lineBuf = append(lineBuf, nextFrag...)
+					}
+				}
+				if nextErr == nil {
+					break
+				}
+				if errors.Is(nextErr, bufio.ErrBufferFull) {
+					continue
+				}
+				if errors.Is(nextErr, io.EOF) {
+					// Trailing partial multi-chunk line without newline: do not advance cursor.
+					return out, offset + cursor, nextOrdinal, nil
+				}
+				return nil, offset, defaultStartOrdinal, nextErr
+			}
+			if !oversized && len(lineBuf) > 0 {
+				rawLine = bytes.TrimSpace(lineBuf[:len(lineBuf)-1])
+			}
+		default:
+			return nil, offset, defaultStartOrdinal, readErr
 		}
-		rawLine := bytes.TrimSpace(data[pos : pos+nl])
-		pos += nl + 1
-		cursor += int64(nl + 1)
-		if len(rawLine) == 0 {
+
+		cursor += lineBytes
+		if oversized || len(rawLine) == 0 {
 			continue
 		}
 		var rec Record
@@ -327,7 +507,6 @@ func ReadFromOffset(path string, offset int64, defaultStartOrdinal int64) ([]Rec
 		}
 		out = append(out, rec)
 	}
-	return out, offset + cursor, nextOrdinal, nil
 }
 
 // ReadAll reads all complete records in a rollout file from offset 0.

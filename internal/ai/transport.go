@@ -71,6 +71,9 @@ func (b *baseProvider) mergeHeaders(defaults map[string]string) map[string]strin
 // override, context-overflow adaptation with 413 normalization, and bounded-
 // timeout SSE decoding.
 func (b *baseProvider) runChat(ctx context.Context, req ChatRequest, tr chatTransport) (chan schema.AiEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	price, priced := b.cfg.Models[req.Model]
 	if !priced {
 		price.PricingUnknown = true
@@ -103,10 +106,17 @@ func (b *baseProvider) executeChatLoop(
 	tr chatTransport,
 	ch chan schema.AiEvent,
 ) {
-	const maxHTTPErrorRetries = 2
+	const (
+		maxHTTPErrorRetries = 2
+		maxTokensCapAdapt   = 4
+	)
+	if learned := b.learnedMaxTokensFor(req.Model); learned > 0 && maxTok > learned {
+		maxTok = learned
+	}
 	client := newHTTPClient()
 	streamRetries := 0
 	httpErrRetries := 0
+	maxCapAdapts := 0
 	for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
 		body, err := tr.BuildBody(msgs, maxTok)
 		if err != nil {
@@ -127,7 +137,27 @@ func (b *baseProvider) executeChatLoop(
 				continue
 			}
 			status := resp.StatusCode
-			if isOverflowStatus(status) && isOverflowBody(text) {
+			if isOverflowStatus(status) && isMaxTokensLimitBody(text) {
+				if maxCapAdapts < maxTokensCapAdapt && maxTok > minMaxTokens {
+					nextMax, ok := parseMaxTokensCap(text, maxTok)
+					if !ok {
+						nextMax = maxTok / 2
+						if nextMax < minMaxTokens {
+							nextMax = minMaxTokens
+						}
+					}
+					if nextMax < maxTok {
+						maxCapAdapts++
+						maxTok = nextMax
+						b.recordLearnedMaxTokens(req.Model, maxTok)
+						adapt--
+						continue
+					}
+				}
+				if isOverflowBody(text) {
+					status = http.StatusRequestEntityTooLarge
+				}
+			} else if isOverflowStatus(status) && isOverflowBody(text) {
 				if adapt < maxOverflowAdapt {
 					reported, _ := parseOverflowTokens(text)
 					if nextMax, ok := b.adaptMaxTokens(maxTok, reported, price); ok {
@@ -145,6 +175,11 @@ func (b *baseProvider) executeChatLoop(
 		}
 		dec := tr.NewDecoder(ctx, price, ch)
 		gotData, streamErr := readSSEStream(ctx, resp.Body, req.OnStatus, dec.HandlePayload)
+		if streamErr == nil {
+			// Drain any trailing newline/chunk terminator after [DONE] so Go's
+			// http.Transport returns the TCP/TLS connection to the idle keep-alive pool.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		}
 		_ = resp.Body.Close()
 		if streamErr == nil {
 			dec.Finish()
@@ -225,6 +260,7 @@ func runSSEStream(
 		emitError(ctx, ch, 0, "ai: "+providerName+": "+err.Error())
 		return
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
 	dec.Finish()
 }
 

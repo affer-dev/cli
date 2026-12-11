@@ -161,7 +161,8 @@ func TestAfferSpinnerFramesAndDeClaudifiedStatus(t *testing.T) {
 		vm.Apply(schema.AgentEvent{Type: "status", Status: p.phase})
 		for f := 0; f < len(afferSpinnerFrames); f++ {
 			got := ansi.Strip(RenderStatusAnimated(vm, th, 2*time.Second, f, true))
-			wantPrefix := afferSpinnerFrames[f] + " " + p.label
+			orb := ansi.Strip(RenderThinkingOrb(OrbStateForViewModel(vm), f, th, true))
+			wantPrefix := orb + " " + p.label
 			if !strings.HasPrefix(got, wantPrefix) {
 				t.Fatalf("phase=%s frame=%d: got %q, want prefix %q", p.phase, f, got, wantPrefix)
 			}

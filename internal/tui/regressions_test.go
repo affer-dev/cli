@@ -963,7 +963,7 @@ func TestModelSelectorShowsConnectedProvidersOnly(t *testing.T) {
 	}
 	defer app.Close()
 
-	// ConnectedCatalogModels includes gemini + no-auth ollama, never unconnected anthropic/openai/groq/deepseek/openrouter.
+	// ConnectedCatalogModels includes gemini only; unreachable local ollama and unconnected cloud providers are excluded.
 	connected := app.ConnectedCatalogModels()
 	seenProv := map[string]bool{}
 	for _, mc := range connected {
@@ -1003,7 +1003,7 @@ func TestModelSelectorShowsConnectedProvidersOnly(t *testing.T) {
 
 	// /model inline autocomplete and /models filter also exclude unconnected providers.
 	for _, cand := range app.ModelChoicesForComplete("") {
-		if cand.Badge != "gemini" && cand.Badge != "ollama" {
+		if cand.Badge != "gemini" {
 			t.Fatalf("unexpected unconnected completion candidate: %+v", cand)
 		}
 	}

@@ -771,6 +771,10 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool, askOverr
 	call.Tool = canonicalTool(call.Tool)
 	var allowedPaths []string
 	defer func() {
+		if decision.Tier >= TierAllowOnce && !readOnly(call.Tool) && e.IsPlanMode() {
+			decision = Decision{Tier: TierDeny, Reason: "plan mode denies mutating tools"}
+			return
+		}
 		if decision.Tier >= TierAllowOnce {
 			decision.AllowedPaths = allowedPaths
 		}
@@ -893,6 +897,9 @@ func (e *Engine) checkWorkspaceBoundary(call ToolCall, preview string, env match
 	if err != nil || tier < TierAllowOnce {
 		return nil, Decision{Tier: TierDeny, Reason: "path outside workspace: " + outside[0]}, true
 	}
+	if !readOnly(call.Tool) && e.IsPlanMode() {
+		return nil, Decision{Tier: TierDeny, Reason: "plan mode denies mutating tools"}, true
+	}
 	if tier == TierAllowSession {
 		for _, path := range outside {
 			e.AddSessionAllow(outsidePathKey(call.Tool, path))
@@ -986,6 +993,9 @@ func (e *Engine) askInteractive(askFn func(call ToolCall, preview string) (Tier,
 	tier, err := askFn(call, preview)
 	if err != nil {
 		return Decision{Tier: TierDeny, Reason: "ask failed: " + err.Error()}
+	}
+	if tier >= TierAllowOnce && !readOnly(call.Tool) && e.IsPlanMode() {
+		return Decision{Tier: TierDeny, Reason: "plan mode denies mutating tools"}
 	}
 	if tier == TierAllowSession {
 		e.AllowSessionCall(call)

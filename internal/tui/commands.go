@@ -369,7 +369,7 @@ func init() {
 			},
 		},
 		{
-			Name: "subagents", Category: "Capabilities", Source: SourceBuiltin, Desc: "list subagent definitions",
+			Name: "subagents", Category: "Capabilities", Source: SourceBuiltin, Desc: "inspect live and completed subagent chats (ctrl+g)",
 			Usage: "/subagents", Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				if mc, ok := asModal(c); ok && p.Args == "" {

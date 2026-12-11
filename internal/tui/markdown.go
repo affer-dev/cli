@@ -204,17 +204,17 @@ func renderMarkdown(text string, t Theme, width int) string {
 }
 
 func renderCodeFence(out *[]string, lang string, codeLines []string, t Theme, width int) {
-	hdrText := "╭─ code"
+	hdrText := "┌─ code"
 	if lang != "" {
-		hdrText = "╭─ " + lang
+		hdrText = "┌─ " + lang
 	}
 	if t.NoColor {
 		*out = append(*out, "  "+hdrText)
 	} else {
 		if lang != "" {
-			*out = append(*out, "  "+t.Dim.Render("╭─ ")+t.Code.UnsetBackground().Bold(true).Render(lang))
+			*out = append(*out, "  "+t.Dim.Render("┌─ ")+t.Code.UnsetBackground().Bold(true).Render(lang))
 		} else {
-			*out = append(*out, "  "+t.Dim.Render("╭─ code"))
+			*out = append(*out, "  "+t.Dim.Render("┌─ code"))
 		}
 	}
 
@@ -243,7 +243,7 @@ func renderCodeFence(out *[]string, lang string, codeLines []string, t Theme, wi
 			*out = append(*out, "  "+bar+styled)
 		}
 	}
-	*out = append(*out, "  "+styleIfColored(t.Dim, t.NoColor, "╰─"))
+	*out = append(*out, "  "+styleIfColored(t.Dim, t.NoColor, "└─"))
 }
 
 func parseFenceOpen(trimmed string) (char byte, count int, lang string, ok bool) {
@@ -278,6 +278,47 @@ func isFenceClose(trimmed string, ch byte, minCount int) bool {
 		}
 	}
 	return true
+}
+
+// lastSafeMarkdownSplit returns the byte offset immediately after the last
+// blank line (LF or CRLF) in text that occurs outside any open fenced code
+// block, or -1 if no such boundary exists. Because renderMarkdown resets all
+// block state on a blank line outside a fence, splitting text at this offset
+// is guaranteed to render identically to rendering text in one pass.
+func lastSafeMarkdownSplit(text string) int {
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+	lastCut := -1
+
+	for pos := 0; pos < len(text); {
+		nl := strings.IndexByte(text[pos:], '\n')
+		var line string
+		var nextPos int
+		hasNL := nl >= 0
+		if hasNL {
+			line = text[pos : pos+nl]
+			nextPos = pos + nl + 1
+		} else {
+			line = text[pos:]
+			nextPos = len(text)
+		}
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if fc, fl, _, ok := parseFenceOpen(trimmed); ok {
+				inFence = true
+				fenceChar = fc
+				fenceLen = fl
+			} else if trimmed == "" && hasNL {
+				lastCut = nextPos
+			}
+		} else if isFenceClose(trimmed, fenceChar, fenceLen) {
+			inFence = false
+			fenceLen = 0
+		}
+		pos = nextPos
+	}
+	return lastCut
 }
 
 func parseHeading(trimmed string) (level int, body string, ok bool) {

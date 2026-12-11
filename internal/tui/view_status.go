@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/schema"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -21,9 +22,18 @@ func (m model) renderFooterPrefix() ([]string, string) {
 	footParts := []string{""}
 	animate := m.app.AnimationsEnabled()
 	statusLine := ""
-	if s := RenderStatusAnimated(m.app.VM, t, m.elapsed(), m.animFrame, animate); s != "" {
+	statusVM := m.app.VM
+	if running && statusVM != nil && statusVM.Status == "" {
+		fallback := *statusVM
+		fallback.Status = schema.PhaseThinking
+		statusVM = &fallback
+	}
+	if s := RenderStatusAnimated(statusVM, t, m.elapsed(), m.animFrame, animate); s != "" {
 		statusLine = ansi.Truncate(s, max(20, m.width), "…")
 		footParts = append(footParts, statusLine)
+	}
+	if m.clipboardPending {
+		footParts = append(footParts, t.Dim.Render("Reading clipboard…"))
 	}
 	if m.req != nil {
 		footParts = append(footParts, m.renderRequestPrompt())
@@ -33,7 +43,7 @@ func (m model) renderFooterPrefix() ([]string, string) {
 	}
 	if matches := m.completionMatches(); len(matches) > 0 {
 		m.clampSlashIdx(matches)
-		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
+		footParts = append(footParts, renderSlashPopupWithScroll(matches, m.slashIdx, m.slashScroll, m.width, t))
 	} else if m.hasNoSlashMatchPopup() {
 		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
 	}
@@ -89,10 +99,10 @@ func (m model) renderFooterComplete(prefixParts []string, maxScrollOff int) stri
 	case m.app.PricingUnknown():
 		// Rates unknown: say so once per session, then omit the field.
 		if m.app.consumeCostUnknownNotice() {
-			meter += " · cost unavailable"
+			meter += " │ cost unavailable"
 		}
 	default:
-		meter += fmt.Sprintf(" · $%.4f", cost)
+		meter += fmt.Sprintf(" │ $%.4f", cost)
 	}
 
 	pulse := -1.0
@@ -101,7 +111,7 @@ func (m model) renderFooterComplete(prefixParts []string, maxScrollOff int) stri
 	}
 	parts := make([]string, len(prefixParts), len(prefixParts)+1)
 	copy(parts, prefixParts)
-	parts = append(parts, renderComposerAnimated(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, scrollInfo, pulse))
+	parts = append(parts, renderComposerAnimatedWithHeight(m.app.Input, m.cursor, t, m.width, m.height, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter, scrollInfo, pulse))
 	return strings.Join(parts, "\n")
 }
 

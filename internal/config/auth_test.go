@@ -197,3 +197,42 @@ func TestLoadAuthRejectsSymlinkWithoutChmod(t *testing.T) {
 		t.Fatalf("symlink target mode mutated to %o, want 644", perm)
 	}
 }
+
+func TestResolveKeyConfigAPIKeyEnvExpansion(t *testing.T) {
+	cfg := NewDefault()
+	cfg.Providers = map[string]*ProviderConfig{
+		"freepi": {
+			Type:   ProviderOpenAICompatible,
+			APIKey: "${FREEPI_API_KEY}",
+		},
+		"literal-prov": {
+			Type:   ProviderOpenAICompatible,
+			APIKey: "sk-literal-value",
+		},
+	}
+
+	// Ensure preset/provider env vars don't shadow config.apiKey.
+	t.Setenv("AFFER_FREEPI_API_KEY", "")
+	t.Setenv("AFFER_LITERAL_PROV_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// 1. Unset ${VAR} returns empty result (not the literal "${FREEPI_API_KEY}").
+	t.Setenv("FREEPI_API_KEY", "")
+	r := ResolveKey("freepi", cfg, nil, "")
+	if r.Key != "" || r.Literal || r.Err != nil {
+		t.Fatalf("unset ${FREEPI_API_KEY}: got %+v, want empty ResolveResult", r)
+	}
+
+	// 2. Set ${VAR} expands to env value with Literal == false.
+	t.Setenv("FREEPI_API_KEY", "sk-freepi-secret")
+	r = ResolveKey("freepi", cfg, nil, "")
+	if r.Key != "sk-freepi-secret" || r.Literal || r.Err != nil {
+		t.Fatalf("set ${FREEPI_API_KEY}: got %+v, want Key=sk-freepi-secret Literal=false", r)
+	}
+
+	// 3. Literal key without ${VAR} still sets Literal == true.
+	r = ResolveKey("literal-prov", cfg, nil, "")
+	if r.Key != "sk-literal-value" || !r.Literal || r.Err != nil {
+		t.Fatalf("literal apiKey: got %+v, want Key=sk-literal-value Literal=true", r)
+	}
+}

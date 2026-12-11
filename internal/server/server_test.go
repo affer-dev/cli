@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -636,5 +637,246 @@ func TestEmptySessionsAndQueueReturnJSONArray(t *testing.T) {
 		if body := strings.TrimSpace(rec.Body.String()); body != "[]" {
 			t.Fatalf("GET /sessions/empty-q/queue empty body = %q, want %q", body, "[]")
 		}
+	}
+}
+
+type streamingCancelRunner struct {
+	canceledCh chan error
+	closeOnEnd bool
+	evs        chan schema.AgentEvent
+}
+
+func (r *streamingCancelRunner) RunSession(ctx context.Context, sessionID, prompt string) (<-chan schema.AgentEvent, error) {
+	ch := make(chan schema.AgentEvent, 2)
+	r.evs = ch
+	ch <- schema.AgentEvent{Type: "text_delta", SessionID: sessionID, Text: "chunk-1"}
+	go func() {
+		<-ctx.Done()
+		select {
+		case r.canceledCh <- ctx.Err():
+		default:
+		}
+		if r.closeOnEnd {
+			close(ch)
+		}
+	}()
+	return ch, nil
+}
+
+func TestServeContextCancelsActiveRunStreamImmediately(t *testing.T) {
+	runner := &streamingCancelRunner{
+		canceledCh: make(chan error, 1),
+		closeOnEnd: true,
+	}
+	tokenPath := filepath.Join(t.TempDir(), "server-token")
+	s := New(ServerDeps{Runner: runner, ProjectDir: "/proj", TokenPath: tokenPath})
+	tok, err := s.loadToken()
+	if err != nil {
+		t.Fatalf("loadToken: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- s.ServeContext(srvCtx, ln)
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+ln.Addr().String()+"/run",
+		strings.NewReader(`{"session_id":"s-shut","prompt":"stream"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /run failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// Read the first NDJSON event to guarantee /run is actively streaming.
+	sc := bufio.NewScanner(resp.Body)
+	if !sc.Scan() || !strings.Contains(sc.Text(), "chunk-1") {
+		t.Fatalf("expected initial chunk-1 event, got %q (err=%v)", sc.Text(), sc.Err())
+	}
+
+	cancelStart := time.Now()
+	srvCancel()
+
+	select {
+	case err := <-runner.canceledCh:
+		if err == nil {
+			t.Fatal("expected non-nil cancellation error on runner ctx")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runner ctx was not cancelled promptly on ServeContext shutdown")
+	}
+
+	select {
+	case err := <-serveErr:
+		elapsed := time.Since(cancelStart)
+		if err != nil {
+			t.Fatalf("ServeContext returned error: %v", err)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("ServeContext shutdown took %v, want < 1s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeContext did not return promptly after cancellation")
+	}
+}
+
+func TestHandleRunExitsPromptlyOnClientDisconnectWithStuckRunner(t *testing.T) {
+	runner := &streamingCancelRunner{
+		canceledCh: make(chan error, 1),
+		closeOnEnd: false, // simulate a runner that does not close evs immediately
+	}
+	t.Cleanup(func() {
+		if runner.evs != nil {
+			close(runner.evs)
+		}
+	})
+
+	tokenPath := filepath.Join(t.TempDir(), "server-token")
+	s := New(ServerDeps{Runner: runner, ProjectDir: "/proj", TokenPath: tokenPath})
+	tok, err := s.loadToken()
+	if err != nil {
+		t.Fatalf("loadToken: %v", err)
+	}
+
+	handlerDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		s.Handler().ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/run",
+		strings.NewReader(`{"session_id":"s-disc","prompt":"stream"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /run failed: %v", err)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	if !sc.Scan() || !strings.Contains(sc.Text(), "chunk-1") {
+		t.Fatalf("expected initial chunk-1 event, got %q (err=%v)", sc.Text(), sc.Err())
+	}
+
+	// Disconnect client mid-stream while runner keeps evs open.
+	discStart := time.Now()
+	reqCancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-handlerDone:
+		if elapsed := time.Since(discStart); elapsed >= 500*time.Millisecond {
+			t.Fatalf("handleRun took %v to exit after client disconnect, want < 500ms", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleRun stayed blocked on open evs channel after client disconnect")
+	}
+}
+
+func TestSameProjectDirCanonicalizesSymlinksAndRejectsOtherDir(t *testing.T) {
+	tmp := t.TempDir()
+	realProj := filepath.Join(tmp, "real-proj")
+	otherProj := filepath.Join(tmp, "other-proj")
+	if err := os.MkdirAll(realProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkProj := filepath.Join(tmp, "link-proj")
+	if err := os.Symlink(realProj, linkProj); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "s-real", ProjectDir: realProj, TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(&schema.Session{ID: "s-other", ProjectDir: otherProj, TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server scoped to the symlinked alias must allow the real-path session and forbid otherProj.
+	s, tok := newTestServer(t, &fakeAgent{}, st, linkProj)
+
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodGet, "/sessions/s-real", nil)
+	reqOK.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("GET /sessions/s-real via symlink ProjectDir = %d, want 200 (body=%s)", recOK.Code, recOK.Body.String())
+	}
+
+	recForb := httptest.NewRecorder()
+	reqForb := httptest.NewRequest(http.MethodGet, "/sessions/s-other", nil)
+	reqForb.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(recForb, reqForb)
+	if recForb.Code != http.StatusForbidden {
+		t.Fatalf("GET /sessions/s-other = %d, want 403 (body=%s)", recForb.Code, recForb.Body.String())
+	}
+}
+
+func TestHandleSessionSubDistinguishesNotFoundFromStoreError(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, tmp)
+
+	// Missing session ID returns 404 not_found.
+	rec404 := httptest.NewRecorder()
+	req404 := httptest.NewRequest(http.MethodGet, "/sessions/does-not-exist", nil)
+	req404.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec404, req404)
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("missing session status = %d, want 404 (body=%s)", rec404.Code, rec404.Body.String())
+	}
+	var errResp map[string]string
+	if err := json.Unmarshal(rec404.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp["error"] != "not_found" {
+		t.Fatalf("missing session error = %q, want not_found", errResp["error"])
+	}
+
+	// Closed store returns 500 session_lookup_failed instead of masking as 404.
+	_ = st.Close()
+	rec500 := httptest.NewRecorder()
+	req500 := httptest.NewRequest(http.MethodGet, "/sessions/does-not-exist", nil)
+	req500.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec500, req500)
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("closed store status = %d, want 500 (body=%s)", rec500.Code, rec500.Body.String())
+	}
+	errResp = nil
+	if err := json.Unmarshal(rec500.Body.Bytes(), &errResp); err != nil {
+		t.Fatal(err)
+	}
+	if errResp["error"] != "session_lookup_failed" {
+		t.Fatalf("closed store error = %q, want session_lookup_failed", errResp["error"])
 	}
 }

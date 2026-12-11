@@ -43,6 +43,7 @@ func Open(dbPath string) (*Store, error) {
 	for _, pragma := range []string{
 		`PRAGMA busy_timeout = 5000`,
 		`PRAGMA journal_mode = WAL`,
+		`PRAGMA synchronous = NORMAL`,
 		`PRAGMA foreign_keys = ON`,
 	} {
 		if _, err := db.Exec(pragma); err != nil {

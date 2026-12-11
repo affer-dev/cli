@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"math"
@@ -11,8 +12,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
@@ -30,22 +33,66 @@ type catalogFile struct {
 
 // LoadCatalog reads dataDir/model-catalog.json, returning nil when the file
 // is missing, corrupt or older than the 12h TTL.
+type cachedCatalogEntry struct {
+	modTimeNano int64
+	size        int64
+	sum         [32]byte
+	updatedAt   int64
+	prices      map[string]schema.ModelPrice
+}
+
+var (
+	catalogCacheMu sync.RWMutex
+	catalogCache   = map[string]cachedCatalogEntry{}
+)
+
+func cloneCatalogMap(src map[string]schema.ModelPrice) map[string]schema.ModelPrice {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]schema.ModelPrice, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 func LoadCatalog(dataDir string) map[string]schema.ModelPrice {
 	if dataDir == "" {
 		return nil
 	}
-	f, err := os.Open(filepath.Join(dataDir, "model-catalog.json"))
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	info, err := f.Stat()
+	catPath := filepath.Join(dataDir, "model-catalog.json")
+	info, err := os.Stat(catPath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCatalogBytes {
 		return nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxCatalogBytes+1))
-	if err != nil || int64(len(raw)) > maxCatalogBytes {
+	modNano := info.ModTime().UnixNano()
+	size := info.Size()
+
+	// Only trust (mtime, size) without re-reading once the file is older than
+	// coarse filesystem timestamp resolution (2s); for fresh writes, verify by
+	// content hash so same-millisecond, same-size overwrites never serve stale data.
+	canTrustStat := time.Since(info.ModTime()) >= 2*time.Second
+	catalogCacheMu.RLock()
+	hit, hasHit := catalogCache[catPath]
+	catalogCacheMu.RUnlock()
+	if hasHit && canTrustStat && hit.modTimeNano == modNano && hit.size == size {
+		if hit.updatedAt <= 0 || time.Since(time.Unix(hit.updatedAt, 0)) > catalogTTL {
+			return nil
+		}
+		return cloneCatalogMap(hit.prices)
+	}
+
+	raw, _, err := fsutil.ReadBoundedRegularFile(catPath, maxCatalogBytes)
+	if err != nil {
 		return nil
+	}
+	sum := sha256.Sum256(raw)
+	if hasHit && hit.sum == sum {
+		if hit.updatedAt <= 0 || time.Since(time.Unix(hit.updatedAt, 0)) > catalogTTL {
+			return nil
+		}
+		return cloneCatalogMap(hit.prices)
 	}
 	var cf catalogFile
 	if err := json.Unmarshal(raw, &cf); err != nil {
@@ -74,6 +121,15 @@ func LoadCatalog(dataDir string) map[string]schema.ModelPrice {
 			}
 		}
 	}
+	catalogCacheMu.Lock()
+	catalogCache[catPath] = cachedCatalogEntry{
+		modTimeNano: modNano,
+		size:        size,
+		sum:         sum,
+		updatedAt:   cf.UpdatedAt,
+		prices:      cloneCatalogMap(cf.Prices),
+	}
+	catalogCacheMu.Unlock()
 	return cf.Prices
 }
 
@@ -334,6 +390,9 @@ func EffectiveCatalog(dataDir string) map[string]schema.ModelPrice {
 // FetchCatalog queries the provider's /models endpoint to discover live models.
 // Non-fatal: returns nil on network/auth errors.
 func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.ModelPrice {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cfg.BaseURL == "" || cfg.Disabled {
 		return nil
 	}
@@ -349,7 +408,9 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 	if cfg.Type == "gemini" {
 		url += "?pageSize=100"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil
 	}
@@ -367,12 +428,14 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 	for key, value := range cfg.Headers {
 		req.Header.Set(key, value)
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := newHTTPClient().Do(req)
 	if err != nil {
 		return nil
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
@@ -381,8 +444,14 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 			ID                  string            `json:"id"`
 			Pricing             map[string]string `json:"pricing"`
 			ContextLength       int               `json:"context_length"`
-			SupportedParameters []string          `json:"supported_parameters"`
-			Capabilities        []string          `json:"capabilities"`
+			MaxOutputTokens     int               `json:"max_output_tokens"`
+			MaxCompletionTokens int               `json:"max_completion_tokens"`
+			MaxTokens           int               `json:"max_tokens"`
+			TopProvider         struct {
+				MaxCompletionTokens int `json:"max_completion_tokens"`
+			} `json:"top_provider"`
+			SupportedParameters []string `json:"supported_parameters"`
+			Capabilities        []string `json:"capabilities"`
 			Architecture        struct {
 				InputModalities []string `json:"input_modalities"`
 			} `json:"architecture"`
@@ -430,6 +499,15 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 		addKnownSnapshot(m.ID)
 		ref := provider + "/" + m.ID
 		price := schema.ModelPrice{PricingUnknown: !localOrFreeModel(ref), ContextWindow: m.ContextLength}
+		for _, candidate := range []int{m.MaxOutputTokens, m.MaxCompletionTokens, m.MaxTokens, m.TopProvider.MaxCompletionTokens} {
+			if candidate > 0 {
+				if candidate > 65536 {
+					candidate = 65536
+				}
+				price.DefaultMaxTokens = candidate
+				break
+			}
+		}
 		if prompt, ok := m.Pricing["prompt"]; ok {
 			input, inputOK := catalogRate(prompt)
 			output, outputOK := catalogRate(m.Pricing["completion"])
@@ -463,6 +541,9 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 		} else {
 			out[ref] = price
 		}
+		if userCfg, ok := cfg.Models[m.ID]; ok {
+			out[ref] = mergeModelPrice(out[ref], userCfg)
+		}
 	}
 	for _, m := range body.Models {
 		id := strings.TrimPrefix(m.Name, "models/")
@@ -494,6 +575,9 @@ func FetchCatalog(ctx context.Context, cfg ProviderConfig) map[string]schema.Mod
 			out[ref] = mergeModelPrice(base, price)
 		} else {
 			out[ref] = price
+		}
+		if userCfg, ok := cfg.Models[id]; ok {
+			out[ref] = mergeModelPrice(out[ref], userCfg)
 		}
 	}
 	return out

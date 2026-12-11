@@ -332,3 +332,88 @@ func TestReadSSEStreamZeroTimeoutsDisableExpiration(t *testing.T) {
 		}
 	})
 }
+
+func TestSSEReaderBufferReuseAndOversizedRelease(t *testing.T) {
+	hugePayload := strings.Repeat("x", sseReuseCap+8192)
+	stream := strings.Join([]string{
+		"\xef\xbb\xbf: keepalive",
+		"",
+		"data: first\r",
+		"data: line2\r",
+		"\r",
+		"data: " + hugePayload,
+		"",
+		"data: small-after-huge",
+		"",
+	}, "\n")
+
+	sr := newSSEReader(strings.NewReader(stream))
+
+	// 1. Comment event
+	p, c, err := sr.nextEvent()
+	if err != nil || p != "" || c != "keepalive" {
+		t.Fatalf("event 1 = (%q, %q, %v), want (\"\", \"keepalive\", nil)", p, c, err)
+	}
+
+	// 2. Multi-line CRLF event
+	p, c, err = sr.nextEvent()
+	if err != nil || p != "first\nline2" || c != "" {
+		t.Fatalf("event 2 = (%q, %q, %v), want (\"first\\nline2\", \"\", nil)", p, c, err)
+	}
+
+	// 3. Oversized (>64KB) event must succeed and release oversized backing buffers
+	p, c, err = sr.nextEvent()
+	if err != nil || p != hugePayload || c != "" {
+		t.Fatalf("event 3 err=%v len=%d want len=%d", err, len(p), len(hugePayload))
+	}
+	if sr.eventBuf.Cap() > sseReuseCap {
+		t.Fatalf("eventBuf.Cap() = %d after oversized event, want <= %d", sr.eventBuf.Cap(), sseReuseCap)
+	}
+	if cap(sr.lineBuf) > sseReuseCap {
+		t.Fatalf("cap(lineBuf) = %d after oversized event, want <= %d", cap(sr.lineBuf), sseReuseCap)
+	}
+
+	// 4. Subsequent normal event still parses cleanly
+	p, c, err = sr.nextEvent()
+	if err != nil || p != "small-after-huge" || c != "" {
+		t.Fatalf("event 4 = (%q, %q, %v), want (\"small-after-huge\", \"\", nil)", p, c, err)
+	}
+
+	// 5. Clean EOF
+	if _, _, err := sr.nextEvent(); err != io.EOF {
+		t.Fatalf("expected io.EOF, got %v", err)
+	}
+
+	// 6. Over-limit line still errors cleanly
+	over := "data: " + strings.Repeat("a", sseMaxEvent+16) + "\n\n"
+	srOver := newSSEReader(strings.NewReader(over))
+	if _, _, err := srOver.nextEvent(); err == nil {
+		t.Fatalf("expected error for line exceeding sseMaxEvent")
+	}
+}
+
+func BenchmarkSSEReaderNextEvent(b *testing.B) {
+	var sb strings.Builder
+	const eventsPerStream = 200
+	for i := 0; i < eventsPerStream; i++ {
+		sb.WriteString(`data: {"id":"chatcmpl-123","choices":[{"index":0,"delta":{"content":"token "}}]}`)
+		sb.WriteString("\n\n")
+	}
+	raw := sb.String()
+	reader := strings.NewReader(raw)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		reader.Reset(raw)
+		sr := newSSEReader(reader)
+		for {
+			_, _, err := sr.nextEvent()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

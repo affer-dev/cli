@@ -249,3 +249,96 @@ func TestLedgerConcurrentAppendsAndCheckpointing(t *testing.T) {
 		t.Fatalf("expected %d projected session items, got %d", n, len(items.Items))
 	}
 }
+
+func TestOpenSetsWALSynchronousNormalAndBatchedLedgerMatchesRollout(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := Open(filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var syncMode int
+	if err := st.DB().QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("query PRAGMA synchronous: %v", err)
+	}
+	if syncMode != 1 {
+		t.Fatalf("PRAGMA synchronous = %d, want 1 (NORMAL)", syncMode)
+	}
+
+	sess, err := st.CreateSession(&schema.Session{
+		ID:         "sess_batch_ledger",
+		Title:      "batch ledger",
+		ProjectDir: dataDir,
+		Model:      "test/model",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := &schema.Message{
+		ID:        "msg_multi",
+		SessionID: sess.ID,
+		Role:      schema.RoleAssistant,
+		Parts: []schema.Part{
+			{ID: "p1", Type: schema.PartText, Text: "Checking files."},
+			{ID: "p2", Type: schema.PartToolCall, CallID: "c1", Tool: "read", Args: map[string]any{"path": "a.go"}},
+			{ID: "p3", Type: schema.PartToolCall, CallID: "c2", Tool: "grep", Args: map[string]any{"pattern": "foo"}},
+			{ID: "p4", Type: schema.PartFinish, Reason: schema.FinishToolUse},
+		},
+	}
+	if err := st.AppendMessage(msg); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	recs, endOff, nextOrd, err := rollout.ReadFromOffset(sess.RolloutPath, 0, 0)
+	if err != nil {
+		t.Fatalf("ReadFromOffset: %v", err)
+	}
+	var respCount int
+	for _, r := range recs {
+		if r.Type == rollout.TypeResponseItem {
+			respCount++
+		}
+	}
+	if respCount != 4 {
+		t.Fatalf("rollout response_item count = %d, want 4", respCount)
+	}
+	if endOff <= 0 || nextOrd < 4 {
+		t.Fatalf("unexpected rollout cursor: endOff=%d nextOrd=%d", endOff, nextOrd)
+	}
+}
+
+func BenchmarkAppendMessageLedger(b *testing.B) {
+	dataDir := b.TempDir()
+	st, err := Open(filepath.Join(dataDir, "state.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	sess, err := st.CreateSession(&schema.Session{
+		ID:         "sess_bench_ledger",
+		Title:      "bench ledger",
+		ProjectDir: dataDir,
+		Model:      "test/model",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		msg := &schema.Message{
+			ID:        fmt.Sprintf("m_%d", i),
+			SessionID: sess.ID,
+			Role:      schema.RoleAssistant,
+			Parts: []schema.Part{
+				{ID: fmt.Sprintf("p1_%d", i), Type: schema.PartText, Text: "step"},
+				{ID: fmt.Sprintf("p2_%d", i), Type: schema.PartToolCall, CallID: fmt.Sprintf("c1_%d", i), Tool: "read"},
+				{ID: fmt.Sprintf("p3_%d", i), Type: schema.PartFinish, Reason: schema.FinishToolUse},
+			},
+		}
+		if err := st.AppendMessage(msg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

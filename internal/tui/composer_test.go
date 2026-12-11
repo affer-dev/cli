@@ -1,12 +1,15 @@
 package tui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/affer-dev/affer/internal/permissions"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 func TestMoveInputVerticalUnicodeSoftWrapAndClamp(t *testing.T) {
@@ -185,5 +188,89 @@ func TestFileMatchesDeniedDirBlockedBeforeOpen(t *testing.T) {
 
 	if matches := m.fileMatches(); len(matches) != 0 {
 		t.Fatalf("expected denied directory to return no matches, got %+v", matches)
+	}
+}
+
+func TestCompletionMatchesCacheHitNavigationAndInvalidation(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"alpha.go", "amber.go", "beta.go"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app := &App{Root: root, VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.width = 100
+	m.height = 24
+	m.app.Input = "@a"
+	m.cursor = len([]rune(m.app.Input))
+
+	// First call scans the directory once.
+	m1 := m.completionMatches()
+	if len(m1) != 2 {
+		t.Fatalf("expected 2 matches for @a, got %d: %+v", len(m1), m1)
+	}
+	if m.completionCache.dirScans != 1 {
+		t.Fatalf("dirScans after first call = %d, want 1", m.completionCache.dirScans)
+	}
+
+	// Repeated calls with unchanged input/cursor reuse cached results without re-scanning.
+	m2 := m.completionMatches()
+	if len(m2) != 2 || m.completionCache.dirScans != 1 {
+		t.Fatalf("expected cache hit on repeated call, len=%d dirScans=%d", len(m2), m.completionCache.dirScans)
+	}
+
+	// Navigating popup with Down/Up must not re-scan the directory.
+	nextM, _ := m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m = nextM.(model)
+	nextM, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	m = nextM.(model)
+	if m.completionCache.dirScans != 1 {
+		t.Fatalf("expected zero re-scans during popup Up/Down navigation, got dirScans=%d", m.completionCache.dirScans)
+	}
+
+	// Changing input invalidates cache and re-scans.
+	m.app.Input = "@al"
+	m.cursor = len([]rune(m.app.Input))
+	m3 := m.completionMatches()
+	if len(m3) != 1 || m3[0].Name != "@alpha.go" || m.completionCache.dirScans != 2 {
+		t.Fatalf("input change did not invalidate cache: matches=%+v dirScans=%d", m3, m.completionCache.dirScans)
+	}
+
+	// Adding a new matching file to the directory updates mtime/size and invalidates cache.
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(root, "alpine.go"), []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m4 := m.completionMatches()
+	if len(m4) != 2 || m.completionCache.dirScans != 3 {
+		t.Fatalf("adding file did not invalidate cache: matches=%+v dirScans=%d", m4, m.completionCache.dirScans)
+	}
+}
+
+func BenchmarkCompletionMatchesPopupNav(b *testing.B) {
+	root := b.TempDir()
+	for i := 0; i < 200; i++ {
+		name := fmt.Sprintf("file_%03d.go", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte("package p\n"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	app := &App{Root: root, VM: NewViewModel(), Theme: GetTheme("affer")}
+	m := newModel(app)
+	m.app.Input = "@file_"
+	m.cursor = len([]rune(m.app.Input))
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for step := 0; step < 100; step++ {
+			matches := m.completionMatches()
+			if len(matches) == 0 {
+				b.Fatal("expected matches")
+			}
+			m.slashIdx = (m.slashIdx + 1) % len(matches)
+		}
 	}
 }

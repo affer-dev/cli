@@ -276,3 +276,99 @@ func TestConcurrentInstallIDAtomicNoTempLeftovers(t *testing.T) {
 		}
 	}
 }
+
+func TestSummarizeProviderAndModelFiltersExcludeUnmatchedAndNonModelEvents(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "events.jsonl")
+
+	exit0 := 0
+	events := []Event{
+		{Type: EventCLICommand, Timestamp: 1000, Command: "tui", ExitCode: &exit0, Headless: false},
+		{Type: EventCLICommand, Timestamp: 1001, Command: "run", ExitCode: &exit0, Headless: true},
+		{Type: EventSlashCommand, Timestamp: 1002, SlashCommand: "/diff"},
+		{Type: EventFailureSignal, Timestamp: 1003, FailureClass: "no_provider_sig", Tool: "bash"},
+		{Type: EventFailureSignal, Timestamp: 1004, FailureClass: "family_only_sig", ModelFamily: "gemini-3", Tool: "read"},
+		{Type: EventProviderCall, Timestamp: 1005, Provider: "gemini", ModelID: "gemini-3.8-flash", HTTPStatus: 200, LatencyMs: 120},
+		{Type: EventTurnUsage, Timestamp: 1006, Provider: "gemini", ModelID: "gemini-3.8-flash", InputTokens: 500, OutputTokens: 100, CostUSD: 0.01},
+		{Type: EventProviderCall, Timestamp: 1007, Provider: "anthropic", ModelID: "claude-sonnet-5-5", HTTPStatus: 200, LatencyMs: 220},
+		{Type: EventTurnUsage, Timestamp: 1008, Provider: "anthropic", ModelID: "claude-sonnet-5-5", InputTokens: 800, OutputTokens: 200, CostUSD: 0.02},
+	}
+
+	var b strings.Builder
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Provider filter must exclude CLI, slash, provider-less failure signals, and other providers.
+	repProv, err := Summarize(path, StatsOptions{Provider: "gemini"})
+	if err != nil {
+		t.Fatalf("Summarize(provider=gemini): %v", err)
+	}
+	if repProv.TotalEvents != 2 {
+		t.Fatalf("provider filter TotalEvents = %d, want 2", repProv.TotalEvents)
+	}
+	if len(repProv.CLICommands) != 0 || len(repProv.SlashCommands) != 0 || repProv.HeadlessRuns != 0 || repProv.InteractiveRuns != 0 || len(repProv.Hotspots) != 0 {
+		t.Fatalf("provider filter leaked non-provider events: cli=%+v slash=%+v headless=%d interactive=%d hotspots=%+v",
+			repProv.CLICommands, repProv.SlashCommands, repProv.HeadlessRuns, repProv.InteractiveRuns, repProv.Hotspots)
+	}
+	if len(repProv.Providers) != 1 || repProv.Providers[0].Provider != "gemini" || repProv.TotalTurns != 1 {
+		t.Fatalf("unexpected provider filter report: %+v", repProv)
+	}
+
+	// 2. Model filter must exclude CLI, slash, and other-model events, while matching ModelID or ModelFamily.
+	repModel, err := Summarize(path, StatsOptions{Model: "gemini"})
+	if err != nil {
+		t.Fatalf("Summarize(model=gemini): %v", err)
+	}
+	// Expects: family_only_sig (ModelFamily=gemini-3) + gemini ProviderCall + gemini TurnUsage = 3.
+	if repModel.TotalEvents != 3 {
+		t.Fatalf("model filter TotalEvents = %d, want 3", repModel.TotalEvents)
+	}
+	if len(repModel.CLICommands) != 0 || len(repModel.SlashCommands) != 0 || repModel.HeadlessRuns != 0 || repModel.InteractiveRuns != 0 {
+		t.Fatalf("model filter leaked CLI/slash events: cli=%+v slash=%+v headless=%d interactive=%d",
+			repModel.CLICommands, repModel.SlashCommands, repModel.HeadlessRuns, repModel.InteractiveRuns)
+	}
+	if len(repModel.ByModel) != 1 || repModel.ByModel[0].Model != "gemini/gemini-3.8-flash" || repModel.TotalSignals != 1 {
+		t.Fatalf("unexpected model filter report: models=%+v signals=%d", repModel.ByModel, repModel.TotalSignals)
+	}
+}
+
+func TestReadEventsSkipsOversizedAndMalformedLines(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "events.jsonl")
+
+	ev1, _ := json.Marshal(Event{Type: EventCLICommand, Timestamp: 100, Command: "first"})
+	ev2, _ := json.Marshal(Event{Type: EventCLICommand, Timestamp: 200, Command: "second"})
+	oversized := `{"type":"cli_command","command":"` + strings.Repeat("x", maxTelemetryLineBytes+1024) + `"}`
+	malformed := `{"type":"cli_command", broken json`
+
+	var content strings.Builder
+	content.Write(ev1)
+	content.WriteByte('\n')
+	content.WriteString(malformed)
+	content.WriteByte('\n')
+	content.WriteString(oversized)
+	content.WriteByte('\n')
+	content.Write(ev2)
+	content.WriteByte('\n')
+
+	if err := os.WriteFile(path, []byte(content.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ReadEvents(path)
+	if err != nil {
+		t.Fatalf("ReadEvents failed on oversized/malformed lines: %v", err)
+	}
+	if len(got) != 2 || got[0].Command != "first" || got[1].Command != "second" {
+		t.Fatalf("ReadEvents = %+v, want [first, second]", got)
+	}
+}

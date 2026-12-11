@@ -11,7 +11,44 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/affer-dev/affer/internal/fsutil"
 )
+
+const (
+	maxGitMetaBytes    = 64 << 10
+	maxPackedRefsBytes = 8 << 20
+	maxGoModBytes      = 1 << 20
+	maxIndexSourceFile = 512 << 10
+)
+
+func readBoundedRegularFile(filePath string, maxBytes int64) ([]byte, error) {
+	b, _, err := fsutil.ReadBoundedRegularFile(filePath, maxBytes)
+	return b, err
+}
+
+func resolveContainedRefPath(baseDir, ref string) (string, bool) {
+	if baseDir == "" || ref == "" || strings.ContainsRune(ref, 0) {
+		return "", false
+	}
+	if strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, `\`) {
+		return "", false
+	}
+	if len(ref) >= 2 && ref[1] == ':' && ((ref[0] >= 'a' && ref[0] <= 'z') || (ref[0] >= 'A' && ref[0] <= 'Z')) {
+		return "", false
+	}
+	relPath := filepath.FromSlash(ref)
+	if filepath.IsAbs(relPath) {
+		return "", false
+	}
+	cleanBase := filepath.Clean(baseDir)
+	joined := filepath.Clean(filepath.Join(cleanBase, relPath))
+	rel, err := filepath.Rel(cleanBase, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return joined, true
+}
 
 // findGitDir locates the .git directory for root by walking upward,
 // resolving .git worktree/submodule pointer files without spawning git.
@@ -24,7 +61,7 @@ func findGitDir(root string) string {
 			if info.IsDir() {
 				return dotGit
 			}
-			data, rerr := os.ReadFile(dotGit)
+			data, rerr := readBoundedRegularFile(dotGit, maxGitMetaBytes)
 			if rerr == nil {
 				line := strings.TrimSpace(string(data))
 				if strings.HasPrefix(line, "gitdir:") {
@@ -45,7 +82,7 @@ func findGitDir(root string) string {
 }
 
 func resolveGitCommonDir(gitDir string) string {
-	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	data, err := readBoundedRegularFile(filepath.Join(gitDir, "commondir"), maxGitMetaBytes)
 	if err != nil {
 		return gitDir
 	}
@@ -60,7 +97,7 @@ func resolveGitCommonDir(gitDir string) string {
 }
 
 func readPackedRef(gitDir, ref string) string {
-	data, err := os.ReadFile(filepath.Join(gitDir, "packed-refs"))
+	data, err := readBoundedRegularFile(filepath.Join(gitDir, "packed-refs"), maxPackedRefsBytes)
 	if err != nil {
 		return ""
 	}
@@ -84,7 +121,7 @@ func readGitHead(_ context.Context, root string) string {
 	if gitDir == "" {
 		return ""
 	}
-	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	data, err := readBoundedRegularFile(filepath.Join(gitDir, "HEAD"), maxGitMetaBytes)
 	if err != nil {
 		return ""
 	}
@@ -99,14 +136,17 @@ func readGitHead(_ context.Context, root string) string {
 	if ref == "" {
 		return ""
 	}
-	refRel := filepath.FromSlash(ref)
-	if b, err := os.ReadFile(filepath.Join(gitDir, refRel)); err == nil {
-		return strings.TrimSpace(string(b))
+	if refPath, ok := resolveContainedRefPath(gitDir, ref); ok {
+		if b, err := readBoundedRegularFile(refPath, maxGitMetaBytes); err == nil {
+			return strings.TrimSpace(string(b))
+		}
 	}
 	commonDir := resolveGitCommonDir(gitDir)
 	if commonDir != gitDir {
-		if b, err := os.ReadFile(filepath.Join(commonDir, refRel)); err == nil {
-			return strings.TrimSpace(string(b))
+		if refPath, ok := resolveContainedRefPath(commonDir, ref); ok {
+			if b, err := readBoundedRegularFile(refPath, maxGitMetaBytes); err == nil {
+				return strings.TrimSpace(string(b))
+			}
 		}
 	}
 	if sha := readPackedRef(gitDir, ref); sha != "" {
@@ -119,6 +159,9 @@ func readGitHead(_ context.Context, root string) string {
 }
 
 func readGitChurn(ctx context.Context, root string) map[string]int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	churn := map[string]int{}
 	gctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -172,7 +215,7 @@ func normalizeGitNumstatPath(raw string) string {
 }
 
 func readGoModulePath(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	data, err := readBoundedRegularFile(filepath.Join(root, "go.mod"), maxGoModBytes)
 	if err != nil {
 		return ""
 	}

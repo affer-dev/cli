@@ -37,6 +37,8 @@ type execResult struct {
 	finishPermDenied bool
 	failClass        string
 	failSig          string
+	verifyGen        uint64
+	verifyHashes     map[string][32]byte
 }
 
 var parallelReadTools = map[string]bool{"read": true, "glob": true, "grep": true, "ls": true, "repomap": true}
@@ -70,8 +72,30 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 	var rparts, attachParts []schema.Part
 	var hookNotes []string
 	allDenied := len(results) > 0
-	for _, r := range results {
+	hasActionTool := false
+	for i, r := range results {
+		if isFileMutatingTool(r.tool) || isVerificationShellTool(r.tool) {
+			hasActionTool = true
+		}
 		st.turnToolCalls++
+		if !r.isError {
+			if isFileMutatingTool(r.tool) && i < len(calls) {
+				if argsMap, ok := calls[i].Args.(map[string]any); ok {
+					edited, deleted := mutatedPathsFromToolArgs(r.tool, argsMap, opts.ProjectDir)
+					for _, p := range deleted {
+						st.removeEditedFile(p)
+					}
+					for _, p := range edited {
+						st.recordEditedFile(p)
+					}
+				}
+			} else if isVerificationShellTool(r.tool) {
+				if !st.markVerifiedIfFresh(opts.ProjectDir, r.verifyGen, r.verifyHashes) {
+					r.output = strings.TrimRight(r.output, "\n") + "\n[stale verification]: edited files changed while this command was running; re-run verification against the current files."
+					results[i].output = r.output
+				}
+			}
+		}
 		if r.isError {
 			st.turnToolErrors++
 			if r.failClass != "" {
@@ -127,6 +151,11 @@ func (a *Agent) runToolRound(ctx context.Context, st *sessionRunState, calls []s
 	}
 	if len(results) == 0 {
 		allDenied = false
+	} else if hasActionTool {
+		st.readOnlyStreak = 0
+		st.scopeGuardFired = false
+	} else {
+		st.readOnlyStreak++
 	}
 	resMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: rparts}
 	if err := store.AppendMessage(resMsg); err != nil {
@@ -269,14 +298,46 @@ func (a *Agent) isPlanMode() bool {
 }
 
 func (a *Agent) toolDefs() []ai.ToolDef {
-	planMode := a.isPlanMode()
-	hasDeferred := len(a.opts.Registry.DeferredDefs()) > 0
+	a.mu.Lock()
+	opts := a.opts
+	a.mu.Unlock()
+
+	planMode := opts.Perm != nil && opts.Perm.IsPlanMode()
+	hasDeferred := len(opts.Registry.DeferredDefs()) > 0
+	hasAsk := opts.Hooks.Ask != nil
+	hasDiagnostics := opts.Hooks.Diagnostics != nil
+	hasTask := !opts.IsSubagent && (opts.Hooks.Task != nil || opts.Hooks.TaskWithParent != nil || opts.Hooks.TaskWithContext != nil)
+	hasSkills := len(opts.Skills) > 0
+
 	var out []ai.ToolDef
-	for _, d := range a.opts.Registry.Defs() {
-		if d.Name == "tool_search" && !hasDeferred {
-			continue
+	for _, d := range opts.Registry.Defs() {
+		switch d.Name {
+		case "tool_search":
+			if !hasDeferred {
+				continue
+			}
+		case "ask":
+			if !hasAsk {
+				continue
+			}
+		case "diagnostics":
+			if !hasDiagnostics {
+				continue
+			}
+		case "task":
+			if !hasTask {
+				continue
+			}
+		case "skill":
+			if !hasSkills {
+				continue
+			}
+		case "fetch", "web_search":
+			if opts.Offline {
+				continue
+			}
 		}
-		if !a.isToolAllowed(d.Name) {
+		if !toolAllowed(opts.SessionAllowedTools, d.Name) {
 			continue
 		}
 		if planMode && !permissions.IsReadOnly(d.Name) {
@@ -286,6 +347,18 @@ func (a *Agent) toolDefs() []ai.ToolDef {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+func toolAllowed(allowed []string, name string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, t := range allowed {
+		if t == name {
+			return true
+		}
+	}
+	return false
 }
 
 func deferredToolIndex(deferred []tools.Def) string {
@@ -314,34 +387,45 @@ func deferredToolIndex(deferred []tools.Def) string {
 	return "Deferred tools (call tool_search to load full schemas before use): " + strings.Join(parts, "; ")
 }
 
-// executeCalls runs one round of tool calls, parallelizing read-only
-// batches (cap 4) and task batches (cap 3), running everything else
-// sequentially.
+// executeCalls runs one round of tool calls, partitioning calls into maximal
+// contiguous runs: read-only runs (cap 4) and task runs (cap 3) execute
+// concurrently when length > 1, while mutating/shell or singleton calls act
+// as strict sequential ordering barriers.
 func (a *Agent) executeCalls(ctx context.Context, st *sessionRunState, calls []schema.ToolCallData) []execResult {
 	if a.opts.Perm != nil {
 		st.tctx.SetAdditionalDirs(a.opts.Perm.AdditionalDirsList())
 	}
 
-	allRead := len(calls) > 0
-	allTask := len(calls) > 0
-	for _, c := range calls {
-		if !parallelReadTools[c.Tool] {
-			allRead = false
-		}
-		if c.Tool != "task" {
-			allTask = false
-		}
-	}
-
 	results := make([]execResult, len(calls))
-	if allRead && len(calls) > 1 {
-		a.executeBatch(ctx, st, calls, results, 4)
-	} else if allTask && len(calls) > 1 {
-		a.executeBatch(ctx, st, calls, results, 3)
-	} else {
-		for i := range calls {
-			results[i] = a.executeOne(ctx, st, calls[i])
+	for i := 0; i < len(calls); {
+		if parallelReadTools[calls[i].Tool] {
+			j := i + 1
+			for j < len(calls) && parallelReadTools[calls[j].Tool] {
+				j++
+			}
+			if j-i > 1 {
+				a.executeBatch(ctx, st, calls[i:j], results[i:j], 4)
+			} else {
+				results[i] = a.executeOne(ctx, st, calls[i])
+			}
+			i = j
+			continue
 		}
+		if calls[i].Tool == "task" {
+			j := i + 1
+			for j < len(calls) && calls[j].Tool == "task" {
+				j++
+			}
+			if j-i > 1 {
+				a.executeBatch(ctx, st, calls[i:j], results[i:j], 3)
+			} else {
+				results[i] = a.executeOne(ctx, st, calls[i])
+			}
+			i = j
+			continue
+		}
+		results[i] = a.executeOne(ctx, st, calls[i])
+		i++
 	}
 	return results
 }
@@ -431,6 +515,17 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 		allowedPaths = d.AllowedPaths
 	}
 
+	if a.opts.Perm != nil && a.isPlanMode() && !permissions.IsReadOnly(call.Tool) {
+		out := "[permission denied]: plan mode denies mutating tools"
+		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
+		return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: out, isError: true, denied: true, finishPermDenied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
+	}
+
+	var verifyGen uint64
+	var verifyHashes map[string][32]byte
+	if isVerificationShellTool(call.Tool) {
+		verifyGen, verifyHashes = st.verificationSnapshot(a.opts.ProjectDir)
+	}
 	res := a.runTool(ctx, tctx, call, allowedPaths)
 	if !permissions.IsReadOnly(call.Tool) {
 		harness.InvalidateGitStatusCache(a.opts.ProjectDir)
@@ -459,7 +554,7 @@ func (a *Agent) executeOne(ctx context.Context, st *sessionRunState, call schema
 			failSig = res.Output
 		}
 	}
-	return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes}
+	return execResult{callID: call.CallID, tool: call.Tool, canonicalArgs: canonArgs, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes, verifyGen: verifyGen, verifyHashes: verifyHashes}
 }
 
 func appendNote(notes []string, note string) []string {
@@ -499,7 +594,7 @@ func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.To
 			a.touchFile(tctx.SessionID, p)
 		}
 	}
-	return a.opts.Registry.RunWithAllowedPaths(tctx, call.Tool, raw, allowedPaths)
+	return a.opts.Registry.RunWithCall(tctx, call.CallID, call.Tool, raw, allowedPaths)
 }
 
 const (
@@ -572,4 +667,60 @@ func enforceRoundToolBudget(results []execResult, contextWindow int, outputDir s
 	for _, idx := range remaining {
 		results[idx].output = tools.CapToolOutput(outputDir, results[idx].tool, results[idx].output, capPerItem)
 	}
+}
+
+func resolveMutatedPath(rawPath, projectDir string) string {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return ""
+	}
+	if !filepath.IsAbs(rawPath) && projectDir != "" {
+		return filepath.Join(projectDir, rawPath)
+	}
+	return rawPath
+}
+
+func mutatedPathsFromToolArgs(tool string, args map[string]any, projectDir string) (edited, deleted []string) {
+	if args == nil {
+		return nil, nil
+	}
+	if tool == "patch" {
+		patchText, _ := args["patch_text"].(string)
+		if strings.TrimSpace(patchText) == "" {
+			patchText, _ = args["patch"].(string)
+		}
+		ops, err := tools.ParsePatchText(patchText)
+		if err != nil {
+			return nil, nil
+		}
+		for _, op := range ops {
+			switch op.Kind {
+			case "delete":
+				if p := resolveMutatedPath(op.Path, projectDir); p != "" {
+					deleted = append(deleted, p)
+				}
+			case "add", "update", "move":
+				if op.MoveTo != "" {
+					if oldP := resolveMutatedPath(op.Path, projectDir); oldP != "" {
+						deleted = append(deleted, oldP)
+					}
+					if newP := resolveMutatedPath(op.MoveTo, projectDir); newP != "" {
+						edited = append(edited, newP)
+					}
+				} else if p := resolveMutatedPath(op.Path, projectDir); p != "" {
+					edited = append(edited, p)
+				}
+			}
+		}
+		return edited, deleted
+	}
+	for _, key := range []string{"path", "file_path"} {
+		if rawPath, ok := args[key].(string); ok && strings.TrimSpace(rawPath) != "" {
+			if p := resolveMutatedPath(rawPath, projectDir); p != "" {
+				edited = append(edited, p)
+			}
+			break
+		}
+	}
+	return edited, deleted
 }

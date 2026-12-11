@@ -3,11 +3,12 @@
 package skills
 
 import (
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/affer-dev/affer/internal/fsutil"
 )
 
 const (
@@ -147,17 +148,8 @@ func Find(list []Skill, name string) (Skill, bool) {
 }
 
 func parseSkillFile(root, path, source string) (Skill, bool) {
-	f, err := os.Open(path)
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxSkillFileBytes)
 	if err != nil {
-		return Skill{}, false
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() || info.Size() > maxSkillFileBytes {
-		return Skill{}, false
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSkillFileBytes+1))
-	if err != nil || len(data) > maxSkillFileBytes {
 		return Skill{}, false
 	}
 	dir := filepath.Dir(path)

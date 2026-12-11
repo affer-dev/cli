@@ -8,8 +8,10 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/affer-dev/affer/internal/commands"
+	"github.com/affer-dev/affer/internal/fsutil"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -26,11 +28,15 @@ func (m *model) setInput(s string, cursor int) {
 	if m.app.Input != s {
 		m.slashDismissed = false
 		m.slashIdx = 0
+		m.slashScroll = 0
 	}
 	m.verticalInput = false
 	m.inputColumn = 0
 	m.app.Input = s
 	m.cursor = cursor
+	if s == "" {
+		m.clearPastedBlocks()
+	}
 }
 
 func (m model) executeSlash(text string) (tea.Model, tea.Cmd) {
@@ -87,6 +93,10 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		m.queueClamp()
 		return m, diffCmd(m.app)
 	}
+	if p.Name == "subagents" {
+		m.openSubagentsModal()
+		return m, nil
+	}
 
 	m.app.mu.Lock()
 	prevSession := m.app.sessionID
@@ -115,6 +125,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		m.renderCache = NewRenderCache()
 		m.scrollOffset = 0
 		m.scrollPinned = false
+		m.clearPastedBlocks()
 	}
 
 	if exiting {
@@ -126,7 +137,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		if seed == "" && strings.TrimSpace(prevDraft) != "" && ParseInput(prevDraft).Name != "editor" {
 			seed = prevDraft
 		}
-		return m, openExternalEditorCmd(seed)
+		return m, openExternalEditorCmd(m.expandPastedBlocks(seed))
 	}
 	if !m.app.VimMode() {
 		m.vimNormal = false
@@ -185,7 +196,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 }
 
 func (m *model) queueCurrentInput() {
-	raw := strings.TrimSpace(m.app.Input)
+	raw := strings.TrimSpace(m.expandPastedBlocks(m.app.Input))
 	if raw == "" {
 		return
 	}
@@ -260,7 +271,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.app.Input != "" {
-			m.addHistory(m.app.Input)
+			m.addHistory(m.expandPastedBlocks(m.app.Input))
 			m.setInput("", 0)
 			m.confirm = false
 			return m, nil
@@ -345,35 +356,21 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		next := m.app.CyclePermMode()
 		m.app.Print("permission mode: " + ModeLabel(next))
 		return m, nil
+	case "ctrl+g":
+		m.openSubagentsModal()
+		return m, nil
 	case "ctrl+o":
 		vm := m.app.VM
-		hasCollapsible := false
-		expand := false
+		vm.ExpandedAll = !vm.ExpandedAll
 		for _, mm := range vm.Messages {
 			if mm.Thinking != nil {
-				hasCollapsible = true
-				if !mm.Thinking.Expanded {
-					expand = true
-				}
+				mm.Thinking.Expanded = vm.ExpandedAll
 			}
 			for _, r := range mm.ToolRows {
-				hasCollapsible = true
-				if !r.Expanded {
-					expand = true
-				}
+				r.Expanded = vm.ExpandedAll
 			}
 		}
-		if hasCollapsible {
-			for _, mm := range vm.Messages {
-				if mm.Thinking != nil {
-					mm.Thinking.Expanded = expand
-				}
-				for _, r := range mm.ToolRows {
-					r.Expanded = expand
-				}
-			}
-			vm.rev++
-		}
+		vm.rev++
 		m.queueClamp()
 		return m, nil
 	case "pgup", "ctrl+u", "shift+up":
@@ -514,14 +511,14 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.slashDismissed = !keepOpen
 				return m, nil
 			}
-			prevDraft := m.app.Input
+			prevDraft := m.expandPastedBlocks(m.app.Input)
 			m.setInput("", 0)
 			m.histIdx = -1
 			m.addHistory(sel.Name)
 			m.scrollOffset = 0
 			return m.executeSlashWithDraft(sel.Name, prevDraft)
 		}
-		text := m.app.Input
+		text := m.expandPastedBlocks(m.app.Input)
 		if strings.TrimSpace(text) == "" {
 			m.setInput("", 0)
 			m.histIdx = -1
@@ -549,6 +546,18 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = len(runes)
 		}
 		if m.cursor > 0 {
+			before := string(runes[:m.cursor])
+			for tok := range m.pastedBlocks {
+				if strings.HasSuffix(before, tok) {
+					newCursor := m.cursor - len([]rune(tok))
+					updated := string(runes[:newCursor]) + string(runes[m.cursor:])
+					if !strings.Contains(updated, tok) {
+						delete(m.pastedBlocks, tok)
+					}
+					m.setInput(updated, newCursor)
+					return m, nil
+				}
+			}
 			previous := stepInputCursor(m.app.Input, m.cursor, -1)
 			updated := string(runes[:previous]) + string(runes[m.cursor:])
 			m.setInput(updated, previous)
@@ -557,12 +566,28 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "delete":
 		runes := []rune(m.app.Input)
 		if m.cursor < len(runes) {
+			after := string(runes[m.cursor:])
+			for tok := range m.pastedBlocks {
+				if strings.HasPrefix(after, tok) {
+					end := m.cursor + len([]rune(tok))
+					updated := string(runes[:m.cursor]) + string(runes[end:])
+					if !strings.Contains(updated, tok) {
+						delete(m.pastedBlocks, tok)
+					}
+					m.setInput(updated, m.cursor)
+					return m, nil
+				}
+			}
 			updated := string(runes[:m.cursor]) + string(runes[stepInputCursor(m.app.Input, m.cursor, 1):])
 			m.setInput(updated, m.cursor)
 		}
 		return m, nil
 	default:
 		if ins := sanitizedKeyText(msg, true); ins != "" {
+			if msg.Paste {
+				m.insertPastedText(ins)
+				return m, nil
+			}
 			m.histIdx = -1
 			runes := []rune(m.app.Input)
 			if m.cursor > len(runes) {
@@ -602,7 +627,11 @@ func openExternalEditorCmd(initial string) tea.Cmd {
 	}
 	f.Close()
 
-	parts := strings.Fields(editor)
+	parts := splitEditorCommand(editor)
+	if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
+		_ = os.Remove(tmpPath)
+		return func() tea.Msg { return editorDoneMsg{err: fmt.Errorf("invalid editor command %q", editor)} }
+	}
 	args := append(parts[1:], tmpPath)
 	c := exec.Command(parts[0], args...)
 	return tea.ExecProcess(c, func(execErr error) tea.Msg {
@@ -610,10 +639,64 @@ func openExternalEditorCmd(initial string) tea.Cmd {
 		if execErr != nil {
 			return editorDoneMsg{err: execErr}
 		}
-		data, rerr := os.ReadFile(tmpPath)
+		data, rerr := readBoundedTUIFile(tmpPath, maxTUIFileReadBytes)
 		if rerr != nil {
 			return editorDoneMsg{err: rerr}
 		}
 		return editorDoneMsg{content: string(data)}
 	})
+}
+
+const maxTUIFileReadBytes int64 = 4 << 20
+
+func readBoundedTUIFile(path string, maxBytes int64) ([]byte, error) {
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return data, err
+}
+
+// splitEditorCommand splits a $VISUAL/$EDITOR string into argv tokens,
+// respecting single- and double-quoted segments while preserving Windows
+// backslashes (only treating \" inside double quotes as an escaped quote).
+func splitEditorCommand(raw string) []string {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	quote := rune(0)
+	runes := []rune(raw)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case quote == '"':
+			if r == '\\' && i+1 < len(runes) && runes[i+1] == '"' {
+				cur.WriteRune('"')
+				i++
+			} else if r == '"' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case quote == '\'':
+			if r == '\'' {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '"' || r == '\'':
+			quote = r
+			inToken = true
+		case unicode.IsSpace(r):
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
 }

@@ -38,6 +38,7 @@ type persistentShell struct {
 	mu       sync.Mutex    // guards the fields below
 	cmd      *exec.Cmd
 	pg       *procenv.ProcessGroup
+	cleanup  func()
 	stdin    io.WriteCloser
 	reader   *bufio.Reader
 	pr       *os.File
@@ -76,6 +77,7 @@ func (s *persistentShell) spawn(dir string) error {
 		return err
 	}
 	cmd := prep.Cmd
+	procenv.PrepareTree(cmd)
 	cmd.Stdin = inR
 	cmd.Stdout = outW
 	cmd.Stderr = outW
@@ -84,11 +86,15 @@ func (s *persistentShell) spawn(dir string) error {
 		_ = inW.Close()
 		_ = outR.Close()
 		_ = outW.Close()
+		if prep.Cleanup != nil {
+			prep.Cleanup()
+		}
 		return err
 	}
 	_ = inR.Close()
 	_ = outW.Close()
 	s.cmd = cmd
+	s.cleanup = prep.Cleanup
 	s.stdin = inW
 	s.pr = outR
 	s.reader = bufio.NewReaderSize(outR, 64*1024)
@@ -128,6 +134,10 @@ func (s *persistentShell) killLocked() {
 		case <-s.waitDone:
 		case <-time.After(2 * time.Second):
 		}
+	}
+	if s.cleanup != nil {
+		s.cleanup()
+		s.cleanup = nil
 	}
 	s.cmd = nil
 	s.pg = nil
@@ -184,7 +194,7 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 	normCmd := strings.TrimRight(strings.ReplaceAll(command, "\r\n", "\n"), "\r")
 	payload := "{\n" + normCmd + "\n} < /dev/null\n__affer_ec=$?\nset +e\n" +
 		"printf '\\n" + marker + "%d>>>\\n' \"$__affer_ec\"\n" +
-		"(pwd -W 2>/dev/null || pwd -P) 2>/dev/null\n"
+		"{ pwd -W 2>/dev/null || pwd -P; } 2>/dev/null\n"
 	if _, err := io.WriteString(stdin, payload); err != nil {
 		s.mu.Lock()
 		s.killLocked()
@@ -255,8 +265,9 @@ func (s *persistentShell) run(ctx context.Context, command string, timeout time.
 // this command arrives, then reads the pwd line that follows it. Returns the
 // command's exit code and final directory.
 func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, string, error) {
-	var carry []byte
+	carry := make([]byte, 0, len(marker)+64)
 	buf := make([]byte, 32*1024)
+	work := make([]byte, 0, len(buf)+len(marker)+64)
 	const maxScan = 8192
 	markerBytes := []byte(marker)
 	markerEnd := []byte(">>>")
@@ -271,9 +282,9 @@ func readUntilMarker(r *bufio.Reader, out *captureBuffer, marker string) (int, s
 			fmt.Fprintf(os.Stderr, "RSHELL chunk %q carry=%q phase=%d\n", string(buf[:n]), string(carry), phase)
 		}
 		if n > 0 {
-			data := make([]byte, 0, len(carry)+n)
-			data = append(data, carry...)
-			data = append(data, buf[:n]...)
+			work = append(work[:0], carry...)
+			work = append(work, buf[:n]...)
+			data := work
 			carry = carry[:0]
 
 			if phase == 0 {

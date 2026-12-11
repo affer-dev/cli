@@ -123,10 +123,7 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			atEnd = true
 		case strings.HasPrefix(ln, "@@"):
 			flushChunk()
-			anchor = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ln, "@@"), "@@"))
-			if strings.HasPrefix(anchor, "-") {
-				anchor = ""
-			}
+			anchor = parseHunkAnchor(ln)
 		case strings.HasPrefix(ln, "-"):
 			flushBlanks()
 			hasDiff = true
@@ -186,11 +183,15 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 
 	// Phase 1: read originals + compute new states entirely in memory.
 	type pending struct {
-		path    string
-		content string
-		write   bool
-		delete  bool
-		moveSrc string
+		path        string
+		displayPath string
+		content     string
+		diffOld     string
+		diffNew     string
+		hasDiff     bool
+		write       bool
+		delete      bool
+		moveSrc     string
 	}
 	var plan []pending
 	origs := map[string]string{}    // path → original decoded content (CRLF preserved)
@@ -255,27 +256,42 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				}
 				content = strings.Join(parts, "\n") + "\n"
 			}
-			plan = append(plan, pending{path: abs, content: content, write: true})
 			if content != "" && !strings.HasSuffix(content, "\n") {
-				plan[len(plan)-1].content += "\n"
+				content += "\n"
 			}
+			plan = append(plan, pending{
+				path:        abs,
+				displayPath: op.Path,
+				content:     content,
+				diffOld:     "",
+				diffNew:     content,
+				hasDiff:     true,
+				write:       true,
+			})
 		case "delete":
 			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("delete file: %s: %s", op.Path, msg)
 			}
-			data, err := os.ReadFile(abs)
+			data, err := readFileBounded(abs, maxEditFileBytes)
 			if err != nil {
 				return "", fmt.Errorf("delete file: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
 			rawOrigs[abs] = string(data)
 			captureMeta(abs)
-			plan = append(plan, pending{path: abs, delete: true})
+			plan = append(plan, pending{
+				path:        abs,
+				displayPath: op.Path,
+				diffOld:     origs[abs],
+				diffNew:     "",
+				hasDiff:     true,
+				delete:      true,
+			})
 		case "move":
 			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("move: %s: %s", op.Path, msg)
 			}
-			data, err := os.ReadFile(abs)
+			data, err := readFileBounded(abs, maxEditFileBytes)
 			if err != nil {
 				return "", fmt.Errorf("move: %s: %w", op.Path, err)
 			}
@@ -294,7 +310,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			if msg := staleReadErrorKey(ctx, abs, canonFor(abs)); msg != "" {
 				return "", fmt.Errorf("update file: %s: %s", op.Path, msg)
 			}
-			data, err := os.ReadFile(abs)
+			data, err := readFileBounded(abs, maxEditFileBytes)
 			if err != nil {
 				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
@@ -326,6 +342,17 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				if ch.Anchor != "" {
 					_, end, count := findPatchMatch(updated, ch.Anchor)
 					if count == 0 {
+						fuzzed := findFuzzedPatchMatches(updated, ch.Anchor)
+						count = len(fuzzed)
+						if count == 1 {
+							end = fuzzed[0].end
+						}
+					}
+					if count == 0 {
+						diag := diagnosePatchMismatch(updated, 0, ch.Anchor, hunkIdx+1, op.Path)
+						if idx := strings.Index(diag, "\nnearest region in "); idx >= 0 {
+							return "", fmt.Errorf("patch anchor %q not found in %s%s", ch.Anchor, op.Path, diag[idx:])
+						}
 						return "", fmt.Errorf("patch anchor %q not found in %s", ch.Anchor, op.Path)
 					}
 					if count > 1 {
@@ -339,6 +366,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					}
 				}
 				var matches []textMatch
+				fuzzLevel := 0
 				if !hasOld {
 					if ch.AtEnd {
 						searchStart = len(updated)
@@ -353,7 +381,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					matches = findPatchMatches(updated[searchStart:], oldNeedle, ch.AtEnd)
 					if len(matches) == 0 {
 						// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
-						matches = findFuzzedPatchMatches(updated[searchStart:], ch.Old, ch.AtEnd)
+						matches, fuzzLevel = findFuzzedPatchMatchesWithLevel(updated[searchStart:], ch.Old, ch.AtEnd)
 						if len(matches) == 0 {
 							return "", fmt.Errorf("%s", diagnosePatchMismatch(updated, searchStart, ch.Old, hunkIdx+1, op.Path))
 						}
@@ -370,7 +398,11 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					)
 				}
 				start, end := matches[0].start+searchStart, matches[0].end+searchStart
-				repl := replacementEndings(updated, start, end, ch.New)
+				newText := ch.New
+				if fuzzLevel == 2 && hasNew {
+					newText = reindentReplacement(updated[start:end], ch.Old, ch.New)
+				}
+				repl := replacementEndings(updated, start, end, newText)
 				if hasOld && !hasNew {
 					// A deletion removes whole lines, including the final EOL
 					// of the removed block, instead of leaving a blank line.
@@ -395,9 +427,26 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			if moveSrc != "" {
-				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: string(encoded), write: true, moveSrc: abs})
+				plan = append(plan, pending{
+					path:        absPath(ctx, op.MoveTo),
+					displayPath: op.MoveTo,
+					content:     string(encoded),
+					diffOld:     orig,
+					diffNew:     updated,
+					hasDiff:     true,
+					write:       true,
+					moveSrc:     abs,
+				})
 			} else {
-				plan = append(plan, pending{path: abs, content: string(encoded), write: true})
+				plan = append(plan, pending{
+					path:        abs,
+					displayPath: op.Path,
+					content:     string(encoded),
+					diffOld:     orig,
+					diffNew:     updated,
+					hasDiff:     true,
+					write:       true,
+				})
 			}
 		}
 	}
@@ -503,6 +552,21 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 		}
 	}
+	for _, p := range committed {
+		if !p.hasDiff {
+			continue
+		}
+		dpath := p.displayPath
+		if dpath == "" {
+			dpath = p.path
+		}
+		if d := unifiedDiff(p.diffOld, p.diffNew, dpath); d != "" && d != "(no changes)" {
+			summary.WriteString(d)
+			if !strings.HasSuffix(d, "\n") {
+				summary.WriteByte('\n')
+			}
+		}
+	}
 	return summary.String(), nil
 }
 
@@ -569,10 +633,15 @@ func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 // findFuzzedPatchMatches performs line-level whitespace fuzzing (levels 1 and 2)
 // and returns exact byte offsets in doc so indentation/endings outside the span stay intact.
 func findFuzzedPatchMatches(doc, rawOld string, atEnd ...bool) []textMatch {
+	m, _ := findFuzzedPatchMatchesWithLevel(doc, rawOld, atEnd...)
+	return m
+}
+
+func findFuzzedPatchMatchesWithLevel(doc, rawOld string, atEnd ...bool) ([]textMatch, int) {
 	oldNorm := strings.ReplaceAll(rawOld, "\r\n", "\n")
 	oldLines := strings.Split(oldNorm, "\n")
 	if len(oldLines) == 0 {
-		return nil
+		return nil, 0
 	}
 	type lineSpan struct {
 		start int
@@ -599,7 +668,7 @@ func findFuzzedPatchMatches(doc, rawOld string, atEnd ...bool) []textMatch {
 		pos = nextPos
 	}
 	if len(oldLines) > len(docLines) {
-		return nil
+		return nil, 0
 	}
 	matchWith := func(norm func(string) string) []textMatch {
 		normDoc := make([]string, len(docLines))
@@ -633,10 +702,13 @@ func findFuzzedPatchMatches(doc, rawOld string, atEnd ...bool) []textMatch {
 	}
 	// Fuzz level 1: trailing whitespace.
 	if m := matchWith(func(l string) string { return strings.TrimRight(l, " \t") }); len(m) > 0 {
-		return m
+		return m, 1
 	}
 	// Fuzz level 2: leading and trailing whitespace.
-	return matchWith(strings.TrimSpace)
+	if m := matchWith(strings.TrimSpace); len(m) > 0 {
+		return m, 2
+	}
+	return nil, 0
 }
 
 func formatLineList(lines []int, maxShown int) string {
@@ -778,11 +850,11 @@ func diagnosePatchMismatch(doc string, searchStart int, rawOld string, hunkNum i
 			scanRange(0, startLine)
 		}
 		if bestIdx >= 0 {
-			lo := bestIdx - 2
+			lo := bestIdx - 4
 			if lo < 0 {
 				lo = 0
 			}
-			hi := bestIdx + 2
+			hi := bestIdx + 4
 			if hi >= len(docLines) {
 				hi = len(docLines) - 1
 			}
@@ -803,16 +875,10 @@ func patchAtEnd(tail string, atEnd []bool) bool {
 
 func registerPatch(r *Registry) {
 	r.add(Def{
-		Name: "patch",
-		Description: "Apply coordinated multi-file or multi-hunk changes after reading the affected files. Use literal newline-separated patch text:\n" +
-			"*** Begin Patch\n*** Update File: src/example.go\n@@\n unchanged context\n-old text\n+new text\n*** End Patch\n" +
-			"Prefix unchanged context lines with a space, deletions with -, additions with +, and optional @@ <anchor> headers. " +
-			"Create files with *** Add File: path and + lines; delete with *** Delete File: path; " +
-			"rename with *** Move to: destination immediately after *** Update File: source. " +
-			"Do not use unified-diff ---/+++ headers or shell commands. All operations are validated in memory before any write and rolled back on failure. " +
-			"LF/CRLF differences are tolerated; on context errors, re-read and correct the patch before retrying.",
+		Name:        "patch",
+		Description: "Apply atomic multi-file/multi-hunk edits after reading files. Format: *** Begin Patch / *** Update File: <p> (or Add/Delete File, optional *** Move to: <dst>) / @@ / space,-,+ lines / *** End Patch.",
 		Params: objSchema(map[string]any{
-			"patch_text": strP("Literal newline-separated patch block starting with \"*** Begin Patch\" and ending with \"*** End Patch\" (alias: patch)"),
+			"patch_text": strP("Patch block from *** Begin Patch to *** End Patch"),
 		}, "patch_text"),
 	}, func(ctx *Context, args map[string]any) Result {
 		text := argStr(args, "patch_text", "patch")
@@ -825,4 +891,19 @@ func registerPatch(r *Registry) {
 		}
 		return Result{Output: out}
 	})
+}
+
+// parseHunkAnchor extracts an optional anchor string from an @@ hunk header.
+// For unified-diff headers like "@@ -10,5 +10,6 @@ func Foo()", the trailing
+// symbol anchor after the closing "@@" is preserved; bare range headers
+// ("@@ -10,5 +10,6 @@") yield "".
+func parseHunkAnchor(ln string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(ln, "@@"))
+	if strings.HasPrefix(rest, "-") {
+		if idx := strings.Index(rest, "@@"); idx >= 0 {
+			return strings.TrimSpace(rest[idx+2:])
+		}
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimSuffix(rest, "@@"))
 }

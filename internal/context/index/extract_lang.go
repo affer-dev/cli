@@ -15,11 +15,13 @@ var (
 	reTSBareImport = regexp.MustCompile(`(?m)(?:^|;)\s*import\s+['"]([^'"]+)['"]`)
 	reTSRequire    = regexp.MustCompile(`require\(\s*['"]([^'"]+)['"]\s*\)`)
 	reTSDecl       = regexp.MustCompile(`^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(class|interface|type|const\s+enum|enum|async\s+function\*?|function\*?|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	reTSMethod     = regexp.MustCompile(`^(?:(?:public|private|protected|static|readonly|override|abstract|declare|async)\s+)*(?:(?:get|set)\s+)?(?:\*\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}()]*>)?\s*\(`)
 
 	rePyImport     = regexp.MustCompile(`^\s*import\s+(.+)`)
 	rePyModIdent   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.]*$`)
 	rePyFromImport = regexp.MustCompile(`^\s*from\s+([A-Za-z0-9_.]+)\s+import\b`)
 	rePyDecl       = regexp.MustCompile(`^(class|async\s+def|def)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	rePyMethod     = regexp.MustCompile(`^([ \t]+)(?:async\s+def|def)\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	rePyConst      = regexp.MustCompile(`^([A-Z][A-Z0-9_]{2,})\s*=`)
 
 	reRustUse     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;{]+)(?:;|::\{)`)
@@ -49,19 +51,58 @@ func extractTSJS(relPath, lang string, src []byte) FileEntry {
 
 	defined := map[string]bool{}
 	lines := strings.Split(cleaned, "\n")
+	braceDepth := 0
+	curClass := ""
+	classBodyDepth := 0
+	pendingClass := ""
 	for idx, line := range lines {
+		depthBefore := braceDepth
+		open, closeB := countBraces(line)
+		if pendingClass != "" && open > 0 {
+			curClass = pendingClass
+			classBodyDepth = depthBefore + 1
+			pendingClass = ""
+		}
 		trim := strings.TrimSpace(line)
-		m := reTSDecl.FindStringSubmatch(trim)
-		if len(m) != 3 {
-			continue
+		if curClass != "" && depthBefore == classBodyDepth {
+			if mm := reTSMethod.FindStringSubmatch(trim); len(mm) == 2 {
+				methodName := mm[1]
+				if !tsControlFlow[methodName] {
+					defined[methodName] = true
+					entry.Symbols = append(entry.Symbols, Symbol{
+						Name: curClass + "." + methodName,
+						Kind: "method",
+						Line: idx + 1,
+					})
+				}
+			}
+		} else if curClass == "" {
+			if m := reTSDecl.FindStringSubmatch(trim); len(m) == 3 {
+				rawKind, name := m[1], m[2]
+				kind := mapTSKind(rawKind)
+				if kind != "const" || strings.HasPrefix(trim, "export ") {
+					defined[name] = true
+					entry.Symbols = append(entry.Symbols, Symbol{Name: name, Kind: kind, Line: idx + 1})
+					if kind == "class" {
+						if open > 0 {
+							curClass = name
+							classBodyDepth = depthBefore + 1
+							pendingClass = ""
+						} else {
+							pendingClass = name
+						}
+					}
+				}
+			}
 		}
-		rawKind, name := m[1], m[2]
-		kind := mapTSKind(rawKind)
-		if kind == "const" && !strings.HasPrefix(trim, "export ") {
-			continue
+		braceDepth += open - closeB
+		if braceDepth < 0 {
+			braceDepth = 0
 		}
-		defined[name] = true
-		entry.Symbols = append(entry.Symbols, Symbol{Name: name, Kind: kind, Line: idx + 1})
+		if curClass != "" && braceDepth < classBodyDepth {
+			curClass = ""
+			classBodyDepth = 0
+		}
 	}
 
 	entry.Refs = extractRefs(cleaned, defined, tsKeywords)
@@ -80,7 +121,14 @@ func extractPython(relPath string, src []byte) FileEntry {
 	impSet := map[string]bool{}
 	defined := map[string]bool{}
 	lines := strings.Split(cleaned, "\n")
+	curClass := ""
+	methodIndent := -1
 	for idx, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && line[0] != ' ' && line[0] != '\t' && !strings.HasPrefix(trimmed, "@") {
+			curClass = ""
+			methodIndent = -1
+		}
 		if m := rePyFromImport.FindStringSubmatch(line); len(m) == 2 {
 			impSet[m[1]] = true
 			continue
@@ -101,10 +149,30 @@ func extractPython(relPath string, src []byte) FileEntry {
 			kind := "func"
 			if m[1] == "class" {
 				kind = "class"
+				curClass = m[2]
+				methodIndent = -1
 			}
 			defined[m[2]] = true
 			entry.Symbols = append(entry.Symbols, Symbol{Name: m[2], Kind: kind, Line: idx + 1})
 			continue
+		}
+		if curClass != "" {
+			if m := rePyMethod.FindStringSubmatch(line); len(m) == 3 {
+				indent := pyIndentWidth(m[1])
+				if methodIndent < 0 {
+					methodIndent = indent
+				}
+				if indent == methodIndent {
+					methodName := m[2]
+					defined[methodName] = true
+					entry.Symbols = append(entry.Symbols, Symbol{
+						Name: curClass + "." + methodName,
+						Kind: "method",
+						Line: idx + 1,
+					})
+				}
+				continue
+			}
 		}
 		if m := rePyConst.FindStringSubmatch(line); len(m) == 2 {
 			defined[m[1]] = true
@@ -120,6 +188,18 @@ func extractPython(relPath string, src []byte) FileEntry {
 	return entry
 }
 
+func pyIndentWidth(ws string) int {
+	w := 0
+	for i := 0; i < len(ws); i++ {
+		if ws[i] == '\t' {
+			w += 4
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
 func extractRust(relPath string, src []byte) FileEntry {
 	entry := FileEntry{Path: relPath, Language: "rs"}
 	text := strings.ReplaceAll(string(src), "\r\n", "\n")
@@ -127,7 +207,18 @@ func extractRust(relPath string, src []byte) FileEntry {
 
 	impSet := map[string]bool{}
 	defined := map[string]bool{}
+	braceDepth := 0
+	implType := ""
+	implBodyDepth := 0
+	pendingImplType := ""
 	for idx, line := range strings.Split(cleaned, "\n") {
+		depthBefore := braceDepth
+		open, closeB := countBraces(line)
+		if pendingImplType != "" && open > 0 {
+			implType = pendingImplType
+			implBodyDepth = depthBefore + 1
+			pendingImplType = ""
+		}
 		if m := reRustUse.FindStringSubmatch(line); len(m) == 2 {
 			impSet[strings.TrimSpace(m[1])] = true
 		}
@@ -135,16 +226,59 @@ func extractRust(relPath string, src []byte) FileEntry {
 			impSet["mod::"+m[1]] = true
 		}
 		trim := strings.TrimSpace(line)
-		if m := reRustDecl.FindStringSubmatch(trim); len(m) == 3 {
-			kind := m[1]
-			if kind == "fn" {
-				kind = "func"
+		if implType == "" && depthBefore == 0 {
+			if target, ok := parseRustImplTarget(trim); ok {
+				if open > 0 {
+					implType = target
+					implBodyDepth = depthBefore + 1
+					pendingImplType = ""
+				} else {
+					pendingImplType = target
+				}
+				braceDepth += open - closeB
+				if braceDepth < 0 {
+					braceDepth = 0
+				}
+				if implType != "" && braceDepth < implBodyDepth {
+					implType = ""
+					implBodyDepth = 0
+				}
+				continue
 			}
-			defined[m[2]] = true
-			entry.Symbols = append(entry.Symbols, Symbol{Name: m[2], Kind: kind, Line: idx + 1})
-		} else if m := reRustMacro.FindStringSubmatch(trim); len(m) == 2 {
-			defined[m[1]] = true
-			entry.Symbols = append(entry.Symbols, Symbol{Name: m[1], Kind: "macro", Line: idx + 1})
+		}
+		if m := reRustDecl.FindStringSubmatch(trim); len(m) == 3 {
+			kind, name := m[1], m[2]
+			if kind == "fn" {
+				if implType != "" {
+					if depthBefore == implBodyDepth {
+						defined[name] = true
+						entry.Symbols = append(entry.Symbols, Symbol{
+							Name: implType + "." + name,
+							Kind: "method",
+							Line: idx + 1,
+						})
+					}
+				} else if depthBefore == 0 {
+					defined[name] = true
+					entry.Symbols = append(entry.Symbols, Symbol{Name: name, Kind: "func", Line: idx + 1})
+				}
+			} else if implType == "" && depthBefore == 0 {
+				defined[name] = true
+				entry.Symbols = append(entry.Symbols, Symbol{Name: name, Kind: kind, Line: idx + 1})
+			}
+		} else if implType == "" && depthBefore == 0 {
+			if m := reRustMacro.FindStringSubmatch(trim); len(m) == 2 {
+				defined[m[1]] = true
+				entry.Symbols = append(entry.Symbols, Symbol{Name: m[1], Kind: "macro", Line: idx + 1})
+			}
+		}
+		braceDepth += open - closeB
+		if braceDepth < 0 {
+			braceDepth = 0
+		}
+		if implType != "" && braceDepth < implBodyDepth {
+			implType = ""
+			implBodyDepth = 0
 		}
 	}
 	entry.Imports = sortedSetKeys(impSet)
@@ -157,6 +291,211 @@ func extractRust(relPath string, src []byte) FileEntry {
 		entry.Role = fmt.Sprintf("Rust module (%d symbols)", len(entry.Symbols))
 	}
 	return entry
+}
+
+var tsControlFlow = map[string]bool{
+	"if": true, "for": true, "while": true, "switch": true, "catch": true,
+	"return": true, "typeof": true, "super": true, "delete": true, "void": true,
+	"new": true, "throw": true, "await": true, "yield": true,
+}
+
+func countBraces(line string) (open, closeB int) {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '{':
+			open++
+		case '}':
+			closeB++
+		}
+	}
+	return open, closeB
+}
+
+// parseRustImplTarget extracts the target type name from a Rust impl header:
+//
+//	impl Foo {
+//	impl<T> Foo<T> {
+//	impl Trait for Foo {
+//	impl<T> Trait<T> for module::Foo<T> where T: Clone {
+//	unsafe impl Send for Foo {
+func parseRustImplTarget(trim string) (string, bool) {
+	s := trim
+	if strings.HasPrefix(s, "unsafe") && len(s) > 6 && (s[6] == ' ' || s[6] == '\t') {
+		s = strings.TrimSpace(s[6:])
+	}
+	if !strings.HasPrefix(s, "impl") {
+		return "", false
+	}
+	rest := s[4:]
+	if rest == "" || (rest[0] != ' ' && rest[0] != '\t' && rest[0] != '<') {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+
+	// Skip optional leading generic parameter list <...>.
+	if strings.HasPrefix(rest, "<") {
+		depth := 0
+		end := -1
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case '<':
+				depth++
+			case '>':
+				depth--
+				if depth == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return "", false
+		}
+		rest = strings.TrimSpace(rest[end+1:])
+	}
+
+	// Trim trailing body brace and where clause.
+	if i := strings.IndexByte(rest, '{'); i >= 0 {
+		rest = strings.TrimSpace(rest[:i])
+	}
+	rest = stripTopLevelWhere(rest)
+
+	// For trait impls (`impl Trait for Type`), take the part after top-level `for`.
+	if afterFor, ok := splitTopLevelFor(rest); ok {
+		rest = strings.TrimSpace(afterFor)
+	}
+
+	// Strip leading reference/pointer/dyn/lifetime qualifiers.
+	for {
+		rest = strings.TrimSpace(rest)
+		switch {
+		case strings.HasPrefix(rest, "&"):
+			rest = strings.TrimSpace(rest[1:])
+		case strings.HasPrefix(rest, "'"):
+			i := 1
+			for i < len(rest) && isRustIdentChar(rest[i]) {
+				i++
+			}
+			rest = strings.TrimSpace(rest[i:])
+		case strings.HasPrefix(rest, "mut ") || strings.HasPrefix(rest, "mut\t"):
+			rest = strings.TrimSpace(rest[3:])
+		case strings.HasPrefix(rest, "*const ") || strings.HasPrefix(rest, "*const\t"):
+			rest = strings.TrimSpace(rest[6:])
+		case strings.HasPrefix(rest, "*mut ") || strings.HasPrefix(rest, "*mut\t"):
+			rest = strings.TrimSpace(rest[4:])
+		case strings.HasPrefix(rest, "dyn ") || strings.HasPrefix(rest, "dyn\t"):
+			rest = strings.TrimSpace(rest[3:])
+		default:
+			goto donePrefix
+		}
+	}
+donePrefix:
+	// Take the type path before any generics, parens, or whitespace.
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '<' || c == '(' || c == '{' || c == ' ' || c == '\t' || c == ',' {
+			rest = rest[:i]
+			break
+		}
+	}
+	if idx := strings.LastIndex(rest, "::"); idx >= 0 {
+		rest = rest[idx+2:]
+	}
+	if !isRustIdent(rest) {
+		return "", false
+	}
+	return rest, true
+}
+
+func stripTopLevelWhere(s string) string {
+	angle, paren, bracket := 0, 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '[':
+			bracket++
+		case ']':
+			if bracket > 0 {
+				bracket--
+			}
+		}
+		if angle == 0 && paren == 0 && bracket == 0 && strings.HasPrefix(s[i:], "where") {
+			beforeOK := i == 0 || s[i-1] == ' ' || s[i-1] == '\t'
+			afterIdx := i + 5
+			afterOK := afterIdx == len(s) || s[afterIdx] == ' ' || s[afterIdx] == '\t'
+			if beforeOK && afterOK {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return s
+}
+
+func splitTopLevelFor(s string) (string, bool) {
+	angle, paren, bracket := 0, 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '<':
+			angle++
+		case '>':
+			if angle > 0 {
+				angle--
+			}
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case '[':
+			bracket++
+		case ']':
+			if bracket > 0 {
+				bracket--
+			}
+		}
+		if angle == 0 && paren == 0 && bracket == 0 && strings.HasPrefix(s[i:], "for") {
+			beforeOK := i > 0 && (s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '>')
+			afterIdx := i + 3
+			afterOK := afterIdx < len(s) && (s[afterIdx] == ' ' || s[afterIdx] == '\t')
+			if beforeOK && afterOK {
+				return s[afterIdx:], true
+			}
+		}
+	}
+	return "", false
+}
+
+func isRustIdentChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func isRustIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	if !((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z') || s[0] == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isRustIdentChar(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func mapTSKind(raw string) string {

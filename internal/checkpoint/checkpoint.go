@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/fsutil"
 	pathspkg "github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
@@ -66,19 +66,18 @@ func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snaps
 	// unscoped snapshot with the latest recorded message so turn rewinds can
 	// find the pre-edit state for that turn.
 	if messageID == "" && sessionID != "" {
-		if msgs, histErr := st.History(sessionID, true); histErr == nil && len(msgs) > 0 {
-			messageID = msgs[len(msgs)-1].ID
+		if id, err := st.LatestMessageID(sessionID); err == nil && id != "" {
+			messageID = id
 		}
 	}
 
-	existing, err := st.SnapshotsForSession(sessionID, path)
+	last, existingCount, maxVer, err := st.LatestSnapshotSummary(sessionID, path)
 	if err != nil {
 		return nil, err
 	}
 
 	// Dedupe: same content + same existence as the latest snapshot.
-	if len(existing) > 0 {
-		last := existing[len(existing)-1]
+	if last != nil {
 		lastAbsent := strings.HasSuffix(last.Version, ":absent")
 		if lastAbsent {
 			if !exists {
@@ -89,9 +88,9 @@ func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snaps
 		}
 	}
 
-	version := nextVersion(existing, exists)
+	version := nextVersionFromSummary(existingCount, maxVer, exists)
 	sn := &schema.Snapshot{
-		ID:          fmt.Sprintf("snap_%s_%s_%s_%d", sessionID, shortPath(path), strings.ReplaceAll(version, ":", "_"), len(existing)+1),
+		ID:          fmt.Sprintf("snap_%s_%s_%s_%d", sessionID, shortPath(path), strings.ReplaceAll(version, ":", "_"), existingCount+1),
 		SessionID:   sessionID,
 		MessageID:   messageID,
 		Path:        path,
@@ -105,27 +104,17 @@ func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snaps
 	return sn, nil
 }
 
-func nextVersion(existing []schema.Snapshot, exists bool) string {
-	if len(existing) == 0 {
+func nextVersionFromSummary(existingCount, maxVer int, exists bool) string {
+	if existingCount == 0 {
 		if exists {
 			return VersionInitial
 		}
 		return VersionInitialAbsent
 	}
-	// Count explicit numbered versions.
-	n := 0
-	for _, s := range existing {
-		ver := strings.TrimSuffix(s.Version, ":absent")
-		if strings.HasPrefix(ver, "v") {
-			if i, err := strconv.Atoi(strings.TrimPrefix(ver, "v")); err == nil && i > n {
-				n = i
-			}
-		}
-	}
 	if !exists {
-		return fmt.Sprintf("v%d:absent", n+1)
+		return fmt.Sprintf("v%d:absent", maxVer+1)
 	}
-	return fmt.Sprintf("v%d", n+1)
+	return fmt.Sprintf("v%d", maxVer+1)
 }
 
 // RewindMode selects what a rewind restores.
@@ -379,56 +368,10 @@ func pruneEmptyParents(dir, rootCanon string) {
 
 func writeFileAtomicPreservePerm(full string, data []byte) error {
 	perm := os.FileMode(0o644)
-	if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() {
+	if info, err := os.Lstat(full); err == nil && info.Mode().IsRegular() && info.Mode().Perm() != 0 {
 		perm = info.Mode().Perm()
 	}
-	dir := filepath.Dir(full)
-	tmp, err := os.CreateTemp(dir, ".affer-rewind-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmpPath, perm)
-	if err := os.Rename(tmpPath, full); err != nil {
-		chmodIfRegular(full, 0o644)
-		if runtime.GOOS == "windows" {
-			// Windows os.Rename cannot replace an existing destination. Move
-			// the existing file aside instead of deleting it so a failed rename
-			// of tmpPath can roll back without data loss.
-			bak := fmt.Sprintf("%s.affer-rewind-%d.bak", full, time.Now().UnixNano())
-			if bakErr := os.Rename(full, bak); bakErr == nil {
-				if err2 := os.Rename(tmpPath, full); err2 != nil {
-					_ = os.Rename(bak, full)
-					return err2
-				}
-				_ = os.Remove(bak)
-				cleanup = false
-				return nil
-			}
-		}
-		if err2 := os.Rename(tmpPath, full); err2 != nil {
-			return err2
-		}
-	}
-	cleanup = false
-	return nil
+	return fsutil.WriteFileAtomic(full, data, perm)
 }
 
 type snapshotTarget struct {

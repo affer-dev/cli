@@ -3,7 +3,6 @@ package subagents
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/affer-dev/affer/internal/fsutil"
 )
 
 // DefaultMaxRounds leaves enough room for substantial research while keeping
@@ -31,12 +32,13 @@ type Definition struct {
 	Path        string   `json:"path,omitempty"`
 }
 
-// Builtin returns the built-in task agent (nested task calls disallowed).
+// Builtin returns the built-in dynamic task agent (full active toolset minus
+// nested task calls; respects session permissions, sandbox, and plan mode).
 func Builtin() Definition {
 	return Definition{
 		Name:        "task",
-		Description: "General-purpose subagent for research and multi-step read-only tasks.",
-		Tools:       []string{"read", "glob", "grep", "ls", "todo"},
+		Description: "General-purpose subagent with active session tools (except nested task) and custom prompt/model.",
+		Tools:       nil,
 		MaxRounds:   DefaultMaxRounds,
 		Source:      "builtin",
 	}
@@ -55,29 +57,8 @@ func stripBalancedQuotes(s string) string {
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file")
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
-	}
-	return data, nil
+	data, _, err := fsutil.ReadBoundedRegularFile(path, maxBytes)
+	return data, err
 }
 
 // parseFrontmatter splits a minimal `key: value` YAML-ish header from the body.

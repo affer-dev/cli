@@ -7,25 +7,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/tools"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const maxClipboardBytes = 10 * 1024 * 1024
+const (
+	maxClipboardBytes     = 10 * 1024 * 1024
+	pasteCollapseMinLines = 8
+	pasteCollapseMinBytes = 1000
+)
 
 type clipboardContent struct {
-	Image []byte `json:"image,omitempty"`
-	Text  string `json:"text,omitempty"`
+	Image []byte   `json:"image,omitempty"`
+	Text  string   `json:"text,omitempty"`
+	Files []string `json:"files,omitempty"`
 }
 
 type clipboardMsg struct {
@@ -34,6 +42,69 @@ type clipboardMsg struct {
 	draft     string
 	revision  uint64
 	err       error
+}
+
+// insertPastedText inserts pasted text at the composer cursor, collapsing large
+// multi-line or long single-line pastes into a compact chip token that expands
+// on submit or external-editor launch.
+func (m *model) insertPastedText(text string) {
+	if text == "" {
+		return
+	}
+	inserted := text
+	lines := strings.Count(text, "\n")
+	if lines >= pasteCollapseMinLines-1 || len(text) >= pasteCollapseMinBytes {
+		m.pastedSeq++
+		var token string
+		if lines > 0 {
+			token = fmt.Sprintf("[Pasted text #%d +%d lines]", m.pastedSeq, lines)
+		} else {
+			token = fmt.Sprintf("[Pasted text #%d +%d chars]", m.pastedSeq, utf8.RuneCountInString(text))
+		}
+		if m.pastedBlocks == nil {
+			m.pastedBlocks = make(map[string]string)
+		}
+		m.pastedBlocks[token] = text
+		inserted = token
+	}
+	runes := []rune(m.app.Input)
+	cursor := min(max(0, m.cursor), len(runes))
+	m.setInput(string(runes[:cursor])+inserted+string(runes[cursor:]), cursor+len([]rune(inserted)))
+	m.histIdx = -1
+}
+
+// expandPastedBlocks performs a single-pass replacement of every active paste
+// chip token in input with its full raw text. Because replacement is single-pass,
+// pasted content that itself contains "[Pasted text #...]" is never double-expanded.
+func (m *model) expandPastedBlocks(input string) string {
+	if len(m.pastedBlocks) == 0 || input == "" {
+		return input
+	}
+	keys := make([]string, 0, len(m.pastedBlocks))
+	for k := range m.pastedBlocks {
+		if strings.Contains(input, k) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return input
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	pairs := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		pairs = append(pairs, k, m.pastedBlocks[k])
+	}
+	return strings.NewReplacer(pairs...).Replace(input)
+}
+
+func (m *model) clearPastedBlocks() {
+	m.pastedBlocks = nil
+	m.pastedSeq = 0
 }
 
 func (m *model) pasteClipboard() tea.Cmd {
@@ -65,7 +136,6 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 		m.app.Print("draft changed while reading clipboard; paste again")
 		return m, nil
 	}
-	text := msg.content.Text
 	if len(msg.content.Image) > 0 {
 		if ParseInput(m.app.Input).Kind == InputShell {
 			m.app.Print("clipboard images cannot be attached to shell commands")
@@ -75,7 +145,7 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 		// not create or delete any attachment object. The placeholder is replaced
 		// with the real path after validation succeeds.
 		placeholder := "affer-clipboard-preview.png"
-		text = "@\"" + placeholder + "\" "
+		text := "@\"" + placeholder + "\" "
 		runes := []rune(m.app.Input)
 		cursor := min(max(0, m.cursor), len(runes))
 		if cursor > 0 && !unicode.IsSpace(runes[cursor-1]) {
@@ -108,22 +178,56 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 			m.app.clipboardEphemeral[sid] = append(m.app.clipboardEphemeral[sid], path)
 		}
 		m.app.mu.Unlock()
-	} else {
-		if len(text) > maxClipboardBytes {
-			m.app.Print("clipboard paste failed: clipboard text exceeds 10 MiB")
+		m.setInput(string(runes[:cursor])+text+string(runes[cursor:]), cursor+len([]rune(text)))
+		m.histIdx = -1
+		// A completed @path is ready to send, rather than an autocomplete choice.
+		m.slashDismissed = true
+		return m, nil
+	}
+	if len(msg.content.Files) > 0 {
+		if ParseInput(m.app.Input).Kind == InputShell {
+			m.app.Print("clipboard files cannot be attached to shell commands")
 			return m, nil
 		}
-		text = sanitizedKeyText(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true}, true)
+		var tokens []string
+		for _, raw := range msg.content.Files {
+			clean := strings.TrimSpace(raw)
+			if clean == "" {
+				continue
+			}
+			clean = strings.ReplaceAll(clean, "\"", "")
+			tokens = append(tokens, "@\""+filepath.ToSlash(clean)+"\" ")
+		}
+		if len(tokens) == 0 {
+			return m, nil
+		}
+		text := strings.Join(tokens, "")
+		runes := []rune(m.app.Input)
+		cursor := min(max(0, m.cursor), len(runes))
+		if cursor > 0 && !unicode.IsSpace(runes[cursor-1]) {
+			text = " " + text
+		}
+		candidate := string(runes[:cursor]) + text + string(runes[cursor:])
+		if len(tools.AttachmentPaths(candidate)) == 0 {
+			m.app.Print("clipboard files cannot be attached inside fenced code")
+			return m, nil
+		}
+		m.setInput(string(runes[:cursor])+text+string(runes[cursor:]), cursor+len([]rune(text)))
+		m.histIdx = -1
+		m.slashDismissed = true
+		return m, nil
 	}
+	text := msg.content.Text
+	if len(text) > maxClipboardBytes {
+		m.app.Print("clipboard paste failed: clipboard text exceeds 10 MiB")
+		return m, nil
+	}
+	text = sanitizedKeyText(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(text), Paste: true}, true)
 	if text == "" {
 		return m, nil
 	}
-	runes := []rune(m.app.Input)
-	cursor := min(max(0, m.cursor), len(runes))
-	m.setInput(string(runes[:cursor])+text+string(runes[cursor:]), cursor+len([]rune(text)))
-	m.histIdx = -1
-	// A completed @path is ready to send, rather than an autocomplete choice.
-	m.slashDismissed = len(msg.content.Image) > 0
+	m.insertPastedText(text)
+	m.slashDismissed = false
 	return m, nil
 }
 
@@ -160,29 +264,111 @@ func readClipboard(ctx context.Context) (clipboardContent, error) {
 	return readSystemClipboard(ctx, runtime.GOOS, os.Getenv("WAYLAND_DISPLAY") != "", runClipboardCommand)
 }
 
+func isWSLEnv() bool {
+	return os.Getenv("WSL_DISTRO_NAME") != "" || os.Getenv("WSL_INTEROP") != ""
+}
+
+func isEmptyClipboardErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"nothing is copied",
+		"no selection",
+		"not available",
+		"cannot convert selection",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisplayUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "can't open display") ||
+		strings.Contains(s, "cannot open display") ||
+		strings.Contains(s, "failed to connect to a compositor")
+}
+
+func readWindowsClipboard(ctx context.Context, run clipboardRunner) (clipboardContent, error) {
+	out, err := run(ctx, 2*maxClipboardBytes+1024, "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", windowsClipboardScript)
+	if err != nil {
+		return clipboardContent{}, err
+	}
+	var content clipboardContent
+	if err := json.Unmarshal(bytes.TrimPrefix(out, []byte{0xef, 0xbb, 0xbf}), &content); err != nil {
+		return clipboardContent{}, fmt.Errorf("could not decode clipboard response")
+	}
+	return content, nil
+}
+
+func decodeAppleScriptHexData(out []byte, prefix string) ([]byte, bool, error) {
+	value := strings.TrimSpace(string(out))
+	if !strings.HasPrefix(value, prefix) || !strings.HasSuffix(value, "»") {
+		return nil, false, nil
+	}
+	data, err := hex.DecodeString(strings.TrimSuffix(strings.TrimPrefix(value, prefix), "»"))
+	if err != nil {
+		return nil, true, fmt.Errorf("could not decode clipboard image")
+	}
+	return data, true, nil
+}
+
+func jpegToPNG(raw []byte) ([]byte, error) {
+	img, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("could not decode clipboard JPEG image: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, fmt.Errorf("could not encode clipboard image as PNG: %w", err)
+	}
+	if buf.Len() > maxClipboardBytes {
+		return nil, errClipboardTooLarge
+	}
+	return buf.Bytes(), nil
+}
+
 // Helpers use argument arrays, never a shell or interpolated clipboard text.
 func readSystemClipboard(ctx context.Context, goos string, wayland bool, run clipboardRunner) (clipboardContent, error) {
 	switch goos {
 	case "windows":
-		out, err := run(ctx, 2*maxClipboardBytes+1024, "powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", windowsClipboardScript)
-		if err != nil {
-			return clipboardContent{}, err
-		}
-		var content clipboardContent
-		if err := json.Unmarshal(bytes.TrimPrefix(out, []byte{0xef, 0xbb, 0xbf}), &content); err != nil {
-			return clipboardContent{}, fmt.Errorf("could not decode clipboard response")
-		}
-		return content, nil
+		return readWindowsClipboard(ctx, run)
 	case "darwin":
 		out, err := run(ctx, 2*maxClipboardBytes+64, "osascript", "-e", "the clipboard as «class PNGf»")
 		if err == nil {
-			value := strings.TrimSpace(string(out))
-			if strings.HasPrefix(value, "«data PNGf") && strings.HasSuffix(value, "»") {
-				data, err := hex.DecodeString(strings.TrimSuffix(strings.TrimPrefix(value, "«data PNGf"), "»"))
-				if err != nil {
-					return clipboardContent{}, fmt.Errorf("could not decode clipboard image")
+			if data, ok, decErr := decodeAppleScriptHexData(out, "«data PNGf"); ok {
+				if decErr != nil {
+					return clipboardContent{}, decErr
 				}
 				return clipboardContent{Image: data}, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return clipboardContent{}, ctx.Err()
+		}
+		if errors.Is(err, errClipboardTooLarge) {
+			return clipboardContent{}, err
+		}
+		// Fallback to JPEG (e.g. images copied from Safari/Preview/Finder) and
+		// re-encode to PNG via stdlib image/jpeg + image/png.
+		out, err = run(ctx, 2*maxClipboardBytes+64, "osascript", "-e", "the clipboard as «class JPEG»")
+		if err == nil {
+			if rawJPEG, ok, decErr := decodeAppleScriptHexData(out, "«data JPEG"); ok {
+				if decErr != nil {
+					return clipboardContent{}, decErr
+				}
+				pngBytes, convErr := jpegToPNG(rawJPEG)
+				if convErr != nil {
+					return clipboardContent{}, convErr
+				}
+				return clipboardContent{Image: pngBytes}, nil
 			}
 		}
 		if ctx.Err() != nil {
@@ -194,16 +380,18 @@ func readSystemClipboard(ctx context.Context, goos string, wayland bool, run cli
 		out, err = run(ctx, maxClipboardBytes, "pbpaste")
 		return clipboardContent{Text: string(out)}, err
 	case "linux":
-		name, imageArgs, textArgs := "xclip", []string{"-selection", "clipboard", "-out", "-target", "image/png"}, []string{"-selection", "clipboard", "-out", "-target", "UTF8_STRING"}
-		if wayland {
-			name, imageArgs, textArgs = "wl-paste", []string{"--no-newline", "--type", "image/png"}, []string{"--no-newline", "--type", "text"}
-		}
-		out, err := run(ctx, maxClipboardBytes, name, imageArgs...)
+		return readLinuxClipboard(ctx, wayland, isWSLEnv(), run)
+	default:
+		return clipboardContent{}, fmt.Errorf("clipboard paste is not supported on %s; attach files with @path or Ctrl+F", goos)
+	}
+}
+
+func readLinuxClipboard(ctx context.Context, wayland, wsl bool, run clipboardRunner) (clipboardContent, error) {
+	// 1. Wayland primary path (wl-paste), falling through to X11 if wl-paste is missing.
+	if wayland {
+		out, err := run(ctx, maxClipboardBytes, "wl-paste", "--no-newline", "--type", "image/png")
 		if err == nil && len(out) > 0 {
 			return clipboardContent{Image: out}, nil
-		}
-		if errors.Is(err, exec.ErrNotFound) {
-			return clipboardContent{}, fmt.Errorf("install %s to paste from the clipboard", name)
 		}
 		if ctx.Err() != nil {
 			return clipboardContent{}, ctx.Err()
@@ -211,11 +399,79 @@ func readSystemClipboard(ctx context.Context, goos string, wayland bool, run cli
 		if errors.Is(err, errClipboardTooLarge) {
 			return clipboardContent{}, err
 		}
-		out, err = run(ctx, maxClipboardBytes, name, textArgs...)
-		return clipboardContent{Text: string(out)}, err
-	default:
-		return clipboardContent{}, fmt.Errorf("clipboard paste is not supported on %s; attach files with @path or Ctrl+F", goos)
+		if !errors.Is(err, exec.ErrNotFound) && !isDisplayUnavailableErr(err) {
+			out, err = run(ctx, maxClipboardBytes, "wl-paste", "--no-newline", "--type", "text")
+			if err == nil {
+				return clipboardContent{Text: string(out)}, nil
+			}
+			if ctx.Err() != nil {
+				return clipboardContent{}, ctx.Err()
+			}
+			if errors.Is(err, errClipboardTooLarge) {
+				return clipboardContent{}, err
+			}
+			if isEmptyClipboardErr(err) {
+				return clipboardContent{}, nil
+			}
+			return clipboardContent{}, err
+		}
 	}
+
+	// 2. X11 primary path (xclip), falling back to xsel if xclip is missing.
+	out, err := run(ctx, maxClipboardBytes, "xclip", "-selection", "clipboard", "-out", "-target", "image/png")
+	if err == nil && len(out) > 0 {
+		return clipboardContent{Image: out}, nil
+	}
+	if ctx.Err() != nil {
+		return clipboardContent{}, ctx.Err()
+	}
+	if errors.Is(err, errClipboardTooLarge) {
+		return clipboardContent{}, err
+	}
+	if !errors.Is(err, exec.ErrNotFound) && !isDisplayUnavailableErr(err) {
+		out, err = run(ctx, maxClipboardBytes, "xclip", "-selection", "clipboard", "-out", "-target", "UTF8_STRING")
+		if err == nil {
+			return clipboardContent{Text: string(out)}, nil
+		}
+		if ctx.Err() != nil {
+			return clipboardContent{}, ctx.Err()
+		}
+		if errors.Is(err, errClipboardTooLarge) {
+			return clipboardContent{}, err
+		}
+		if isEmptyClipboardErr(err) {
+			return clipboardContent{}, nil
+		}
+		return clipboardContent{}, err
+	}
+
+	// 3. X11 text fallback (xsel).
+	out, xselErr := run(ctx, maxClipboardBytes, "xsel", "--clipboard", "--output")
+	if xselErr == nil {
+		return clipboardContent{Text: string(out)}, nil
+	}
+	if ctx.Err() != nil {
+		return clipboardContent{}, ctx.Err()
+	}
+	if errors.Is(xselErr, errClipboardTooLarge) {
+		return clipboardContent{}, xselErr
+	}
+	if isEmptyClipboardErr(xselErr) {
+		return clipboardContent{}, nil
+	}
+
+	// 4. WSL fallback to Windows powershell.exe when Linux clipboard tools are
+	// missing or no X11/Wayland display is active.
+	if wsl && (errors.Is(xselErr, exec.ErrNotFound) || isDisplayUnavailableErr(xselErr)) {
+		return readWindowsClipboard(ctx, run)
+	}
+	if errors.Is(xselErr, exec.ErrNotFound) {
+		if wayland {
+			return clipboardContent{}, fmt.Errorf("install wl-paste, xclip, or xsel to paste from the clipboard")
+		}
+		return clipboardContent{}, fmt.Errorf("install xclip or xsel to paste from the clipboard")
+	}
+	return clipboardContent{}, xselErr
 }
 
 const windowsClipboardScript = `
@@ -230,6 +486,9 @@ if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
         if ($stream.Length -gt 10485760) { throw 'Clipboard image exceeds 10 MiB' }
         @{image = [Convert]::ToBase64String($stream.ToArray())} | ConvertTo-Json -Compress
     } finally { $stream.Dispose(); $image.Dispose() }
+} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+    $files = @([System.Windows.Forms.Clipboard]::GetFileDropList())
+    @{files = $files} | ConvertTo-Json -Compress
 } elseif ([System.Windows.Forms.Clipboard]::ContainsText()) {
     @{text = [System.Windows.Forms.Clipboard]::GetText()} | ConvertTo-Json -Compress
 } else { '{}' }

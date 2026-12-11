@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/affer-dev/affer/internal/config"
+
 	"github.com/affer-dev/affer/internal/schema"
 )
 
@@ -117,7 +119,7 @@ func TestRemoveKeyInFileJSONCEdgeCases(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := removeKeyInFile(path, tc.segs); err != nil {
+			if err := config.RemoveKey(path, tc.segs); err != nil {
 				t.Fatalf("removeKeyInFile(%v): %v", tc.segs, err)
 			}
 			raw, err := os.ReadFile(path)
@@ -288,19 +290,4 @@ func TestMCPFlagValidationAndOffsetAtLineCol(t *testing.T) {
 		t.Fatalf("mcp get --bogus code=%d want %d", code, ExitUsage)
 	}
 
-	// offsetAtLineCol handles multi-byte UTF-8 lines accurately.
-	utf8Src := "{\n  // 日本語 🚀 comment\n  \"café\": \"val\"\n}\n"
-	// Line 2: ' ' (1), ' ' (2), '/' (3), '/' (4), ' ' (5), '日' (6), '本' (7), '語' (8), ' ' (9), '🚀' (10)
-	off, ok := offsetAtLineCol(utf8Src, 2, 10)
-	if !ok || !strings.HasPrefix(utf8Src[off:], "🚀") {
-		t.Fatalf("offsetAtLineCol(line 2, col 10) = (%d, %v), rest=%q", off, ok, utf8Src[off:])
-	}
-	// Line 3: ' ' (1), ' ' (2), '"' (3), 'c' (4), 'a' (5), 'f' (6), 'é' (7), '"' (8)
-	off3, ok := offsetAtLineCol(utf8Src, 3, 8)
-	if !ok || utf8Src[off3] != '"' {
-		t.Fatalf("offsetAtLineCol(line 3, col 8) = (%d, %v), byte=%q", off3, ok, utf8Src[off3])
-	}
-	if _, ok := offsetAtLineCol(utf8Src, 3, 100); ok {
-		t.Fatalf("expected out-of-bounds col to return ok=false")
-	}
 }

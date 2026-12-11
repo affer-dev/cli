@@ -35,13 +35,14 @@ type ModelChoice struct {
 
 // ProviderChoice is one provider integration row for the /connect modal.
 type ProviderChoice struct {
-	Name        string
-	DisplayName string
-	Type        string
-	EnvVar      string
-	Connected   bool
-	NoAuth      bool
-	Popular     bool
+	Name         string
+	DisplayName  string
+	Type         string
+	EnvVar       string
+	Connected    bool
+	LocalRunning bool
+	NoAuth       bool
+	Popular      bool
 }
 
 type tuiState = modelselect.State
@@ -144,18 +145,36 @@ func (a *App) InvalidateAuthCache() {
 	a.authMu.Unlock()
 }
 
-// HasProviderAuth reports whether provider has an API key configured or requires no auth.
-func (a *App) HasProviderAuth(provider string) bool {
+// IsLocalProviderReachable reports whether the last local server probe
+// confirmed provider is running and reachable.
+func (a *App) IsLocalProviderReachable(provider string) bool {
 	if provider == "" {
 		return false
 	}
+	a.catalogMu.RLock()
+	reach := a.localReachable[provider]
+	a.catalogMu.RUnlock()
+	return reach
+}
+
+// HasProviderAuth reports whether provider has an API key configured, or (for
+// no-auth local presets) is either reachable locally or explicitly configured
+// with models in affer.json.
+func (a *App) HasProviderAuth(provider string) bool {
+	if !modelselect.IsProviderKnown(a.Cfg, provider) {
+		return false
+	}
+	var cp *config.ProviderConfig
 	if a.Cfg != nil {
-		if cp, ok := a.Cfg.Providers[provider]; ok && cp != nil && cp.Disabled {
-			return false
+		if p, ok := a.Cfg.Providers[provider]; ok && p != nil {
+			cp = p
 		}
 	}
 	if p, ok := ai.Presets[provider]; ok && p.NoAuth {
-		return true
+		if cp != nil && len(cp.Models) > 0 {
+			return true
+		}
+		return a.IsLocalProviderReachable(provider)
 	}
 	auth, path := a.cachedAuth()
 	return config.ResolveKey(provider, a.Cfg, auth, path).Key != ""
@@ -247,13 +266,14 @@ func (a *App) ProviderList() []ProviderChoice {
 			}
 		}
 		out = append(out, ProviderChoice{
-			Name:        name,
-			DisplayName: providerDisplayName(name),
-			Type:        p.Type,
-			EnvVar:      env,
-			Connected:   a.HasProviderAuth(name),
-			NoAuth:      p.NoAuth,
-			Popular:     isPopular,
+			Name:         name,
+			DisplayName:  providerDisplayName(name),
+			Type:         p.Type,
+			EnvVar:       env,
+			Connected:    a.HasProviderAuth(name),
+			LocalRunning: p.NoAuth && a.IsLocalProviderReachable(name),
+			NoAuth:       p.NoAuth,
+			Popular:      isPopular,
 		})
 	}
 
@@ -331,36 +351,51 @@ func (a *App) SaveProviderKey(provider, key string) (switchedTo string, err erro
 func (a *App) CatalogModels() []ModelChoice {
 	a.catalogMu.RLock()
 	merged := ai.MergeCatalog(ai.AllBuiltinCatalog(), a.catalog)
+	localDiscovered := make(map[string]bool, len(a.localDiscovered))
+	for k, v := range a.localDiscovered {
+		localDiscovered[k] = v
+	}
 	a.catalogMu.RUnlock()
 
+	configuredLocalModels := map[string]bool{}
 	for provName, cp := range a.Cfg.Providers {
 		if cp == nil || cp.Disabled {
 			continue
 		}
 		for _, id := range cp.Models {
 			ref := provName + "/" + id
+			configuredLocalModels[ref] = true
 			if _, ok := merged[ref]; !ok {
 				merged[ref] = schema.ModelPrice{PricingUnknown: !local.IsLocalProvider(provName, cp.BaseURL)}
 			}
 		}
 	}
 
+	cur := a.ModelRef()
 	st := a.loadTUIState()
 	recentSet := map[string]bool{}
 	for _, r := range st.Recent {
-		recentSet[r] = true
+		rProv, _ := ai.ParseModelRef(r)
+		if modelselect.IsProviderKnown(a.Cfg, rProv) || r == cur {
+			recentSet[r] = true
+		}
 	}
 	favSet := map[string]bool{}
 	for _, f := range st.Favorites {
-		favSet[f] = true
+		fProv, _ := ai.ParseModelRef(f)
+		if modelselect.IsProviderKnown(a.Cfg, fProv) || f == cur {
+			favSet[f] = true
+		}
 	}
-
-	cur := a.ModelRef()
 	if cur != "" {
 		if _, ok := merged[cur]; !ok {
 			prov, _ := ai.ParseModelRef(cur)
 			merged[cur] = schema.ModelPrice{PricingUnknown: !local.IsLocalProvider(prov, "")}
 		}
+	}
+	cfgModel := ""
+	if a.Cfg != nil && !a.Cfg.Model.IsZero() {
+		cfgModel = a.Cfg.Model.String()
 	}
 
 	authCache := map[string]bool{}
@@ -376,6 +411,17 @@ func (a *App) CatalogModels() []ModelChoice {
 	out := make([]ModelChoice, 0, len(merged))
 	for ref, price := range merged {
 		prov, id := ai.ParseModelRef(ref)
+		if !modelselect.IsProviderKnown(a.Cfg, prov) && ref != cur {
+			continue
+		}
+		if p, ok := ai.Presets[prov]; ok && p.NoAuth {
+			// Filter out phantom built-in local catalog entries unless the model
+			// was actually discovered by ProbeServer, explicitly configured in
+			// affer.json, is the active/configured model, or appears in recent history.
+			if !localDiscovered[ref] && !configuredLocalModels[ref] && ref != cur && ref != cfgModel && !recentSet[ref] {
+				continue
+			}
+		}
 		out = append(out, ModelChoice{
 			Ref:       ref,
 			Provider:  prov,
@@ -422,10 +468,16 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 	updated = ai.MergeCatalog(updated, a.catalog)
 	a.catalogMu.RUnlock()
 
+	probedReachable := map[string]bool{}
+	discoveredLocal := map[string]bool{}
+
 	for name, preset := range ai.Presets {
 		cfg := preset
 		if cp, ok := a.Cfg.Providers[name]; ok && cp != nil {
 			if cp.Disabled {
+				if preset.NoAuth {
+					probedReachable[name] = false
+				}
 				continue
 			}
 			if cp.BaseURL != "" {
@@ -447,19 +499,28 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 			continue
 		}
 		fctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		fetched := ai.FetchCatalog(fctx, cfg)
+		var fetched map[string]schema.ModelPrice
 		if local.IsLocalProvider(name, cfg.BaseURL) {
 			st := local.ProbeServer(fctx, name, "", cfg.BaseURL)
+			probedReachable[name] = st.Reachable
 			if st.Reachable {
-				if fetched == nil {
-					fetched = map[string]schema.ModelPrice{}
-				}
+				fetched = map[string]schema.ModelPrice{}
 				for i := range st.Models {
 					m := st.Models[i]
 					prof := local.ResolveProfile(name, m.ModelID, &m, a.Cfg.MapBudget)
-					fetched[name+"/"+m.ModelID] = local.ToModelPrice(prof)
+					ref := name + "/" + m.ModelID
+					fetched[ref] = local.ToModelPrice(prof)
+					discoveredLocal[ref] = true
+				}
+				if len(fetched) == 0 {
+					for ref, price := range ai.FetchCatalog(fctx, cfg) {
+						fetched[ref] = price
+						discoveredLocal[ref] = true
+					}
 				}
 			}
+		} else {
+			fetched = ai.FetchCatalog(fctx, cfg)
 		}
 		cancel()
 		for k := range fetched {
@@ -470,13 +531,15 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 		updated = ai.MergeCatalog(updated, fetched)
 	}
 
+	a.catalogMu.Lock()
 	if len(updated) > 0 {
-		a.catalogMu.Lock()
 		a.catalog = updated
-		a.catalogMu.Unlock()
-		if a.dataDir != "" {
-			_ = ai.SaveCatalog(a.dataDir, updated)
-		}
+	}
+	a.localReachable = probedReachable
+	a.localDiscovered = discoveredLocal
+	a.catalogMu.Unlock()
+	if len(updated) > 0 && a.dataDir != "" {
+		_ = ai.SaveCatalog(a.dataDir, updated)
 	}
 	return added
 }
@@ -615,8 +678,11 @@ func (a *App) ResumeSession(id string) error {
 		a.Agent.SetModel(modelToUse)
 	}
 	a.restoreSessionPermissions(sess)
+	if a.Subagents != nil {
+		a.Subagents.HydrateFromStore(a.Store, sess.ID)
+	}
 	a.VM = vm
-	a.VM.Root = a.Root
+	a.attachVM()
 	a.refreshQueuedCount()
 	title := sess.Title
 	if title == "" {

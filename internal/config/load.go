@@ -10,6 +10,10 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 )
 
+// maxConfigFileBytes caps each affer.json config layer read by Load so an
+// untrusted project config or oversized file cannot exhaust memory at startup.
+const maxConfigFileBytes = 2 << 20 // 2 MiB
+
 // Options controls Load behavior.
 type Options struct {
 	// Dir is the starting directory for project config discovery
@@ -38,7 +42,7 @@ func Load(opts Options) (*Config, error) {
 		if path == "" {
 			return
 		}
-		data, err := os.ReadFile(path)
+		data, err := readBoundedRegularFile(path, maxConfigFileBytes)
 		if err != nil {
 			if required || !errors.Is(err, os.ErrNotExist) {
 				issues = append(issues, fmt.Sprintf("%s:1:1: $: %v", path, err))

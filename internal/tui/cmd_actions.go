@@ -266,7 +266,7 @@ func (a *App) InitProjectFile(force bool) (string, error) {
 
 // backupProjectInstructions saves existing guidance without replacing any backup.
 func backupProjectInstructions(target string) (string, error) {
-	data, err := os.ReadFile(target)
+	data, err := readBoundedTUIFile(target, maxTUIFileReadBytes)
 	if os.IsNotExist(err) {
 		return "", nil
 	}

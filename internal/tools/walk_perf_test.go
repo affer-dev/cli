@@ -279,3 +279,62 @@ func TestReadSearchFileEmptyNormalOversized(t *testing.T) {
 		t.Fatalf("expected safety limit error, got %v", err)
 	}
 }
+
+func TestGrepDirectorySkipsOversizedFileWhileSingleFileErrors(t *testing.T) {
+	dir := t.TempDir()
+
+	// Sibling file with matches.
+	sibling := filepath.Join(dir, "match.go")
+	if err := os.WriteFile(sibling, []byte("package demo\nconst NeedleToken = 42\nconst NeedleToken2 = 99\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sparse oversized file (> maxToolFileBytes).
+	overPath := filepath.Join(dir, "huge.dat")
+	f, err := os.Create(overPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxToolFileBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	reg := NewRegistry()
+	ctx := &Context{Root: dir}
+
+	// 1. Directory grep in content, files, and count modes skips oversized file cleanly.
+	for _, mode := range []string{"content", "files", "count"} {
+		res := reg.Run(ctx, "grep", fmt.Sprintf(`{"pattern":"NeedleToken","output_mode":%q}`, mode))
+		if res.IsErr {
+			t.Fatalf("mode=%s: unexpected IsErr=true: %s", mode, res.Output)
+		}
+		if !strings.Contains(res.Output, "[skipped 1 oversized file(s) exceeding") {
+			t.Fatalf("mode=%s: expected skipped oversized file note, got:\n%s", mode, res.Output)
+		}
+		switch mode {
+		case "content":
+			if !strings.Contains(res.Output, "NeedleToken = 42") {
+				t.Fatalf("mode=content: missing match from sibling file:\n%s", res.Output)
+			}
+		case "files":
+			if !strings.Contains(res.Output, "match.go") {
+				t.Fatalf("mode=files: missing match.go:\n%s", res.Output)
+			}
+		case "count":
+			if !strings.Contains(res.Output, "2 matches") {
+				t.Fatalf("mode=count: expected 2 matches, got:\n%s", res.Output)
+			}
+		}
+	}
+
+	// 2. Single-file grep targeting the oversized file directly still errors with safety limit message.
+	singleRes := reg.Run(ctx, "grep", `{"pattern":"NeedleToken","path":"huge.dat"}`)
+	if !singleRes.IsErr {
+		t.Fatalf("single-file grep on oversized file: expected IsErr=true, got output:\n%s", singleRes.Output)
+	}
+	if !strings.Contains(singleRes.Output, "safety limit") {
+		t.Fatalf("single-file grep on oversized file: expected safety limit message, got:\n%s", singleRes.Output)
+	}
+}

@@ -513,3 +513,98 @@ func TestHarnessVersionPersistenceTurnsAndFork(t *testing.T) {
 		t.Fatalf("ForkSession did not preserve HarnessVersion: %q", forked.HarnessVersion)
 	}
 }
+
+func TestLatestMessageID(t *testing.T) {
+	st := openTest(t)
+
+	// Missing session returns ("", nil).
+	if got, err := st.LatestMessageID("nonexistent"); err != nil || got != "" {
+		t.Fatalf("missing session LatestMessageID = (%q, %v), want (\"\", nil)", got, err)
+	}
+
+	// Empty existing session returns ("", nil).
+	if _, err := st.CreateSession(mkSession("latest-s")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.LatestMessageID("latest-s"); err != nil || got != "" {
+		t.Fatalf("empty session LatestMessageID = (%q, %v), want (\"\", nil)", got, err)
+	}
+
+	// Multiple messages including identical timestamps must match History(sid, true)[last].ID.
+	const sameTS int64 = 1700000000000
+	entries := []struct {
+		id   string
+		role schema.Role
+		ts   int64
+	}{
+		{"m-first", schema.RoleUser, sameTS},
+		{"m-second", schema.RoleAssistant, sameTS},
+		{"m-third", schema.RoleUser, sameTS},
+		{"m-fourth", schema.RoleAssistant, sameTS + 50},
+	}
+	for _, e := range entries {
+		m := &schema.Message{ID: e.id, SessionID: "latest-s", Role: e.role, TimeCreated: e.ts}
+		m.Parts = append(m.Parts, schema.NewTextPart(e.id+"-p", "body "+e.id))
+		if err := st.AppendMessage(m); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.LatestMessageID("latest-s")
+		if err != nil {
+			t.Fatalf("LatestMessageID after %s: %v", e.id, err)
+		}
+		hist, err := st.History("latest-s", true)
+		if err != nil || len(hist) == 0 {
+			t.Fatalf("History after %s: len=%d err=%v", e.id, len(hist), err)
+		}
+		want := hist[len(hist)-1].ID
+		if got != want || got != e.id {
+			t.Fatalf("LatestMessageID = %q, want %q (History last = %q)", got, e.id, want)
+		}
+	}
+
+	// Truncating history updates LatestMessageID.
+	if err := st.DeleteMessagesAfter("latest-s", "m-second"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.LatestMessageID("latest-s"); err != nil || got != "m-second" {
+		t.Fatalf("LatestMessageID after truncate = (%q, %v), want (\"m-second\", nil)", got, err)
+	}
+}
+
+func TestLatestSnapshotSummary(t *testing.T) {
+	st := openTest(t)
+	if _, err := st.CreateSession(mkSession("snap-s")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty path returns (nil, 0, 0, nil).
+	last, count, maxVer, err := st.LatestSnapshotSummary("snap-s", "/a.go")
+	if err != nil || last != nil || count != 0 || maxVer != 0 {
+		t.Fatalf("empty LatestSnapshotSummary = (%v, %d, %d, %v), want (nil, 0, 0, nil)", last, count, maxVer, err)
+	}
+
+	rows := []*schema.Snapshot{
+		{ID: "s1", SessionID: "snap-s", Path: "/a.go", Content: "v0", Version: "initial", TimeCreated: 1},
+		{ID: "s2", SessionID: "snap-s", Path: "/a.go", Content: "", Version: "v1:absent", TimeCreated: 2},
+		{ID: "s3", SessionID: "snap-s", Path: "/a.go", Content: "v2", Version: "v2", TimeCreated: 3},
+		{ID: "s4", SessionID: "snap-s", Path: "/a.go", Content: "v5", Version: "v5", TimeCreated: 4},
+		{ID: "s5", SessionID: "snap-s", Path: "/a.go", Content: "v3", Version: "v3", TimeCreated: 5},
+		{ID: "other", SessionID: "snap-s", Path: "/b.go", Content: "other", Version: "v99", TimeCreated: 6},
+	}
+	for _, sn := range rows {
+		if err := st.SnapshotInsert(sn); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	last, count, maxVer, err = st.LatestSnapshotSummary("snap-s", "/a.go")
+	if err != nil {
+		t.Fatalf("LatestSnapshotSummary: %v", err)
+	}
+	if last == nil || last.ID != "s5" || last.Content != "v3" || last.Version != "v3" {
+		t.Fatalf("last = %+v, want s5/v3", last)
+	}
+	if count != 5 || maxVer != 5 {
+		t.Fatalf("count=%d maxVer=%d, want 5/5", count, maxVer)
+	}
+}

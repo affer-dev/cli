@@ -29,6 +29,11 @@ import (
 // DefaultMaxRounds is the default per-turn model-call limit.
 const DefaultMaxRounds = 100
 
+// DefaultStagnationThreshold is the default number of consecutive read-only
+// tool rounds before the scope/stagnation guard injects a course-correction
+// reminder.
+const DefaultStagnationThreshold = 8
+
 // Hooks bundles all optional runtime callbacks injected into an Agent.
 // Every callback field has a documented nil-safe default so CLI, TUI, HTTP
 // server, and tests can populate only what they use without nil-pointer guards
@@ -57,19 +62,23 @@ type Hooks struct {
 	Diagnostics func(path string) (string, error)
 	// Task spawns a subagent when TaskWithContext and TaskWithParent are nil;
 	// leaving all three nil disables the task tool.
-	Task func(description, prompt, agentName string) (string, error)
+	Task func(req tools.TaskRequest) (string, error)
 	// TaskWithParent spawns a subagent with parent session and turn lineage;
 	// falls back to Task when nil.
-	TaskWithParent func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error)
+	TaskWithParent func(parentSessionID, parentTurnID string, req tools.TaskRequest) (string, error)
 	// TaskWithContext spawns a cancellable subagent scoped to parent context,
 	// session, and turn; takes precedence over TaskWithParent and Task.
-	TaskWithContext func(context.Context, string, string, string, string, string) (string, error)
+	TaskWithContext func(ctx context.Context, parentSessionID, parentTurnID string, req tools.TaskRequest) (string, error)
 	// OnBeforeFileWrite runs immediately before mutating tools write a file
 	// (e.g. pre-edit checkpoint snapshot); nil is a no-op.
 	OnBeforeFileWrite func(sessionID, path string)
 	// OnFileWrite runs immediately after mutating tools write a file (e.g.
 	// checkpoint snapshot / LSP notify); nil is a no-op.
 	OnFileWrite func(sessionID, path string)
+	// PreCompleteCheck runs before a turn with edited files completes,
+	// returning any blocking issues to bounce back to the model; nil runs only
+	// DefaultPreCompleteCheck.
+	PreCompleteCheck func(ctx context.Context, info PreCompleteInfo) []string
 }
 
 // Options configure an Agent.
@@ -134,6 +143,17 @@ type Options struct {
 	SessionKind string
 	// Ephemeral marks ephemeral sessions in telemetry records.
 	Ephemeral bool
+
+	// DisableVerifyGate disables the pre-completion review gate on edited files.
+	DisableVerifyGate bool
+	// MaxVerifyGateAttempts caps pre-completion review gate bounces per turn
+	// (<= 0 defaults to DefaultMaxVerifyGateAttempts).
+	MaxVerifyGateAttempts int
+
+	// StagnationThreshold sets how many consecutive read-only tool rounds
+	// trigger the scope/stagnation guard (0 uses DefaultStagnationThreshold;
+	// negative disables).
+	StagnationThreshold int
 }
 
 // Agent runs agent sessions.

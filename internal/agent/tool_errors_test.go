@@ -192,3 +192,96 @@ func TestAgentLoopGuardEndToEnd(t *testing.T) {
 		t.Errorf("round 2 tool_result missing loop guard: %q", toolOutputs[1])
 	}
 }
+
+func TestClassifyToolErrorContextAwareHints(t *testing.T) {
+	cases := []struct {
+		name         string
+		tool         string
+		output       string
+		wantKind     toolErrorKind
+		wantContains string
+	}{
+		{
+			name:         "not_found_without_suggestions",
+			tool:         "read",
+			output:       "open missing.go: no such file or directory",
+			wantKind:     errKindNotFound,
+			wantContains: "Verify the path with ls or glob",
+		},
+		{
+			name:         "not_found_with_did_you_mean",
+			tool:         "read",
+			output:       "open src/calc.go: no such file or directory\nDid you mean: pkg/math/calc.go?",
+			wantKind:     errKindNotFound,
+			wantContains: "Retry directly with one of the suggested paths above",
+		},
+		{
+			name:         "not_found_with_available_in",
+			tool:         "ls",
+			output:       "stat src/missing: no such file or directory\nAvailable in .: README.md, pkg/",
+			wantKind:     errKindNotFound,
+			wantContains: "Retry directly with one of the suggested paths above",
+		},
+		{
+			name:         "edit_mismatch_without_inline_lines",
+			tool:         "edit",
+			output:       "old_string not found in main.go",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Re-read the target file",
+		},
+		{
+			name:         "edit_mismatch_with_nearest_lines",
+			tool:         "edit",
+			output:       "old_string not found in main.go\nNearest lines in main.go:\n  10: func main() {",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Use the exact lines shown above",
+		},
+		{
+			name:         "patch_mismatch_with_nearest_region",
+			tool:         "patch",
+			output:       "patch hunk 1 context not found in calc.go\nnearest region in calc.go:\n  8: func Compute()",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Use the exact lines shown above",
+		},
+		{
+			name:         "edit_mismatch_with_near_match_at_line",
+			tool:         "edit",
+			output:       "old_string not found\nNear match at line 12: return 42",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Use the exact lines shown above",
+		},
+		{
+			name:         "edit_mismatch_with_closest",
+			tool:         "edit",
+			output:       "old_string not found\nClosest match: func Foo()",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Use the exact lines shown above",
+		},
+		{
+			name:         "stale_file_always_requires_reread",
+			tool:         "patch",
+			output:       "file modified since last read (stale)\nnearest region in calc.go:\n  8: func Compute()",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Re-read the target file",
+		},
+		{
+			name:         "unread_file_always_requires_reread",
+			tool:         "patch",
+			output:       "update file: calc.go: file has not been read in this session; read it before editing",
+			wantKind:     errKindEditMismatch,
+			wantContains: "Re-read the target file",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, hint := classifyToolError(tc.tool, tc.output, false, false)
+			if kind != tc.wantKind {
+				t.Fatalf("kind = %q, want %q", kind, tc.wantKind)
+			}
+			if !strings.Contains(hint, tc.wantContains) {
+				t.Fatalf("hint = %q, want substring %q", hint, tc.wantContains)
+			}
+		})
+	}
+}

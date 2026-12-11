@@ -30,6 +30,9 @@ type ToolRow struct {
 	Args       string
 	Summary    string   // compact header summary, e.g. "src/main.go" or "npm test"
 	DiffPath   string   // shortened diff target for the folded inline diff header
+	TaskDesc   string   // task tool: short subagent description
+	TaskModel  string   // task tool: optional requested provider/model
+	TaskAgent  string   // task tool: optional subagent profile/label
 	Preview    []string // write tool: capped content lines for the inline +N view
 	State      ToolRowState
 	Result     string
@@ -72,6 +75,7 @@ type ViewModel struct {
 	Done         bool
 	Error        string
 	Notice       string
+	ExpandedAll  bool // sticky Ctrl+O global expand/collapse state
 
 	// Cost/tokens accumulated across rounds (for /cost, /tokens).
 	InputTokens, OutputTokens, CacheTokens int64
@@ -90,6 +94,10 @@ type ViewModel struct {
 	pollRows  map[string]*ToolRow
 	// Root shortens absolute tool paths in row summaries.
 	Root string
+	// Subagents tracks live subagent sessions for grouped inline agents tree rendering.
+	Subagents *SubagentRegistry
+	// MainModel is the active parent model ref (used to hide redundant model tags on subagents).
+	MainModel string
 }
 
 // NewViewModel returns an empty view model.
@@ -195,6 +203,11 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		vm.Messages = append(vm.Messages, &MessageView{Role: schema.RoleUser, Text: ev.Text})
 	case "text_delta":
 		vm.StatusDetail = ""
+		if vm.openAssistant >= 0 && vm.openAssistant < len(vm.Messages) {
+			if len(vm.Messages[vm.openAssistant].ToolRows) > 0 {
+				vm.closeAssistant()
+			}
+		}
 		m := vm.openOrNewAssistant()
 		if ev.MessageID != "" && m.ID == "" {
 			m.ID = ev.MessageID
@@ -206,12 +219,18 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		m.Text = m.textBuf.String()
 	case "reasoning_delta":
 		vm.StatusDetail = ""
+		if vm.openAssistant >= 0 && vm.openAssistant < len(vm.Messages) {
+			cur := vm.Messages[vm.openAssistant]
+			if len(cur.ToolRows) > 0 || (cur.Text != "" && ev.MessageID != "" && cur.ID != "" && cur.ID != ev.MessageID) {
+				vm.closeAssistant()
+			}
+		}
 		m := vm.openOrNewAssistant()
 		if ev.MessageID != "" && m.ID == "" {
 			m.ID = ev.MessageID
 		}
 		if m.Thinking == nil {
-			m.Thinking = &ThinkingBlock{}
+			m.Thinking = &ThinkingBlock{Expanded: vm.ExpandedAll}
 		}
 		if m.Thinking.buf.Len() == 0 && m.Thinking.Text != "" {
 			m.Thinking.buf.WriteString(m.Thinking.Text)
@@ -238,17 +257,26 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 			}
 		}
 		row := &ToolRow{
-			CallID:  ev.CallID,
-			Tool:    ev.Tool,
-			Args:    shortArgs(ev.Args),
-			Summary: toolSummary(ev.Tool, argsMap, ev.Args, vm.Root),
-			State:   ToolRunning,
+			CallID:   ev.CallID,
+			Tool:     ev.Tool,
+			Args:     shortArgs(ev.Args),
+			Summary:  toolSummary(ev.Tool, argsMap, ev.Args, vm.Root),
+			State:    ToolRunning,
+			Expanded: vm.ExpandedAll,
 		}
 		if ev.Tool == "write" {
-			row.Preview = previewLines(argStrAny(argsMap, "content"), 400)
+			row.Preview = previewLines(argStrAny(argsMap, "content"), 5000)
 		}
 		if ev.Tool == "bash" && argBoolAny(argsMap, "run_in_background") {
 			row.Summary += " · background"
+		}
+		if ev.Tool == "task" {
+			row.TaskDesc = strings.TrimSpace(argStrAny(argsMap, "description"))
+			row.TaskModel = strings.TrimSpace(argStrAny(argsMap, "model"))
+			row.TaskAgent = strings.TrimSpace(argStrAny(argsMap, "agent"))
+			if row.TaskAgent == "" {
+				row.TaskAgent = strings.TrimSpace(argStrAny(argsMap, "subagent_type"))
+			}
 		}
 		vm.rows[ev.CallID] = row
 		m := vm.openOrNewAssistant()
@@ -266,7 +294,7 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		row, ok := vm.rows[ev.CallID]
 		if !ok {
 			// Result without a start (e.g. replayed history): synthesize.
-			row = &ToolRow{CallID: ev.CallID, Tool: ev.Tool, State: ToolPending}
+			row = &ToolRow{CallID: ev.CallID, Tool: ev.Tool, State: ToolPending, Expanded: vm.ExpandedAll}
 			vm.rows[ev.CallID] = row
 			m := vm.openOrNewAssistant()
 			row.owner = m
